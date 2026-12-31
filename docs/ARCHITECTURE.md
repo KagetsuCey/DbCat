@@ -72,6 +72,8 @@ Prior to the first formal release, `LocalStorage::migrate()` cleanly drops and r
 - **`mutate.rs`**: Parameterized transactional batch editor (`INSERT` / `UPDATE` / `DELETE` with atomic commit/rollback) and human-readable SQL preview.
 - **`ddl.rs`**: Strict-validated `CREATE TABLE` and diff-based `ALTER TABLE` generator (safe `engine`/`charset`/`collation` identifiers, balanced/comment-free `column_type`, safe allowlisted `DEFAULT` keywords and finite numeric literals, foreign-key drop-before-alter ordering).
 - **`manager.rs`**: Per-connection isolated pools and running query tracking for `KILL QUERY <thread_id>` cancellation.
+- **`transfer.rs`**: Streaming import/export engine supporting CSV (`csv`), JSON/NDJSON (`serde_json`), Excel `.xlsx` (`rust_xlsxwriter` / `calamine`), and SQL dump/restore (`StreamingSqlSplitter` with `DELIMITER` directives and UTF-8 BOM/block-comment safety). CSV & NDJSON imports stream through a bounded `mpsc::channel(4)` in constant memory with dynamic MySQL placeholder batch clamping (`<= 60,000` params). Preserves full `BIGINT`/`DECIMAL`/binary precision, emits throttled `"transfer-progress"` events (with live `CountingWriter` byte counts for SQL dumps), and supports cooperative cancellation via `TransferManager`.
+- **`../navicat.rs`**: Pure-Rust Navicat `.ncx` XML parser (`quick-xml`, 16 MB size cap) and password decryptor (Navicat 12+ AES-128-CBC and Navicat 11 Blowfish). Plaintext secrets are decrypted, zeroized, and re-encrypted into `LocalVault` strictly inside Rust IPC handlers.
 
 ### Precision & Wire-Protocol Safety
 

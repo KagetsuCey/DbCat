@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { Suspense, lazy, useEffect } from "react";
 import { BottomPanel } from "@/components/BottomPanel";
 import { ConnectionModal } from "@/components/ConnectionModal";
 import { DestructiveConfirmModal } from "@/components/DestructiveConfirmModal";
@@ -10,6 +10,16 @@ import { TopBar } from "@/components/TopBar";
 import { VaultUnlockScreen } from "@/components/VaultUnlockScreen";
 import { isModPressed } from "@/lib/platform";
 import { useWorkbenchStore } from "@/store/workbench";
+
+const ExportModal = lazy(() =>
+  import("@/components/ExportModal").then((m) => ({ default: m.ExportModal })),
+);
+const ImportModal = lazy(() =>
+  import("@/components/ImportModal").then((m) => ({ default: m.ImportModal })),
+);
+const NcxImportModal = lazy(() =>
+  import("@/components/NcxImportModal").then((m) => ({ default: m.NcxImportModal })),
+);
 
 export function App() {
   const hydrate = useWorkbenchStore((s) => s.hydrate);
@@ -60,6 +70,11 @@ export function App() {
       <ConnectionModal />
       <SecurityModal />
       <DestructiveConfirmModal />
+      <Suspense fallback={null}>
+        <ExportModal />
+        <ImportModal />
+        <NcxImportModal />
+      </Suspense>
     </div>
   );
 }

@@ -36,9 +36,9 @@
 - [x] Optional Master Password vault mode (`Argon2id` wrapping `ChaCha20-Poly1305` DEK, async non-blocking unlock/update, IPC lock enforcement).
 - [x] Pre-release SQLite Schema v2 clean reset (`encrypted_ssh_secret`, `encrypted_proxy_password`, `sql_snippets`).
 
-### Milestone 3B — Streaming Import/Export & Navicat Migration (Next)
-- [ ] Streaming Import/Export wizards (CSV, JSON/NDJSON, Excel `.xlsx`, SQL Dump).
-- [ ] Navicat `.ncx` connection import (AES-128-CBC / Blowfish decryption).
+### Milestone 3B — Streaming Import/Export & Navicat Migration (Completed)
+- [x] Streaming Import/Export wizards (CSV, JSON/NDJSON, Excel `.xlsx`, SQL Dump) with real-time progress events, cancellation, column mapping preview, and full BIGINT/DECIMAL/binary precision.
+- [x] Navicat `.ncx` connection import (pure-Rust AES-128-CBC / Blowfish decryption strictly in backend; zero plaintext secrets over IPC).
 
 ### Milestone 3C — Developer Productivity & Diagnostics (Planned)
 - [ ] SQL snippets library UI, `Mod+K` global object search / command palette.

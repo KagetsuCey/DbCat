@@ -666,3 +666,246 @@ export async function clearQueryHistory(connectionId?: string | null): Promise<v
   if (!isTauriRuntime()) return;
   await invoke<void>("clear_query_history", { connectionId: connectionId ?? null });
 }
+
+// ---------- Milestone 3B: Streaming Import / Export & Navicat .ncx ----------
+
+export type ExportFormat = "csv" | "json" | "ndjson" | "xlsx" | "sql";
+export type ImportFormat = "csv" | "json" | "xlsx";
+export type ImportMode = "insert" | "insert_ignore" | "replace";
+
+export interface TransferProgress {
+  task_id: string;
+  direction: "export" | "import";
+  processed_rows: number;
+  total_rows: number | null;
+  bytes_processed: number;
+  current_item: string | null;
+  done: boolean;
+  cancelled: boolean;
+  error: string | null;
+}
+
+export interface ExportOptions {
+  format: ExportFormat;
+  csv_delimiter?: string;
+  include_header?: boolean;
+  csv_bom?: boolean;
+  null_string?: string;
+  include_ddl?: boolean;
+  include_data?: boolean;
+  drop_table?: boolean;
+  disable_fk_checks?: boolean;
+  batch_size?: number;
+  json_pretty?: boolean;
+}
+
+export interface TransferResult {
+  processed_rows: number;
+  bytes_written: number;
+  cancelled: boolean;
+  output_path: string;
+  duration_ms: number;
+}
+
+export interface ImportPreview {
+  columns: string[];
+  sample_rows: string[][];
+  sheet_names: string[];
+  file_size_bytes: number;
+}
+
+export interface ColumnMapping {
+  source_index: number;
+  source_name: string;
+  target_column: string;
+}
+
+export interface ImportTableInput {
+  file_path: string;
+  format: ImportFormat;
+  csv_delimiter?: string;
+  has_header?: boolean;
+  sheet_name?: string | null;
+  column_mappings: ColumnMapping[];
+  mode?: ImportMode;
+  batch_size?: number;
+  empty_as_null?: boolean;
+  truncate_before_import?: boolean;
+  continue_on_error?: boolean;
+}
+
+export interface ImportResult {
+  inserted_rows: number;
+  failed_rows: number;
+  cancelled: boolean;
+  errors: string[];
+  duration_ms: number;
+}
+
+export interface SqlImportResult {
+  executed_statements: number;
+  failed_statements: number;
+  bytes_processed: number;
+  cancelled: boolean;
+  errors: string[];
+  duration_ms: number;
+}
+
+export interface NcxConnectionPreview {
+  index: number;
+  name: string;
+  db_type: string | null;
+  original_type: string;
+  supported: boolean;
+  host: string;
+  port: number;
+  username: string;
+  has_password: boolean;
+  password_decrypted: boolean;
+  tls_enabled: boolean;
+  ssh_enabled: boolean;
+  ssh_host: string | null;
+}
+
+export async function onTransferProgress(
+  handler: (progress: TransferProgress) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<TransferProgress>("transfer-progress", (event) => {
+    handler(event.payload);
+  });
+}
+
+export async function exportTable(params: {
+  connectionId: string;
+  database: string;
+  table: string;
+  filters?: TableFilter[] | null;
+  sort?: TableSort | null;
+  options: ExportOptions;
+  outputPath: string;
+  taskId: string;
+}): Promise<TransferResult> {
+  requireTauri();
+  return invoke<TransferResult>("export_table", {
+    connectionId: params.connectionId,
+    database: params.database,
+    table: params.table,
+    filters: params.filters ?? null,
+    sort: params.sort ?? null,
+    options: params.options,
+    outputPath: params.outputPath,
+    taskId: params.taskId,
+  });
+}
+
+export async function exportQuery(params: {
+  connectionId: string;
+  database?: string | null;
+  sql: string;
+  options: ExportOptions;
+  outputPath: string;
+  taskId: string;
+}): Promise<TransferResult> {
+  requireTauri();
+  return invoke<TransferResult>("export_query", {
+    connectionId: params.connectionId,
+    database: params.database ?? null,
+    sql: params.sql,
+    options: params.options,
+    outputPath: params.outputPath,
+    taskId: params.taskId,
+  });
+}
+
+export async function exportDatabaseSql(params: {
+  connectionId: string;
+  database: string;
+  tables: string[];
+  options: ExportOptions;
+  outputPath: string;
+  taskId: string;
+}): Promise<TransferResult> {
+  requireTauri();
+  return invoke<TransferResult>("export_database_sql", {
+    connectionId: params.connectionId,
+    database: params.database,
+    tables: params.tables,
+    options: params.options,
+    outputPath: params.outputPath,
+    taskId: params.taskId,
+  });
+}
+
+export async function previewImportFile(params: {
+  filePath: string;
+  format: ImportFormat;
+  csvDelimiter?: string;
+  hasHeader?: boolean;
+  sheetName?: string | null;
+}): Promise<ImportPreview> {
+  requireTauri();
+  return invoke<ImportPreview>("preview_import_file", {
+    filePath: params.filePath,
+    format: params.format,
+    csvDelimiter: params.csvDelimiter ?? ",",
+    hasHeader: params.hasHeader ?? true,
+    sheetName: params.sheetName ?? null,
+  });
+}
+
+export async function importTableData(params: {
+  connectionId: string;
+  database: string;
+  table: string;
+  input: ImportTableInput;
+  taskId: string;
+}): Promise<ImportResult> {
+  requireTauri();
+  return invoke<ImportResult>("import_table_data", {
+    connectionId: params.connectionId,
+    database: params.database,
+    table: params.table,
+    input: params.input,
+    taskId: params.taskId,
+  });
+}
+
+export async function importSqlFile(params: {
+  connectionId: string;
+  database?: string | null;
+  filePath: string;
+  continueOnError?: boolean;
+  taskId: string;
+}): Promise<SqlImportResult> {
+  requireTauri();
+  return invoke<SqlImportResult>("import_sql_file", {
+    connectionId: params.connectionId,
+    database: params.database ?? null,
+    filePath: params.filePath,
+    continueOnError: params.continueOnError ?? false,
+    taskId: params.taskId,
+  });
+}
+
+export async function cancelTransfer(taskId: string): Promise<boolean> {
+  requireTauri();
+  return invoke<boolean>("cancel_transfer", { taskId });
+}
+
+export async function previewNcxFile(filePath: string): Promise<NcxConnectionPreview[]> {
+  requireTauri();
+  return invoke<NcxConnectionPreview[]>("preview_ncx_file", { filePath });
+}
+
+export async function importNcxConnections(
+  filePath: string,
+  selectedIndices: number[],
+): Promise<ConnectionSummary[]> {
+  requireTauri();
+  return invoke<ConnectionSummary[]>("import_ncx_connections", {
+    filePath,
+    selectedIndices,
+  });
+}

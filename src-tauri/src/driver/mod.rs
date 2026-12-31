@@ -4,6 +4,7 @@ pub mod mutate;
 pub mod mysql;
 pub mod proxy;
 pub mod sql_split;
+pub mod transfer;
 pub mod tunnel;
 
 use serde::{Deserialize, Serialize};

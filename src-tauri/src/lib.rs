@@ -2,6 +2,7 @@ mod commands;
 mod crypto;
 mod driver;
 mod error;
+mod navicat;
 mod portable;
 mod storage;
 
@@ -13,6 +14,7 @@ use tracing_subscriber::EnvFilter;
 
 use crate::crypto::LocalVault;
 use crate::driver::manager::ConnectionManager;
+use crate::driver::transfer::TransferManager;
 use crate::portable::PortablePaths;
 use crate::storage::LocalStorage;
 
@@ -21,6 +23,7 @@ pub struct AppState {
     pub vault: Arc<LocalVault>,
     pub storage: LocalStorage,
     pub connections: ConnectionManager,
+    pub transfers: TransferManager,
     _log_guard: WorkerGuard,
 }
 
@@ -59,6 +62,7 @@ pub fn run() {
     let storage =
         LocalStorage::open(&paths.db_path).expect("Failed to initialize local SQLite storage");
     let connections = ConnectionManager::new();
+    let transfers = TransferManager::new();
 
     let webview_dir = paths.webview_dir.clone();
     let app_state = AppState {
@@ -66,6 +70,7 @@ pub fn run() {
         vault,
         storage,
         connections,
+        transfers,
         _log_guard: log_guard,
     };
 
@@ -104,6 +109,15 @@ pub fn run() {
             commands::cancel_query,
             commands::list_query_history,
             commands::clear_query_history,
+            commands::export_table,
+            commands::export_query,
+            commands::export_database_sql,
+            commands::preview_import_file,
+            commands::import_table_data,
+            commands::import_sql_file,
+            commands::cancel_transfer,
+            commands::preview_ncx_file,
+            commands::import_ncx_connections,
         ])
         .setup(move |app| {
             // Programmatically create the main window so WebView2 user data is strictly

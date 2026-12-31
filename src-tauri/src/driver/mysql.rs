@@ -343,7 +343,7 @@ fn escape_like_pattern(s: &str) -> String {
     out
 }
 
-fn build_filter_clause(filters: &[TableFilter]) -> Result<(String, Vec<Value>), AppError> {
+pub(crate) fn build_filter_clause(filters: &[TableFilter]) -> Result<(String, Vec<Value>), AppError> {
     if filters.is_empty() {
         return Ok((String::new(), Vec::new()));
     }
@@ -412,6 +412,22 @@ fn build_filter_clause(filters: &[TableFilter]) -> Result<(String, Vec<Value>), 
     }
 }
 
+pub(crate) fn build_order_clause(sort: Option<&TableSort>) -> Result<String, AppError> {
+    if let Some(s) = sort {
+        if !s.column.trim().is_empty() {
+            let dir = match s.direction {
+                SortDirection::Asc => "ASC",
+                SortDirection::Desc => "DESC",
+            };
+            return Ok(format!(
+                " ORDER BY {} {dir}",
+                quote_mysql_ident(s.column.trim())?
+            ));
+        }
+    }
+    Ok(String::new())
+}
+
 pub async fn browse_table(
     pool: &Pool,
     database: &str,
@@ -433,19 +449,7 @@ pub async fn browse_table(
     );
 
     let (where_sql, where_params) = build_filter_clause(filters)?;
-    let order_sql = if let Some(s) = sort {
-        if !s.column.trim().is_empty() {
-            let dir = match s.direction {
-                SortDirection::Asc => "ASC",
-                SortDirection::Desc => "DESC",
-            };
-            format!(" ORDER BY {} {dir}", quote_mysql_ident(s.column.trim())?)
-        } else {
-            String::new()
-        }
-    } else {
-        String::new()
-    };
+    let order_sql = build_order_clause(sort)?;
 
     let mut conn = pool
         .get_conn()
@@ -1723,6 +1727,208 @@ mod tests {
             )
             .await
             .map_err(|e| format!("drop: {e}"))?;
+
+            // Milestone 3B: streaming export & re-import round-trip (CSV, JSON, XLSX, SQL)
+            {
+                use crate::driver::transfer::{
+                    export_table, import_sql_file, import_table_data, ColumnMapping, ExportFormat,
+                    ExportOptions, ImportFormat, ImportMode, ImportTableInput,
+                };
+                use std::sync::atomic::AtomicBool;
+                use std::sync::Arc;
+                use uuid::Uuid;
+
+                let tmp_dir =
+                    std::env::temp_dir().join(format!("dbcat-e2e-transfer-{}", Uuid::new_v4()));
+                std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("tmp_dir: {e}"))?;
+                let cancel = Arc::new(AtomicBool::new(false));
+
+                let mut conn = pool.get_conn().await.map_err(|e| format!("conn: {e}"))?;
+                conn.query_drop(format!(
+                    "CREATE TABLE {quoted_db}.`xfer_src` (
+                        `id` BIGINT NOT NULL PRIMARY KEY,
+                        `amount` DECIMAL(18,6) NOT NULL,
+                        `label` VARCHAR(100) NULL
+                    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+                ))
+                .await
+                .map_err(|e| format!("create xfer_src: {e}"))?;
+                conn.query_drop(format!(
+                    "INSERT INTO {quoted_db}.`xfer_src` (`id`, `amount`, `label`) VALUES
+                        (9007199254740993, 1234567890.123456, '你好 DbCat'),
+                        (9007199254740994, 0.000001, NULL),
+                        (42, -99.500000, 'quote''here')"
+                ))
+                .await
+                .map_err(|e| format!("seed xfer_src: {e}"))?;
+                drop(conn);
+
+                let base_opts = |format: ExportFormat| ExportOptions {
+                    format,
+                    csv_delimiter: ",".into(),
+                    include_header: true,
+                    csv_bom: false,
+                    null_string: String::new(),
+                    include_ddl: true,
+                    include_data: true,
+                    drop_table: true,
+                    disable_fk_checks: true,
+                    batch_size: 2,
+                    json_pretty: true,
+                };
+
+                for (ext, ef, inf) in [
+                    ("csv", ExportFormat::Csv, ImportFormat::Csv),
+                    ("json", ExportFormat::Json, ImportFormat::Json),
+                    ("xlsx", ExportFormat::Xlsx, ImportFormat::Xlsx),
+                ] {
+                    let out_path = tmp_dir.join(format!("xfer.{ext}"));
+                    let exp = export_table(
+                        &pool,
+                        false,
+                        &test_db,
+                        "xfer_src",
+                        &[],
+                        None,
+                        &base_opts(ef),
+                        &out_path,
+                        &format!("e2e-exp-{ext}"),
+                        &cancel,
+                        |_| {},
+                    )
+                    .await
+                    .map_err(|e| format!("export {ext}: {e}"))?;
+                    if exp.processed_rows != 3 {
+                        return Err(format!("export {ext} rows mismatch: {}", exp.processed_rows));
+                    }
+
+                    // Preview exported file and map columns by name (matching ImportModal behavior).
+                    let preview =
+                        crate::driver::transfer::preview_import_file(&out_path, inf, ",", true, None)
+                            .map_err(|e| format!("preview {ext}: {e}"))?;
+                    let mapped: Vec<ColumnMapping> = preview
+                        .columns
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, col_name)| ColumnMapping {
+                            source_index: idx,
+                            source_name: col_name.clone(),
+                            target_column: col_name.clone(),
+                        })
+                        .collect();
+
+                    let dst_tbl = format!("xfer_dst_{ext}");
+                    let mut conn = pool.get_conn().await.map_err(|e| format!("conn: {e}"))?;
+                    conn.query_drop(format!(
+                        "CREATE TABLE {quoted_db}.`{dst_tbl}` LIKE {quoted_db}.`xfer_src`"
+                    ))
+                    .await
+                    .map_err(|e| format!("create {dst_tbl}: {e}"))?;
+                    drop(conn);
+
+                    let imp = import_table_data(
+                        &pool,
+                        false,
+                        &test_db,
+                        &dst_tbl,
+                        &ImportTableInput {
+                            file_path: out_path.to_string_lossy().into_owned(),
+                            format: inf,
+                            csv_delimiter: ",".into(),
+                            has_header: true,
+                            sheet_name: None,
+                            column_mappings: mapped,
+                            mode: ImportMode::Insert,
+                            batch_size: 2,
+                            empty_as_null: true,
+                            truncate_before_import: false,
+                            continue_on_error: false,
+                        },
+                        &format!("e2e-imp-{ext}"),
+                        &cancel,
+                        |_| {},
+                    )
+                    .await
+                    .map_err(|e| format!("import {ext}: {e}"))?;
+                    if imp.inserted_rows != 3 || imp.failed_rows != 0 {
+                        return Err(format!("import {ext} mismatch: {:?}", imp));
+                    }
+
+                    let page = browse_table(&pool, &test_db, &dst_tbl, 1, 10, &[], None)
+                        .await
+                        .map_err(|e| format!("verify {ext}: {e}"))?;
+                    if page.result.rows.len() != 3 {
+                        return Err(format!("verify {ext} count mismatch"));
+                    }
+                    // Verify BIGINT + DECIMAL + UTF-8 + NULL preservation
+                    let r_big = page
+                        .result
+                        .rows
+                        .iter()
+                        .find(|r| r[0] == CellValue::Int("9007199254740993".into()))
+                        .ok_or_else(|| format!("{ext} lost BIGINT precision!"))?;
+                    if r_big[1] != CellValue::Decimal("1234567890.123456".into())
+                        || r_big[2] != CellValue::Text("你好 DbCat".into())
+                    {
+                        return Err(format!("{ext} value mismatch: {:?}", r_big));
+                    }
+                    let r_null = page
+                        .result
+                        .rows
+                        .iter()
+                        .find(|r| r[0] == CellValue::Int("9007199254740994".into()))
+                        .ok_or_else(|| format!("{ext} missing null row"))?;
+                    if r_null[2] != CellValue::Null {
+                        return Err(format!("{ext} lost NULL: {:?}", r_null));
+                    }
+                    println!("[E2E {db_type:?}] Transfer {ext} round-trip OK");
+                }
+
+                // SQL dump export + drop + streaming re-import
+                let sql_path = tmp_dir.join("xfer.sql");
+                let exp_sql = export_table(
+                    &pool,
+                    false,
+                    &test_db,
+                    "xfer_src",
+                    &[],
+                    None,
+                    &base_opts(ExportFormat::Sql),
+                    &sql_path,
+                    "e2e-exp-sql",
+                    &cancel,
+                    |_| {},
+                )
+                .await
+                .map_err(|e| format!("export sql: {e}"))?;
+                if exp_sql.processed_rows != 3 {
+                    return Err(format!("export sql rows mismatch: {}", exp_sql.processed_rows));
+                }
+                let imp_sql = import_sql_file(
+                    &pool,
+                    false,
+                    Some(&test_db),
+                    &sql_path,
+                    false,
+                    "e2e-imp-sql",
+                    &cancel,
+                    |_| {},
+                )
+                .await
+                .map_err(|e| format!("import sql: {e}"))?;
+                if imp_sql.failed_statements != 0 || imp_sql.executed_statements < 4 {
+                    return Err(format!("import sql mismatch: {:?}", imp_sql));
+                }
+                let page_sql = browse_table(&pool, &test_db, "xfer_src", 1, 10, &[], None)
+                    .await
+                    .map_err(|e| format!("verify sql: {e}"))?;
+                if page_sql.result.rows.len() != 3 {
+                    return Err("verify sql count mismatch".into());
+                }
+                println!("[E2E {db_type:?}] Transfer sql dump round-trip OK");
+
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+            }
 
             Ok(())
         }

@@ -2,6 +2,7 @@ import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
   Code2,
   Database,
+  Download,
   FileCode2,
   Filter,
   FolderOpen,
@@ -15,6 +16,7 @@ import {
   Square,
   Table2,
   Trash2,
+  Upload,
   Wrench,
   X,
 } from "lucide-react";
@@ -409,6 +411,28 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
         </select>
 
         <div className="ml-auto flex items-center gap-1.5" style={{ color: "var(--text-muted)" }}>
+          <button
+            type="button"
+            disabled={!tab.connectionId || tab.isRunning || !tab.sql.trim()}
+            onClick={() => {
+              if (!tab.connectionId) return;
+              useWorkbenchStore.getState().openExportModal({
+                kind: "query",
+                connectionId: tab.connectionId,
+                database: tab.database,
+                sql: selection.trim() || tab.sql,
+              });
+            }}
+            className="flex cursor-pointer items-center gap-1 rounded border px-2 py-1 text-xs disabled:opacity-40"
+            style={{
+              borderColor: "var(--border-subtle)",
+              backgroundColor: "var(--bg-elevated)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <Download className="h-3.5 w-3.5" />
+            {t("query.exportResult")}
+          </button>
           <span>{t("query.maxRows")}</span>
           <select
             value={tab.maxRows}
@@ -578,6 +602,8 @@ function TableTabView({ tab }: { tab: TableTab }) {
   const toggleTableSort = useWorkbenchStore((s) => s.toggleTableSort);
   const openDdlTab = useWorkbenchStore((s) => s.openDdlTab);
   const openDesignTableTab = useWorkbenchStore((s) => s.openDesignTableTab);
+  const openExportModal = useWorkbenchStore((s) => s.openExportModal);
+  const openImportModal = useWorkbenchStore((s) => s.openImportModal);
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
   const addLogKey = useWorkbenchStore((s) => s.addLogKey);
 
@@ -657,6 +683,48 @@ function TableTabView({ tab }: { tab: TableTab }) {
           >
             <RefreshCw className={`h-3.5 w-3.5 ${tab.isLoading ? "animate-spin" : ""}`} />
             {t("table.refresh")}
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              openExportModal({
+                kind: "table",
+                connectionId: tab.connectionId,
+                database: tab.database,
+                table: tab.table,
+                filters: tab.filters,
+                sort: tab.sort,
+              })
+            }
+            className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
+            style={{
+              borderColor: "var(--border-subtle)",
+              backgroundColor: "var(--bg-elevated)",
+            }}
+          >
+            <Download className="h-3.5 w-3.5" />
+            {t("table.exportBtn")}
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              openImportModal({
+                kind: "table",
+                connectionId: tab.connectionId,
+                database: tab.database,
+                table: tab.table,
+              })
+            }
+            className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
+            style={{
+              borderColor: "var(--border-subtle)",
+              backgroundColor: "var(--bg-elevated)",
+            }}
+          >
+            <Upload className="h-3.5 w-3.5" />
+            {t("table.importBtn")}
           </button>
 
           <button

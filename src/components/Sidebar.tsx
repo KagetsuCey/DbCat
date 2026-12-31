@@ -7,6 +7,7 @@ import {
   Eye,
   FileCode2,
   Folder,
+  FolderInput,
   KeyRound,
   Loader2,
   Pencil,
@@ -53,6 +54,9 @@ export function Sidebar() {
   const openDdlTab = useWorkbenchStore((s) => s.openDdlTab);
   const openCreateTableTab = useWorkbenchStore((s) => s.openCreateTableTab);
   const openDesignTableTab = useWorkbenchStore((s) => s.openDesignTableTab);
+  const openExportModal = useWorkbenchStore((s) => s.openExportModal);
+  const openImportModal = useWorkbenchStore((s) => s.openImportModal);
+  const openNcxModal = useWorkbenchStore((s) => s.openNcxModal);
   const runTableMaintenanceAction = useWorkbenchStore((s) => s.runTableMaintenanceAction);
 
   const [filter, setFilter] = useState("");
@@ -174,6 +178,28 @@ export function Sidebar() {
           onClick: () => openQueryTab({ connectionId: connId, database: db }),
         },
         {
+          label: t("sidebar.ctxExportSqlDump"),
+          dividerBefore: true,
+          onClick: () => {
+            const objs = objectsByDb[dbCacheKey(connId, db)];
+            openExportModal({
+              kind: "database",
+              connectionId: connId,
+              database: db,
+              tables: objs ? objs.tables.map((tbl) => tbl.name) : [],
+            });
+          },
+        },
+        {
+          label: t("sidebar.ctxImportSqlFile"),
+          onClick: () =>
+            openImportModal({
+              kind: "sql_file",
+              connectionId: connId,
+              database: db,
+            }),
+        },
+        {
           label: t("sidebar.actionRefresh"),
           dividerBefore: true,
           onClick: () => {
@@ -229,6 +255,31 @@ export function Sidebar() {
           });
         },
       },
+      {
+        label: t("sidebar.ctxExportData"),
+        dividerBefore: true,
+        onClick: () =>
+          openExportModal({
+            kind: "table",
+            connectionId: connId,
+            database: db,
+            table,
+          }),
+      },
+      ...(!isView
+        ? [
+            {
+              label: t("sidebar.ctxImportData"),
+              onClick: () =>
+                openImportModal({
+                  kind: "table",
+                  connectionId: connId,
+                  database: db,
+                  table,
+                }),
+            },
+          ]
+        : []),
     ];
 
     if (!isView) {
@@ -283,10 +334,19 @@ export function Sidebar() {
         style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
       >
         <span>{t("sidebar.connections")}</span>
-        <div className="flex items-center gap-2">
+        <div className="flex items-center gap-1.5">
           <span className="font-mono text-xs" style={{ color: "var(--text-muted)" }}>
             {filtered.length}
           </span>
+          <button
+            type="button"
+            onClick={openNcxModal}
+            title={t("sidebar.importNcx")}
+            className="flex h-5 w-5 cursor-pointer items-center justify-center rounded opacity-75 hover:opacity-100"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            <FolderInput className="h-3.5 w-3.5" />
+          </button>
           <button
             type="button"
             onClick={openNewConnectionModal}

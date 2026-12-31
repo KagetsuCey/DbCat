@@ -110,6 +110,41 @@ interface ConnectionModalState {
   editing: ConnectionSummary | null;
 }
 
+export type ExportModalTarget =
+  | {
+      kind: "table";
+      connectionId: string;
+      database: string;
+      table: string;
+      filters?: TableFilter[];
+      sort?: TableSort | null;
+    }
+  | {
+      kind: "query";
+      connectionId: string;
+      database?: string;
+      sql: string;
+    }
+  | {
+      kind: "database";
+      connectionId: string;
+      database: string;
+      tables: string[];
+    };
+
+export type ImportModalTarget =
+  | {
+      kind: "table";
+      connectionId: string;
+      database: string;
+      table: string;
+    }
+  | {
+      kind: "sql_file";
+      connectionId: string;
+      database?: string;
+    };
+
 export function dbCacheKey(connId: string, db: string): string {
   return `${connId}::${db}`;
 }
@@ -199,6 +234,9 @@ interface WorkbenchState {
   columnsByTable: Record<string, ColumnInfo[]>;
   indexesByTable: Record<string, IndexInfo[]>;
   connectionModal: ConnectionModalState;
+  exportModal: ExportModalTarget | null;
+  importModal: ImportModalTarget | null;
+  ncxModalOpen: boolean;
   queryHistory: QueryHistoryItem[];
   logs: LogEntry[];
   queryCounter: number;
@@ -224,6 +262,12 @@ interface WorkbenchState {
   openNewConnectionModal: () => void;
   openEditConnectionModal: (conn: ConnectionSummary) => void;
   closeConnectionModal: () => void;
+  openExportModal: (target: ExportModalTarget) => void;
+  closeExportModal: () => void;
+  openImportModal: (target: ImportModalTarget) => void;
+  closeImportModal: () => void;
+  openNcxModal: () => void;
+  closeNcxModal: () => void;
   refreshConnections: () => Promise<void>;
   deleteConnectionAction: (id: string) => Promise<void>;
   connectAction: (id: string) => Promise<boolean>;
@@ -307,6 +351,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   columnsByTable: {},
   indexesByTable: {},
   connectionModal: { open: false, editing: null },
+  exportModal: null,
+  importModal: null,
+  ncxModalOpen: false,
   queryHistory: [],
   logs: [
     {
@@ -446,6 +493,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   openNewConnectionModal: () => set({ connectionModal: { open: true, editing: null } }),
   openEditConnectionModal: (conn) => set({ connectionModal: { open: true, editing: conn } }),
   closeConnectionModal: () => set({ connectionModal: { open: false, editing: null } }),
+  openExportModal: (target) => set({ exportModal: target }),
+  closeExportModal: () => set({ exportModal: null }),
+  openImportModal: (target) => set({ importModal: target }),
+  closeImportModal: () => set({ importModal: null }),
+  openNcxModal: () => set({ ncxModalOpen: true }),
+  closeNcxModal: () => set({ ncxModalOpen: false }),
 
   refreshConnections: async () => {
     try {

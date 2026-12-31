@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
@@ -12,6 +12,10 @@ use crate::driver::manager::ActivePool;
 use crate::driver::mutate;
 use crate::driver::mysql;
 use crate::driver::sql_split::{analyze_destructive_statements, split_sql_statements};
+use crate::driver::transfer::{
+    self, ExportOptions, ImportFormat, ImportPreview, ImportResult, ImportTableInput,
+    SqlImportResult, TransferProgress, TransferResult,
+};
 use crate::driver::{
     ColumnInfo, ConnectionConfig, ConnectionOptions, DatabaseObjects, DbType, DestructiveWarning,
     IndexInfo, MutationResult, PingResult, ProxyConfig, QueryExecutionResponse, SshConfig,
@@ -19,6 +23,7 @@ use crate::driver::{
     TableSort, TlsMode,
 };
 use crate::error::AppError;
+use crate::navicat::{self, NcxConnectionPreview};
 use crate::storage::{
     ConnectionSummary, NewQueryHistoryRecord, PasswordUpdate, QueryHistoryItem,
     UpsertConnectionRecord,
@@ -757,4 +762,379 @@ pub fn clear_query_history(
 ) -> Result<(), AppError> {
     ensure_unlocked(&state)?;
     state.storage.clear_query_history(connection_id.as_deref())
+}
+
+fn emit_progress(app: &AppHandle, progress: TransferProgress) {
+    let _ = app.emit("transfer-progress", &progress);
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn export_table(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    table: String,
+    filters: Option<Vec<TableFilter>>,
+    sort: Option<TableSort>,
+    options: ExportOptions,
+    output_path: String,
+    task_id: String,
+) -> Result<TransferResult, AppError> {
+    let active = ensure_active_pool(&state, &connection_id).await?;
+    let flag = state.transfers.register(task_id.clone()).await;
+    let path = std::path::PathBuf::from(output_path.trim());
+    let app_cb = app.clone();
+    let res = transfer::export_table(
+        &active.pool,
+        active.read_only,
+        &database,
+        &table,
+        filters.as_deref().unwrap_or(&[]),
+        sort.as_ref(),
+        &options,
+        &path,
+        &task_id,
+        &flag,
+        move |p| emit_progress(&app_cb, p),
+    )
+    .await;
+    state.transfers.unregister(&task_id).await;
+    if let Err(ref err) = res {
+        emit_progress(
+            &app,
+            TransferProgress {
+                task_id,
+                direction: "export".into(),
+                processed_rows: 0,
+                total_rows: None,
+                bytes_processed: 0,
+                current_item: Some(table),
+                done: true,
+                cancelled: false,
+                error: Some(err.to_string()),
+            },
+        );
+    }
+    res
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn export_query(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: Option<String>,
+    sql: String,
+    options: ExportOptions,
+    output_path: String,
+    task_id: String,
+) -> Result<TransferResult, AppError> {
+    if sql.len() > MAX_SQL_LENGTH {
+        return Err(AppError::InvalidInput(
+            "SQL payload exceeds maximum allowed size".into(),
+        ));
+    }
+    let active = ensure_active_pool(&state, &connection_id).await?;
+    let flag = state.transfers.register(task_id.clone()).await;
+    let path = std::path::PathBuf::from(output_path.trim());
+    let app_cb = app.clone();
+    let res = transfer::export_query(
+        &active.pool,
+        active.read_only,
+        database.as_deref(),
+        &sql,
+        &options,
+        &path,
+        &task_id,
+        &flag,
+        move |p| emit_progress(&app_cb, p),
+    )
+    .await;
+    state.transfers.unregister(&task_id).await;
+    if let Err(ref err) = res {
+        emit_progress(
+            &app,
+            TransferProgress {
+                task_id,
+                direction: "export".into(),
+                processed_rows: 0,
+                total_rows: None,
+                bytes_processed: 0,
+                current_item: None,
+                done: true,
+                cancelled: false,
+                error: Some(err.to_string()),
+            },
+        );
+    }
+    res
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn export_database_sql(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    tables: Vec<String>,
+    options: ExportOptions,
+    output_path: String,
+    task_id: String,
+) -> Result<TransferResult, AppError> {
+    let active = ensure_active_pool(&state, &connection_id).await?;
+    let flag = state.transfers.register(task_id.clone()).await;
+    let path = std::path::PathBuf::from(output_path.trim());
+    let app_cb = app.clone();
+    let res = transfer::export_database_sql(
+        &active.pool,
+        active.read_only,
+        &database,
+        &tables,
+        &options,
+        &path,
+        &task_id,
+        &flag,
+        move |p| emit_progress(&app_cb, p),
+    )
+    .await;
+    state.transfers.unregister(&task_id).await;
+    if let Err(ref err) = res {
+        emit_progress(
+            &app,
+            TransferProgress {
+                task_id,
+                direction: "export".into(),
+                processed_rows: 0,
+                total_rows: None,
+                bytes_processed: 0,
+                current_item: Some(database),
+                done: true,
+                cancelled: false,
+                error: Some(err.to_string()),
+            },
+        );
+    }
+    res
+}
+
+#[tauri::command]
+pub async fn preview_import_file(
+    state: State<'_, AppState>,
+    file_path: String,
+    format: ImportFormat,
+    csv_delimiter: Option<String>,
+    has_header: Option<bool>,
+    sheet_name: Option<String>,
+) -> Result<ImportPreview, AppError> {
+    ensure_unlocked(&state)?;
+    let delim = csv_delimiter.unwrap_or_else(|| ",".into());
+    let header = has_header.unwrap_or(true);
+    tokio::task::spawn_blocking(move || {
+        transfer::preview_import_file(
+            std::path::Path::new(file_path.trim()),
+            format,
+            &delim,
+            header,
+            sheet_name.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| AppError::Storage(format!("Preview task failed: {e}")))?
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn import_table_data(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    table: String,
+    input: ImportTableInput,
+    task_id: String,
+) -> Result<ImportResult, AppError> {
+    let active = ensure_active_pool(&state, &connection_id).await?;
+    let flag = state.transfers.register(task_id.clone()).await;
+    let app_cb = app.clone();
+    let res = transfer::import_table_data(
+        &active.pool,
+        active.read_only,
+        &database,
+        &table,
+        &input,
+        &task_id,
+        &flag,
+        move |p| emit_progress(&app_cb, p),
+    )
+    .await;
+    state.transfers.unregister(&task_id).await;
+    if let Err(ref err) = res {
+        emit_progress(
+            &app,
+            TransferProgress {
+                task_id,
+                direction: "import".into(),
+                processed_rows: 0,
+                total_rows: None,
+                bytes_processed: 0,
+                current_item: Some(table),
+                done: true,
+                cancelled: false,
+                error: Some(err.to_string()),
+            },
+        );
+    }
+    res
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn import_sql_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: Option<String>,
+    file_path: String,
+    continue_on_error: Option<bool>,
+    task_id: String,
+) -> Result<SqlImportResult, AppError> {
+    let active = ensure_active_pool(&state, &connection_id).await?;
+    let flag = state.transfers.register(task_id.clone()).await;
+    let path = std::path::PathBuf::from(file_path.trim());
+    let app_cb = app.clone();
+    let res = transfer::import_sql_file(
+        &active.pool,
+        active.read_only,
+        database.as_deref(),
+        &path,
+        continue_on_error.unwrap_or(false),
+        &task_id,
+        &flag,
+        move |p| emit_progress(&app_cb, p),
+    )
+    .await;
+    state.transfers.unregister(&task_id).await;
+    if let Err(ref err) = res {
+        emit_progress(
+            &app,
+            TransferProgress {
+                task_id,
+                direction: "import".into(),
+                processed_rows: 0,
+                total_rows: None,
+                bytes_processed: 0,
+                current_item: None,
+                done: true,
+                cancelled: false,
+                error: Some(err.to_string()),
+            },
+        );
+    }
+    res
+}
+
+#[tauri::command]
+pub async fn cancel_transfer(state: State<'_, AppState>, task_id: String) -> Result<bool, AppError> {
+    ensure_unlocked(&state)?;
+    Ok(state.transfers.cancel(&task_id).await)
+}
+
+#[tauri::command]
+pub async fn preview_ncx_file(
+    state: State<'_, AppState>,
+    file_path: String,
+) -> Result<Vec<NcxConnectionPreview>, AppError> {
+    ensure_unlocked(&state)?;
+    tokio::task::spawn_blocking(move || {
+        let parsed = navicat::parse_ncx_file(std::path::Path::new(file_path.trim()))?;
+        Ok(parsed.into_iter().map(|c| c.preview.clone()).collect())
+    })
+    .await
+    .map_err(|e| AppError::Storage(format!("NCX preview task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn import_ncx_connections(
+    state: State<'_, AppState>,
+    file_path: String,
+    selected_indices: Vec<usize>,
+) -> Result<Vec<ConnectionSummary>, AppError> {
+    ensure_unlocked(&state)?;
+    let parsed = tokio::task::spawn_blocking(move || {
+        navicat::parse_ncx_file(std::path::Path::new(file_path.trim()))
+    })
+    .await
+    .map_err(|e| AppError::Storage(format!("NCX import task failed: {e}")))??;
+
+    let mut saved = Vec::new();
+    for entry in parsed {
+        if !selected_indices.contains(&entry.preview.index) || !entry.preview.supported {
+            continue;
+        }
+        if entry.preview.host.trim().is_empty() || entry.preview.port == 0 {
+            continue;
+        }
+        let Some(db_type) = entry.preview.db_type.clone() else {
+            continue;
+        };
+        let db_pw_update = match entry.password.as_deref().filter(|p| !p.is_empty()) {
+            Some(pw) => PasswordUpdate::Set(Some(state.vault.encrypt_secret(pw)?)),
+            None => PasswordUpdate::Set(None),
+        };
+        let ssh_pw_update = match entry.ssh_secret.as_deref().filter(|p| !p.is_empty()) {
+            Some(pw) => PasswordUpdate::Set(Some(state.vault.encrypt_secret(pw)?)),
+            None => PasswordUpdate::Set(None),
+        };
+        let options = ConnectionOptions {
+            tls_mode: if entry.preview.tls_enabled {
+                TlsMode::Preferred
+            } else {
+                TlsMode::Disabled
+            },
+            accept_invalid_certs: false,
+            ca_cert_path: entry.ca_cert_path.clone(),
+            connect_timeout_secs: 10,
+            ssh: SshConfig {
+                enabled: entry.preview.ssh_enabled,
+                host: entry.preview.ssh_host.clone().unwrap_or_default(),
+                port: entry.ssh_port,
+                username: entry.ssh_username.clone(),
+                auth_type: entry.ssh_auth_type,
+                private_key_path: entry.ssh_key_path.clone(),
+            },
+            proxy: ProxyConfig::default(),
+        };
+        let options_json = serde_json::to_string(&options)
+            .map_err(|e| AppError::InvalidInput(format!("Invalid options: {e}")))?;
+
+        let summary = state.storage.save_connection(
+            &UpsertConnectionRecord {
+                id: Uuid::new_v4().to_string(),
+                group_id: None,
+                name: entry.preview.name.clone(),
+                db_type,
+                host: entry.preview.host.clone(),
+                port: entry.preview.port as i64,
+                username: if entry.preview.username.is_empty() {
+                    "root".into()
+                } else {
+                    entry.preview.username.clone()
+                },
+                database_name: None,
+                color_tag: Some("#38bdf8".into()),
+                read_only: false,
+                options_json,
+            },
+            db_pw_update,
+            ssh_pw_update,
+            PasswordUpdate::Set(None),
+        )?;
+        saved.push(summary);
+    }
+
+    Ok(saved)
 }
