@@ -10,14 +10,15 @@ use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
 
 use crate::crypto::LocalVault;
+use crate::driver::manager::ConnectionManager;
 use crate::portable::PortablePaths;
 use crate::storage::LocalStorage;
 
 pub struct AppState {
     pub paths: PortablePaths,
-    #[allow(dead_code)]
     pub vault: LocalVault,
     pub storage: LocalStorage,
+    pub connections: ConnectionManager,
     _log_guard: WorkerGuard,
 }
 
@@ -54,12 +55,14 @@ pub fn run() {
         LocalVault::load_or_create(&paths.key_path).expect("Failed to initialize local vault");
     let storage =
         LocalStorage::open(&paths.db_path).expect("Failed to initialize local SQLite storage");
+    let connections = ConnectionManager::new();
 
     let webview_dir = paths.webview_dir.clone();
     let app_state = AppState {
         paths,
         vault,
         storage,
+        connections,
         _log_guard: log_guard,
     };
 
@@ -70,6 +73,21 @@ pub fn run() {
             commands::get_settings,
             commands::set_setting,
             commands::list_connections,
+            commands::save_connection,
+            commands::delete_connection,
+            commands::test_connection,
+            commands::connect_connection,
+            commands::disconnect_connection,
+            commands::list_databases,
+            commands::list_database_objects,
+            commands::list_table_columns,
+            commands::list_table_indexes,
+            commands::get_table_ddl,
+            commands::browse_table,
+            commands::execute_sql,
+            commands::cancel_query,
+            commands::list_query_history,
+            commands::clear_query_history,
         ])
         .setup(move |app| {
             // Programmatically create the main window so WebView2 user data is strictly

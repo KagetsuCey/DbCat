@@ -3,10 +3,14 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use chrono::Utc;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
+
+const MAX_SETTING_KEY_LEN: usize = 128;
+const MAX_SETTING_VALUE_LEN: usize = 65_536;
+const MAX_HISTORY_LIMIT: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionSummary {
@@ -27,6 +31,20 @@ pub struct ConnectionSummary {
 }
 
 #[derive(Debug, Clone)]
+pub struct StoredConnectionRecord {
+    pub id: String,
+    pub name: String,
+    pub db_type: String,
+    pub host: String,
+    pub port: i64,
+    pub username: String,
+    pub encrypted_password: Option<String>,
+    pub database_name: Option<String>,
+    pub read_only: bool,
+    pub options_json: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct UpsertConnectionRecord {
     pub id: String,
     pub group_id: Option<String>,
@@ -35,19 +53,46 @@ pub struct UpsertConnectionRecord {
     pub host: String,
     pub port: i64,
     pub username: String,
-    pub encrypted_password: Option<String>,
     pub database_name: Option<String>,
     pub color_tag: Option<String>,
     pub read_only: bool,
     pub options_json: String,
 }
 
+#[derive(Debug, Clone)]
+pub enum PasswordUpdate {
+    KeepExisting,
+    Set(Option<String>),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QueryHistoryItem {
+    pub id: String,
+    pub connection_id: Option<String>,
+    pub database_name: Option<String>,
+    pub sql_text: String,
+    pub duration_ms: Option<i64>,
+    pub row_count: Option<i64>,
+    pub status: String,
+    pub error_message: Option<String>,
+    pub executed_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewQueryHistoryRecord {
+    pub id: String,
+    pub connection_id: Option<String>,
+    pub database_name: Option<String>,
+    pub sql_text: String,
+    pub duration_ms: Option<i64>,
+    pub row_count: Option<i64>,
+    pub status: String,
+    pub error_message: Option<String>,
+}
+
 pub struct LocalStorage {
     conn: Mutex<Connection>,
 }
-
-const MAX_SETTING_KEY_LEN: usize = 128;
-const MAX_SETTING_VALUE_LEN: usize = 65_536;
 
 impl LocalStorage {
     pub fn open(db_path: &Path) -> Result<Self, AppError> {
@@ -143,7 +188,9 @@ impl LocalStorage {
             .lock()
             .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
         let mut stmt = conn.prepare("SELECT key, value FROM app_settings")?;
-        let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
         let mut map = HashMap::new();
         for row in rows {
             let (k, v) = row?;
@@ -192,24 +239,7 @@ impl LocalStorage {
              FROM connections
              ORDER BY name ASC",
         )?;
-        let rows = stmt.query_map([], |row| {
-            Ok(ConnectionSummary {
-                id: row.get(0)?,
-                group_id: row.get(1)?,
-                name: row.get(2)?,
-                db_type: row.get(3)?,
-                host: row.get(4)?,
-                port: row.get(5)?,
-                username: row.get(6)?,
-                database_name: row.get(7)?,
-                color_tag: row.get(8)?,
-                read_only: row.get::<_, i64>(9)? != 0,
-                has_password: row.get(10)?,
-                options_json: row.get(11)?,
-                created_at: row.get(12)?,
-                updated_at: row.get(13)?,
-            })
-        })?;
+        let rows = stmt.query_map([], map_connection_summary)?;
 
         let mut list = Vec::new();
         for row in rows {
@@ -218,13 +248,61 @@ impl LocalStorage {
         Ok(list)
     }
 
-    #[allow(dead_code)]
-    pub fn upsert_connection(&self, record: &UpsertConnectionRecord) -> Result<(), AppError> {
+    pub fn get_connection(&self, id: &str) -> Result<Option<StoredConnectionRecord>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let rec = conn
+            .query_row(
+                "SELECT id, name, db_type, host, port, username, encrypted_password,
+                        database_name, read_only, options_json
+                 FROM connections
+                 WHERE id = ?1",
+                params![id],
+                |row| {
+                    Ok(StoredConnectionRecord {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        db_type: row.get(2)?,
+                        host: row.get(3)?,
+                        port: row.get(4)?,
+                        username: row.get(5)?,
+                        encrypted_password: row.get(6)?,
+                        database_name: row.get(7)?,
+                        read_only: row.get::<_, i64>(8)? != 0,
+                        options_json: row.get(9)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(rec)
+    }
+
+    pub fn save_connection(
+        &self,
+        record: &UpsertConnectionRecord,
+        password_update: PasswordUpdate,
+    ) -> Result<ConnectionSummary, AppError> {
         let conn = self
             .conn
             .lock()
             .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
         let now = Utc::now().to_rfc3339();
+
+        let existing_password: Option<Option<String>> = conn
+            .query_row(
+                "SELECT encrypted_password FROM connections WHERE id = ?1",
+                params![record.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let resolved_password: Option<String> = match password_update {
+            PasswordUpdate::KeepExisting => existing_password.flatten(),
+            PasswordUpdate::Set(val) => val,
+        };
+
         conn.execute(
             "INSERT INTO connections (
                 id, group_id, name, db_type, host, port, username, encrypted_password,
@@ -251,7 +329,7 @@ impl LocalStorage {
                 record.host,
                 record.port,
                 record.username,
-                record.encrypted_password,
+                resolved_password,
                 record.database_name,
                 record.color_tag,
                 if record.read_only { 1 } else { 0 },
@@ -259,8 +337,144 @@ impl LocalStorage {
                 now
             ],
         )?;
+
+        let summary = conn.query_row(
+            "SELECT id, group_id, name, db_type, host, port, username, database_name,
+                    color_tag, read_only, encrypted_password IS NOT NULL, options_json,
+                    created_at, updated_at
+             FROM connections
+             WHERE id = ?1",
+            params![record.id],
+            map_connection_summary,
+        )?;
+        Ok(summary)
+    }
+
+    pub fn delete_connection(&self, id: &str) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        conn.execute("DELETE FROM connections WHERE id = ?1", params![id])?;
         Ok(())
     }
+
+    pub fn insert_query_history(&self, item: &NewQueryHistoryRecord) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO query_history (
+                id, connection_id, database_name, sql_text, duration_ms,
+                row_count, status, error_message, executed_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                item.id,
+                item.connection_id,
+                item.database_name,
+                item.sql_text,
+                item.duration_ms,
+                item.row_count,
+                item.status,
+                item.error_message,
+                now
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_query_history(
+        &self,
+        connection_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<QueryHistoryItem>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let clamped = limit.clamp(1, MAX_HISTORY_LIMIT) as i64;
+        let mut list = Vec::new();
+
+        if let Some(cid) = connection_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, connection_id, database_name, sql_text, duration_ms,
+                        row_count, status, error_message, executed_at
+                 FROM query_history
+                 WHERE connection_id = ?1
+                 ORDER BY executed_at DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![cid, clamped], map_history_item)?;
+            for row in rows {
+                list.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, connection_id, database_name, sql_text, duration_ms,
+                        row_count, status, error_message, executed_at
+                 FROM query_history
+                 ORDER BY executed_at DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![clamped], map_history_item)?;
+            for row in rows {
+                list.push(row?);
+            }
+        }
+
+        Ok(list)
+    }
+
+    pub fn clear_query_history(&self, connection_id: Option<&str>) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        if let Some(cid) = connection_id {
+            conn.execute(
+                "DELETE FROM query_history WHERE connection_id = ?1",
+                params![cid],
+            )?;
+        } else {
+            conn.execute("DELETE FROM query_history", [])?;
+        }
+        Ok(())
+    }
+}
+
+fn map_connection_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionSummary> {
+    Ok(ConnectionSummary {
+        id: row.get(0)?,
+        group_id: row.get(1)?,
+        name: row.get(2)?,
+        db_type: row.get(3)?,
+        host: row.get(4)?,
+        port: row.get(5)?,
+        username: row.get(6)?,
+        database_name: row.get(7)?,
+        color_tag: row.get(8)?,
+        read_only: row.get::<_, i64>(9)? != 0,
+        has_password: row.get(10)?,
+        options_json: row.get(11)?,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
+}
+
+fn map_history_item(row: &rusqlite::Row<'_>) -> rusqlite::Result<QueryHistoryItem> {
+    Ok(QueryHistoryItem {
+        id: row.get(0)?,
+        connection_id: row.get(1)?,
+        database_name: row.get(2)?,
+        sql_text: row.get(3)?,
+        duration_ms: row.get(4)?,
+        row_count: row.get(5)?,
+        status: row.get(6)?,
+        error_message: row.get(7)?,
+        executed_at: row.get(8)?,
+    })
 }
 
 #[cfg(test)]
@@ -277,28 +491,35 @@ mod tests {
         (dir, db)
     }
 
+    fn sample_record(id: &str, name: &str) -> UpsertConnectionRecord {
+        UpsertConnectionRecord {
+            id: id.into(),
+            group_id: None,
+            name: name.into(),
+            db_type: "mysql".into(),
+            host: "127.0.0.1".into(),
+            port: 13306,
+            username: "dbcat".into(),
+            database_name: Some("dbcat_test".into()),
+            color_tag: Some("#22c55e".into()),
+            read_only: false,
+            options_json: "{}".into(),
+        }
+    }
+
     #[test]
     fn settings_and_connections_persist_across_reopen() {
         let (dir, db_path) = temp_db_path();
         {
             let storage = LocalStorage::open(&db_path).unwrap();
             storage.set_setting("theme", "light").unwrap();
-            storage
-                .upsert_connection(&UpsertConnectionRecord {
-                    id: "conn-1".into(),
-                    group_id: None,
-                    name: "Local MySQL".into(),
-                    db_type: "mysql".into(),
-                    host: "127.0.0.1".into(),
-                    port: 13306,
-                    username: "dbcat".into(),
-                    encrypted_password: Some("v1:abc:def".into()),
-                    database_name: Some("dbcat_test".into()),
-                    color_tag: Some("#22c55e".into()),
-                    read_only: false,
-                    options_json: "{}".into(),
-                })
+            let summary = storage
+                .save_connection(
+                    &sample_record("conn-1", "Local MySQL"),
+                    PasswordUpdate::Set(Some("v1:abc:def".into())),
+                )
                 .unwrap();
+            assert!(summary.has_password);
         }
 
         let reopened = LocalStorage::open(&db_path).unwrap();
@@ -309,6 +530,76 @@ mod tests {
         assert_eq!(connections.len(), 1);
         assert_eq!(connections[0].name, "Local MySQL");
         assert!(connections[0].has_password);
+
+        // KeepExisting preserves encrypted password
+        let updated = reopened
+            .save_connection(
+                &sample_record("conn-1", "Renamed MySQL"),
+                PasswordUpdate::KeepExisting,
+            )
+            .unwrap();
+        assert_eq!(updated.name, "Renamed MySQL");
+        assert!(updated.has_password);
+        let stored = reopened.get_connection("conn-1").unwrap().unwrap();
+        assert_eq!(stored.encrypted_password.as_deref(), Some("v1:abc:def"));
+
+        // Overwrite password with None clears it
+        let cleared = reopened
+            .save_connection(
+                &sample_record("conn-1", "Renamed MySQL"),
+                PasswordUpdate::Set(None),
+            )
+            .unwrap();
+        assert!(!cleared.has_password);
+
+        // Delete removes record
+        reopened.delete_connection("conn-1").unwrap();
+        assert!(reopened.list_connections().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_history_insert_list_and_clear() {
+        let (dir, db_path) = temp_db_path();
+        let storage = LocalStorage::open(&db_path).unwrap();
+
+        storage
+            .insert_query_history(&NewQueryHistoryRecord {
+                id: "h1".into(),
+                connection_id: Some("c1".into()),
+                database_name: Some("test_db".into()),
+                sql_text: "SELECT 1;".into(),
+                duration_ms: Some(12),
+                row_count: Some(1),
+                status: "success".into(),
+                error_message: None,
+            })
+            .unwrap();
+
+        storage
+            .insert_query_history(&NewQueryHistoryRecord {
+                id: "h2".into(),
+                connection_id: Some("c2".into()),
+                database_name: None,
+                sql_text: "SELECT bad;".into(),
+                duration_ms: Some(4),
+                row_count: None,
+                status: "error".into(),
+                error_message: Some("Unknown column".into()),
+            })
+            .unwrap();
+
+        assert_eq!(storage.list_query_history(None, 50).unwrap().len(), 2);
+        let c1_only = storage.list_query_history(Some("c1"), 50).unwrap();
+        assert_eq!(c1_only.len(), 1);
+        assert_eq!(c1_only[0].id, "h1");
+
+        storage.clear_query_history(Some("c1")).unwrap();
+        assert_eq!(storage.list_query_history(None, 50).unwrap().len(), 1);
+
+        storage.clear_query_history(None).unwrap();
+        assert!(storage.list_query_history(None, 50).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

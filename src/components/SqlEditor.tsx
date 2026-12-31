@@ -1,0 +1,196 @@
+import { useEffect, useRef } from "react";
+import { autocompletion, closeBrackets } from "@codemirror/autocomplete";
+import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
+import { MariaSQL, MySQL, sql } from "@codemirror/lang-sql";
+import { bracketMatching, defaultHighlightStyle, syntaxHighlighting } from "@codemirror/language";
+import { Compartment, EditorState } from "@codemirror/state";
+import { oneDark } from "@codemirror/theme-one-dark";
+import {
+  EditorView,
+  highlightActiveLine,
+  highlightActiveLineGutter,
+  keymap,
+  lineNumbers,
+} from "@codemirror/view";
+import type { ThemeMode } from "@/store/workbench";
+
+interface SqlEditorProps {
+  value: string;
+  onChange: (nextValue: string) => void;
+  onRun: (selectedText?: string) => void;
+  theme: ThemeMode;
+  dialect: "mysql" | "mariadb";
+  schema?: Record<string, string[]>;
+  defaultSchema?: string;
+  onSelectionChange?: (selection: string) => void;
+}
+
+const baseEditorTheme = EditorView.theme({
+  "&": {
+    height: "100%",
+    fontSize: "13.5px",
+    fontFamily:
+      '"JetBrains Mono", "Cascadia Code", "Fira Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+  },
+  ".cm-scroller": {
+    overflow: "auto",
+    lineHeight: "1.6",
+  },
+  ".cm-content": {
+    padding: "10px 0",
+  },
+  ".cm-gutters": {
+    borderRight: "1px solid var(--border-subtle)",
+    backgroundColor: "var(--bg-surface)",
+    color: "var(--text-muted)",
+  },
+  ".cm-focused": {
+    outline: "none",
+  },
+});
+
+const lightEditorTheme = EditorView.theme(
+  {
+    "&": {
+      backgroundColor: "#ffffff",
+      color: "#181c26",
+    },
+    ".cm-activeLine": {
+      backgroundColor: "rgba(2, 132, 199, 0.06)",
+    },
+    ".cm-activeLineGutter": {
+      backgroundColor: "rgba(2, 132, 199, 0.08)",
+    },
+    ".cm-cursor": {
+      borderLeftColor: "#0284c7",
+    },
+  },
+  { dark: false },
+);
+
+export function SqlEditor({
+  value,
+  onChange,
+  onRun,
+  theme,
+  dialect,
+  schema,
+  defaultSchema,
+  onSelectionChange,
+}: SqlEditorProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const viewRef = useRef<EditorView | null>(null);
+  const themeCompartmentRef = useRef(new Compartment());
+  const sqlCompartmentRef = useRef(new Compartment());
+
+  const onChangeRef = useRef(onChange);
+  const onRunRef = useRef(onRun);
+  const onSelectionRef = useRef(onSelectionChange);
+  onChangeRef.current = onChange;
+  onRunRef.current = onRun;
+  onSelectionRef.current = onSelectionChange;
+
+  const buildThemeExtension = (mode: ThemeMode) =>
+    mode === "dark"
+      ? [oneDark, baseEditorTheme]
+      : [syntaxHighlighting(defaultHighlightStyle, { fallback: true }), lightEditorTheme, baseEditorTheme];
+
+  const buildSqlExtension = (
+    d: "mysql" | "mariadb",
+    s?: Record<string, string[]>,
+    def?: string,
+  ) =>
+    sql({
+      dialect: d === "mariadb" ? MariaSQL : MySQL,
+      schema: s,
+      defaultSchema: def,
+      upperCaseKeywords: true,
+    });
+
+  useEffect(() => {
+    if (!containerRef.current) return;
+
+    const runShortcut = keymap.of([
+      {
+        key: "Mod-Enter",
+        run: (view) => {
+          const sel = view.state.selection.main;
+          const selected = sel.empty ? undefined : view.state.sliceDoc(sel.from, sel.to).trim();
+          onRunRef.current(selected || undefined);
+          return true;
+        },
+      },
+    ]);
+
+    const state = EditorState.create({
+      doc: value,
+      extensions: [
+        lineNumbers(),
+        highlightActiveLineGutter(),
+        highlightActiveLine(),
+        history(),
+        bracketMatching(),
+        closeBrackets(),
+        autocompletion(),
+        runShortcut,
+        keymap.of([...defaultKeymap, ...historyKeymap]),
+        themeCompartmentRef.current.of(buildThemeExtension(theme)),
+        sqlCompartmentRef.current.of(buildSqlExtension(dialect, schema, defaultSchema)),
+        EditorView.updateListener.of((update) => {
+          if (update.docChanged) {
+            onChangeRef.current(update.state.doc.toString());
+          }
+          if (update.selectionSet && onSelectionRef.current) {
+            const sel = update.state.selection.main;
+            const text = sel.empty ? "" : update.state.sliceDoc(sel.from, sel.to);
+            onSelectionRef.current(text);
+          }
+        }),
+      ],
+    });
+
+    const view = new EditorView({ state, parent: containerRef.current });
+    viewRef.current = view;
+
+    return () => {
+      view.destroy();
+      viewRef.current = null;
+    };
+    // Mount once; incremental updates handled via effects below.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Sync external document changes (e.g. switching tabs or loading DDL)
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    const current = view.state.doc.toString();
+    if (current !== value) {
+      view.dispatch({
+        changes: { from: 0, to: current.length, insert: value },
+      });
+    }
+  }, [value]);
+
+  // Reconfigure theme dynamically
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: themeCompartmentRef.current.reconfigure(buildThemeExtension(theme)),
+    });
+  }, [theme]);
+
+  // Reconfigure SQL dialect & schema completions dynamically
+  useEffect(() => {
+    const view = viewRef.current;
+    if (!view) return;
+    view.dispatch({
+      effects: sqlCompartmentRef.current.reconfigure(
+        buildSqlExtension(dialect, schema, defaultSchema),
+      ),
+    });
+  }, [dialect, schema, defaultSchema]);
+
+  return <div ref={containerRef} className="h-full w-full overflow-hidden select-text" />;
+}

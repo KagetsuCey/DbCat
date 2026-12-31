@@ -26,3 +26,4 @@ tracing-appender = "0.2"
 chrono = { version = "0.4", features = ["serde"] }
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
+mysql_async = { version = "0.37", default-features = false, features = ["default-rustls-ring", "client_ed25519"] }

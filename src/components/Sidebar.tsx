@@ -1,14 +1,53 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Database, Search, Server } from "lucide-react";
+import {
+  ChevronDown,
+  ChevronRight,
+  Columns3,
+  Database,
+  Eye,
+  FileCode2,
+  Folder,
+  KeyRound,
+  Loader2,
+  Pencil,
+  Plus,
+  RefreshCw,
+  Search,
+  Server,
+  Table2,
+  Trash2,
+  Unplug,
+} from "lucide-react";
 import { useI18n } from "@/i18n";
-import { useWorkbenchStore } from "@/store/workbench";
+import { dbCacheKey, tableCacheKey, useWorkbenchStore } from "@/store/workbench";
 
 export function Sidebar() {
   const { t } = useI18n();
   const sidebarWidth = useWorkbenchStore((s) => s.sidebarWidth);
   const setSidebarWidth = useWorkbenchStore((s) => s.setSidebarWidth);
   const connections = useWorkbenchStore((s) => s.connections);
+  const connectedIds = useWorkbenchStore((s) => s.connectedIds);
+  const databasesByConn = useWorkbenchStore((s) => s.databasesByConn);
+  const objectsByDb = useWorkbenchStore((s) => s.objectsByDb);
+  const columnsByTable = useWorkbenchStore((s) => s.columnsByTable);
+  const indexesByTable = useWorkbenchStore((s) => s.indexesByTable);
+
+  const openNewConnectionModal = useWorkbenchStore((s) => s.openNewConnectionModal);
+  const openEditConnectionModal = useWorkbenchStore((s) => s.openEditConnectionModal);
+  const deleteConnectionAction = useWorkbenchStore((s) => s.deleteConnectionAction);
+  const connectAction = useWorkbenchStore((s) => s.connectAction);
+  const disconnectAction = useWorkbenchStore((s) => s.disconnectAction);
+  const loadDatabases = useWorkbenchStore((s) => s.loadDatabases);
+  const loadDatabaseObjects = useWorkbenchStore((s) => s.loadDatabaseObjects);
+  const loadTableSchema = useWorkbenchStore((s) => s.loadTableSchema);
+  const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
+  const openTableTab = useWorkbenchStore((s) => s.openTableTab);
+  const openDdlTab = useWorkbenchStore((s) => s.openDdlTab);
+
   const [filter, setFilter] = useState("");
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [loadingNodes, setLoadingNodes] = useState<Record<string, boolean>>({});
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const cleanupResizeRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -34,20 +73,77 @@ export function Sidebar() {
     cleanupResizeRef.current?.();
     const startX = event.clientX;
     const startWidth = sidebarWidth;
-
-    const onMove = (e: MouseEvent) => {
-      setSidebarWidth(startWidth + (e.clientX - startX));
-    };
+    const onMove = (e: MouseEvent) => setSidebarWidth(startWidth + (e.clientX - startX));
     const cleanup = () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", cleanup);
       cleanupResizeRef.current = null;
     };
-
     cleanupResizeRef.current = cleanup;
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", cleanup);
   };
+
+  const toggleNode = (key: string) => {
+    setExpanded((prev) => ({ ...prev, [key]: !prev[key] }));
+  };
+
+  const withLoading = async (key: string, fn: () => Promise<void>) => {
+    setLoadingNodes((prev) => ({ ...prev, [key]: true }));
+    try {
+      await fn();
+    } finally {
+      setLoadingNodes((prev) => ({ ...prev, [key]: false }));
+    }
+  };
+
+  const handleToggleConn = async (connId: string) => {
+    const nodeKey = `conn:${connId}`;
+    const isOpen = !!expanded[nodeKey];
+    if (isOpen) {
+      toggleNode(nodeKey);
+      return;
+    }
+    if (!connectedIds[connId]) {
+      await withLoading(nodeKey, async () => {
+        const ok = await connectAction(connId);
+        if (ok) setExpanded((prev) => ({ ...prev, [nodeKey]: true }));
+      });
+    } else {
+      setExpanded((prev) => ({ ...prev, [nodeKey]: true }));
+      if (!databasesByConn[connId]) {
+        await withLoading(nodeKey, async () => {
+          await loadDatabases(connId);
+        });
+      }
+    }
+  };
+
+  const handleToggleDb = async (connId: string, db: string) => {
+    const nodeKey = `db:${dbCacheKey(connId, db)}`;
+    const isOpen = !!expanded[nodeKey];
+    toggleNode(nodeKey);
+    if (!isOpen && !objectsByDb[dbCacheKey(connId, db)]) {
+      await withLoading(nodeKey, async () => {
+        await loadDatabaseObjects(connId, db);
+      });
+    }
+  };
+
+  const handleToggleTable = async (connId: string, db: string, table: string) => {
+    const key = tableCacheKey(connId, db, table);
+    const nodeKey = `tbl:${key}`;
+    const isOpen = !!expanded[nodeKey];
+    toggleNode(nodeKey);
+    if (!isOpen && !columnsByTable[key]) {
+      await withLoading(nodeKey, async () => {
+        await loadTableSchema(connId, db, table);
+      });
+    }
+  };
+
+  const iconBtnClass =
+    "flex h-5 w-5 cursor-pointer items-center justify-center rounded opacity-70 hover:opacity-100";
 
   return (
     <aside
@@ -63,9 +159,20 @@ export function Sidebar() {
         style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
       >
         <span>{t("sidebar.connections")}</span>
-        <span className="font-mono text-xs" style={{ color: "var(--text-muted)" }}>
-          {filtered.length}
-        </span>
+        <div className="flex items-center gap-2">
+          <span className="font-mono text-xs" style={{ color: "var(--text-muted)" }}>
+            {filtered.length}
+          </span>
+          <button
+            type="button"
+            onClick={openNewConnectionModal}
+            title={t("sidebar.newConnection")}
+            className="flex h-5 w-5 cursor-pointer items-center justify-center rounded opacity-80 hover:opacity-100"
+            style={{ color: "var(--accent)" }}
+          >
+            <Plus className="h-4 w-4" />
+          </button>
+        </div>
       </div>
 
       <div className="p-2.5">
@@ -88,10 +195,10 @@ export function Sidebar() {
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-2.5 pb-2.5">
+      <div className="flex-1 overflow-y-auto px-1.5 pb-3 text-[13px]">
         {filtered.length === 0 ? (
           <div
-            className="mt-6 flex flex-col items-center rounded-md border border-dashed px-4 py-6 text-center"
+            className="mx-1 mt-6 flex flex-col items-center rounded-md border border-dashed px-4 py-6 text-center"
             style={{ borderColor: "var(--border-strong)", color: "var(--text-muted)" }}
           >
             <Server className="mb-2 h-7 w-7 opacity-60" />
@@ -99,29 +206,402 @@ export function Sidebar() {
               {t("sidebar.emptyTitle")}
             </p>
             <p className="mt-1.5 text-xs leading-relaxed">{t("sidebar.emptyDesc")}</p>
+            <button
+              type="button"
+              onClick={openNewConnectionModal}
+              className="mt-3 flex cursor-pointer items-center gap-1 rounded px-3 py-1 text-xs font-medium"
+              style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
+            >
+              <Plus className="h-3.5 w-3.5" />
+              {t("sidebar.newConnection")}
+            </button>
           </div>
         ) : (
           <ul className="space-y-0.5">
-            {filtered.map((conn) => (
-              <li
-                key={conn.id}
-                className="flex items-center gap-2 rounded px-2.5 py-2 text-[13px] transition-colors"
-                style={{ color: "var(--text-primary)" }}
-              >
-                <span
-                  className="h-2 w-2 shrink-0 rounded-full"
-                  style={{ backgroundColor: conn.color_tag ?? "var(--accent)" }}
-                />
-                <Database className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
-                <span className="truncate font-medium">{conn.name}</span>
-                <span
-                  className="ml-auto font-mono text-[11px] uppercase"
-                  style={{ color: "var(--text-muted)" }}
-                >
-                  {conn.db_type}
-                </span>
-              </li>
-            ))}
+            {filtered.map((conn) => {
+              const connKey = `conn:${conn.id}`;
+              const isConnOpen = !!expanded[connKey];
+              const isConnected = !!connectedIds[conn.id];
+              const isLoading = !!loadingNodes[connKey];
+              const dbs = databasesByConn[conn.id] ?? [];
+
+              return (
+                <li key={conn.id}>
+                  <div
+                    className="group flex cursor-pointer items-center gap-1.5 rounded px-2 py-1.5 transition-colors hover:bg-white/5"
+                    onClick={() => {
+                      void handleToggleConn(conn.id);
+                    }}
+                  >
+                    {isLoading ? (
+                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                    ) : isConnOpen ? (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-70" />
+                    )}
+                    <span
+                      className="h-2 w-2 shrink-0 rounded-full"
+                      style={{
+                        backgroundColor: isConnected
+                          ? "var(--success)"
+                          : (conn.color_tag ?? "var(--text-muted)"),
+                      }}
+                    />
+                    <span className="truncate font-medium">{conn.name}</span>
+                    {conn.read_only && (
+                      <span
+                        className="rounded px-1 text-[10px] font-medium"
+                        style={{
+                          backgroundColor: "rgba(245, 158, 11, 0.16)",
+                          color: "var(--warning)",
+                        }}
+                      >
+                        {t("sidebar.readOnlyBadge")}
+                      </span>
+                    )}
+
+                    <div
+                      className="ml-auto hidden items-center gap-0.5 group-hover:flex"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <button
+                        type="button"
+                        title={t("sidebar.actionNewQuery")}
+                        onClick={() => openQueryTab({ connectionId: conn.id })}
+                        className={iconBtnClass}
+                      >
+                        <FileCode2 className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        title={t("sidebar.actionRefresh")}
+                        onClick={() => {
+                          void withLoading(connKey, async () => {
+                            if (!connectedIds[conn.id]) await connectAction(conn.id);
+                            else await loadDatabases(conn.id);
+                          });
+                        }}
+                        className={iconBtnClass}
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        title={t("sidebar.actionEdit")}
+                        onClick={() => openEditConnectionModal(conn)}
+                        className={iconBtnClass}
+                      >
+                        <Pencil className="h-3 w-3" />
+                      </button>
+                      {isConnected && (
+                        <button
+                          type="button"
+                          title={t("sidebar.actionDisconnect")}
+                          onClick={() => {
+                            void disconnectAction(conn.id);
+                            setExpanded((prev) => ({ ...prev, [connKey]: false }));
+                          }}
+                          className={iconBtnClass}
+                        >
+                          <Unplug className="h-3 w-3" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        title={
+                          confirmDeleteId === conn.id
+                            ? t("sidebar.actionConfirmDelete")
+                            : t("sidebar.actionDelete")
+                        }
+                        onClick={() => {
+                          if (confirmDeleteId === conn.id) {
+                            setConfirmDeleteId(null);
+                            void deleteConnectionAction(conn.id);
+                          } else {
+                            setConfirmDeleteId(conn.id);
+                            setTimeout(() => {
+                              setConfirmDeleteId((prev) => (prev === conn.id ? null : prev));
+                            }, 3000);
+                          }
+                        }}
+                        className={iconBtnClass}
+                        style={{
+                          color: confirmDeleteId === conn.id ? "var(--danger)" : undefined,
+                          opacity: confirmDeleteId === conn.id ? 1 : undefined,
+                        }}
+                      >
+                        <Trash2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Databases */}
+                  {isConnOpen && (
+                    <ul className="ml-4 space-y-0.5 border-l pl-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                      {dbs.map((db) => {
+                        const dKey = dbCacheKey(conn.id, db);
+                        const dbNodeKey = `db:${dKey}`;
+                        const isDbOpen = !!expanded[dbNodeKey];
+                        const isDbLoading = !!loadingNodes[dbNodeKey];
+                        const objs = objectsByDb[dKey];
+                        const tablesFolderKey = `folder:t:${dKey}`;
+                        const viewsFolderKey = `folder:v:${dKey}`;
+                        const routinesFolderKey = `folder:r:${dKey}`;
+                        const isTablesOpen = expanded[tablesFolderKey] ?? true;
+                        const isViewsOpen = expanded[viewsFolderKey] ?? false;
+                        const isRoutinesOpen = expanded[routinesFolderKey] ?? false;
+
+                        return (
+                          <li key={db}>
+                            <div
+                              className="group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 hover:bg-white/5"
+                              onClick={() => {
+                                void handleToggleDb(conn.id, db);
+                              }}
+                            >
+                              {isDbLoading ? (
+                                <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                              ) : isDbOpen ? (
+                                <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+                              ) : (
+                                <ChevronRight className="h-3 w-3 shrink-0 opacity-70" />
+                              )}
+                              <Database
+                                className="h-3.5 w-3.5 shrink-0"
+                                style={{ color: "var(--accent)" }}
+                              />
+                              <span className="truncate font-mono text-xs">{db}</span>
+
+                              <div
+                                className="ml-auto hidden items-center gap-0.5 group-hover:flex"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  title={t("sidebar.actionNewQuery")}
+                                  onClick={() =>
+                                    openQueryTab({ connectionId: conn.id, database: db })
+                                  }
+                                  className={iconBtnClass}
+                                >
+                                  <FileCode2 className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  title={t("sidebar.actionRefresh")}
+                                  onClick={() => {
+                                    void withLoading(dbNodeKey, async () => {
+                                      await loadDatabaseObjects(conn.id, db);
+                                    });
+                                  }}
+                                  className={iconBtnClass}
+                                >
+                                  <RefreshCw className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </div>
+
+                            {isDbOpen && objs && (
+                              <div className="ml-3.5 space-y-0.5 border-l pl-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                                {/* Tables Folder */}
+                                <div
+                                  className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
+                                  style={{ color: "var(--text-secondary)" }}
+                                  onClick={() => toggleNode(tablesFolderKey)}
+                                >
+                                  {isTablesOpen ? (
+                                    <ChevronDown className="h-3 w-3 opacity-60" />
+                                  ) : (
+                                    <ChevronRight className="h-3 w-3 opacity-60" />
+                                  )}
+                                  <Folder className="h-3.5 w-3.5 opacity-70" />
+                                  <span>{t("sidebar.tables")}</span>
+                                  <span className="ml-auto font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                    {objs.tables.length}
+                                  </span>
+                                </div>
+                                {isTablesOpen && (
+                                  <ul className="ml-3 space-y-0.5">
+                                    {objs.tables.length === 0 ? (
+                                      <li className="px-2 py-0.5 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                                        {t("sidebar.none")}
+                                      </li>
+                                    ) : (
+                                      objs.tables.map((tbl) => {
+                                        const tKey = tableCacheKey(conn.id, db, tbl.name);
+                                        const tNodeKey = `tbl:${tKey}`;
+                                        const isTOpen = !!expanded[tNodeKey];
+                                        const isTLoading = !!loadingNodes[tNodeKey];
+                                        const cols = columnsByTable[tKey];
+                                        const idxs = indexesByTable[tKey];
+                                        return (
+                                          <li key={tbl.name}>
+                                            <div
+                                              className="group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
+                                              onClick={() => {
+                                                void openTableTab(conn.id, db, tbl.name);
+                                              }}
+                                            >
+                                              <button
+                                                type="button"
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  void handleToggleTable(conn.id, db, tbl.name);
+                                                }}
+                                                className="flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center opacity-70 hover:opacity-100"
+                                              >
+                                                {isTLoading ? (
+                                                  <Loader2 className="h-3 w-3 animate-spin" />
+                                                ) : isTOpen ? (
+                                                  <ChevronDown className="h-3 w-3" />
+                                                ) : (
+                                                  <ChevronRight className="h-3 w-3" />
+                                                )}
+                                              </button>
+                                              <Table2 className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                                              <span className="truncate font-mono">{tbl.name}</span>
+                                              <button
+                                                type="button"
+                                                title={t("sidebar.actionShowDdl")}
+                                                onClick={(e) => {
+                                                  e.stopPropagation();
+                                                  void openDdlTab(conn.id, db, tbl.name);
+                                                }}
+                                                className={`ml-auto hidden group-hover:flex ${iconBtnClass}`}
+                                              >
+                                                <FileCode2 className="h-3 w-3" />
+                                              </button>
+                                            </div>
+                                            {isTOpen && (cols || idxs) && (
+                                              <div className="ml-5 space-y-0.5 py-0.5 font-mono text-[11px]">
+                                                {cols && cols.length > 0 && (
+                                                  <>
+                                                    <div className="flex items-center gap-1 px-1 pt-0.5 font-sans text-[10px] uppercase" style={{ color: "var(--text-muted)" }}>
+                                                      <Columns3 className="h-3 w-3" />
+                                                      {t("sidebar.columns")}
+                                                    </div>
+                                                    {cols.map((col) => (
+                                                      <div key={col.name} className="flex items-center gap-1.5 px-1.5 py-0.5">
+                                                        {col.column_key === "PRI" && (
+                                                          <KeyRound className="h-3 w-3 shrink-0" style={{ color: "var(--warning)" }} />
+                                                        )}
+                                                        <span className="truncate">{col.name}</span>
+                                                        <span className="ml-auto shrink-0 text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                                          {col.data_type}
+                                                        </span>
+                                                      </div>
+                                                    ))}
+                                                  </>
+                                                )}
+                                                {idxs && idxs.length > 0 && (
+                                                  <>
+                                                    <div className="flex items-center gap-1 px-1 pt-1 font-sans text-[10px] uppercase" style={{ color: "var(--text-muted)" }}>
+                                                      {t("sidebar.indexes")}
+                                                    </div>
+                                                    {idxs.map((idx) => (
+                                                      <div key={idx.name} className="flex items-center gap-1.5 px-1.5 py-0.5">
+                                                        <span className="truncate">{idx.name}</span>
+                                                        <span className="ml-auto shrink-0 text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                                          {idx.non_unique ? "IDX" : "UNQ"}
+                                                        </span>
+                                                      </div>
+                                                    ))}
+                                                  </>
+                                                )}
+                                              </div>
+                                            )}
+                                          </li>
+                                        );
+                                      })
+                                    )}
+                                  </ul>
+                                )}
+
+                                {/* Views Folder */}
+                                {objs.views.length > 0 && (
+                                  <>
+                                    <div
+                                      className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
+                                      style={{ color: "var(--text-secondary)" }}
+                                      onClick={() => toggleNode(viewsFolderKey)}
+                                    >
+                                      {isViewsOpen ? (
+                                        <ChevronDown className="h-3 w-3 opacity-60" />
+                                      ) : (
+                                        <ChevronRight className="h-3 w-3 opacity-60" />
+                                      )}
+                                      <Eye className="h-3.5 w-3.5 opacity-70" />
+                                      <span>{t("sidebar.views")}</span>
+                                      <span className="ml-auto font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                        {objs.views.length}
+                                      </span>
+                                    </div>
+                                    {isViewsOpen && (
+                                      <ul className="ml-5 space-y-0.5">
+                                        {objs.views.map((v) => (
+                                          <li
+                                            key={v.name}
+                                            className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 font-mono text-xs hover:bg-white/5"
+                                            onClick={() => {
+                                              void openTableTab(conn.id, db, v.name);
+                                            }}
+                                          >
+                                            <Eye className="h-3 w-3 shrink-0 opacity-70" />
+                                            <span className="truncate">{v.name}</span>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    )}
+                                  </>
+                                )}
+
+                                {/* Routines Folder */}
+                                {objs.routines.length > 0 && (
+                                  <>
+                                    <div
+                                      className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
+                                      style={{ color: "var(--text-secondary)" }}
+                                      onClick={() => toggleNode(routinesFolderKey)}
+                                    >
+                                      {isRoutinesOpen ? (
+                                        <ChevronDown className="h-3 w-3 opacity-60" />
+                                      ) : (
+                                        <ChevronRight className="h-3 w-3 opacity-60" />
+                                      )}
+                                      <FileCode2 className="h-3.5 w-3.5 opacity-70" />
+                                      <span>{t("sidebar.routines")}</span>
+                                      <span className="ml-auto font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                        {objs.routines.length}
+                                      </span>
+                                    </div>
+                                    {isRoutinesOpen && (
+                                      <ul className="ml-5 space-y-0.5">
+                                        {objs.routines.map((r) => (
+                                          <li
+                                            key={`${r.routine_type}:${r.name}`}
+                                            className="flex items-center gap-1.5 px-1.5 py-0.5 font-mono text-xs"
+                                          >
+                                            <span className="truncate">{r.name}</span>
+                                            <span className="ml-auto text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                              {r.routine_type}
+                                            </span>
+                                          </li>
+                                        ))}
+                                      </ul>
+                                    )}
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>

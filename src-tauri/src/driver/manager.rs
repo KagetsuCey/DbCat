@@ -1,0 +1,128 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use mysql_async::prelude::Queryable;
+use mysql_async::Pool;
+use tokio::sync::RwLock;
+
+use crate::driver::mysql;
+use crate::driver::{ConnectionConfig, DbType, PingResult};
+use crate::error::AppError;
+
+#[derive(Clone)]
+pub struct ActivePool {
+    pub pool: Pool,
+    pub read_only: bool,
+    #[allow(dead_code)]
+    pub db_type: DbType,
+}
+
+#[derive(Clone)]
+struct RunningQuery {
+    connection_id: String,
+    thread_id: u32,
+}
+
+#[derive(Clone, Default)]
+pub struct ConnectionManager {
+    pools: Arc<RwLock<HashMap<String, ActivePool>>>,
+    running_queries: Arc<RwLock<HashMap<String, RunningQuery>>>,
+}
+
+impl ConnectionManager {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn connect(&self, config: &ConnectionConfig) -> Result<PingResult, AppError> {
+        let pool = mysql::create_pool(config, 4)?;
+        let ping = match mysql::ping_pool(&pool).await {
+            Ok(p) => p,
+            Err(err) => {
+                let _ = pool.disconnect().await;
+                return Err(err);
+            }
+        };
+
+        let old = {
+            let mut guard = self.pools.write().await;
+            guard.insert(
+                config.id.clone(),
+                ActivePool {
+                    pool,
+                    read_only: config.read_only,
+                    db_type: config.db_type,
+                },
+            )
+        };
+        if let Some(prev) = old {
+            let _ = prev.pool.disconnect().await;
+        }
+
+        Ok(ping)
+    }
+
+    pub async fn disconnect(&self, connection_id: &str) {
+        let removed = {
+            let mut guard = self.pools.write().await;
+            guard.remove(connection_id)
+        };
+        if let Some(active) = removed {
+            let _ = active.pool.disconnect().await;
+        }
+    }
+
+    pub async fn get_pool(&self, connection_id: &str) -> Option<ActivePool> {
+        let guard = self.pools.read().await;
+        guard.get(connection_id).cloned()
+    }
+
+    pub async fn register_running_query(
+        &self,
+        query_id: String,
+        connection_id: String,
+        thread_id: u32,
+    ) {
+        let mut guard = self.running_queries.write().await;
+        guard.insert(
+            query_id,
+            RunningQuery {
+                connection_id,
+                thread_id,
+            },
+        );
+    }
+
+    pub async fn unregister_running_query(&self, query_id: &str) {
+        let mut guard = self.running_queries.write().await;
+        guard.remove(query_id);
+    }
+
+    pub async fn cancel_query(&self, query_id: &str) -> Result<bool, AppError> {
+        let running = {
+            let guard = self.running_queries.read().await;
+            guard.get(query_id).cloned()
+        };
+        let Some(running) = running else {
+            return Ok(false);
+        };
+
+        let active = self
+            .get_pool(&running.connection_id)
+            .await
+            .ok_or_else(|| AppError::NotFound("Connection is no longer active".into()))?;
+
+        let mut conn = active
+            .pool
+            .get_conn()
+            .await
+            .map_err(|e| AppError::Driver(format!("Failed to open cancel connection: {e}")))?;
+
+        let kill_sql = format!("KILL QUERY {}", running.thread_id);
+        conn.query_drop(kill_sql)
+            .await
+            .map_err(|e| AppError::Driver(format!("Failed to cancel query: {e}")))?;
+
+        Ok(true)
+    }
+}

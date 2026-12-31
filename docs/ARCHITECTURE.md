@@ -4,12 +4,14 @@ DbCat is a lightweight, cross-platform, **portable-first** desktop database tool
 
 ## 1. Tech Stack
 
-- **Desktop Runtime**: Tauri v2 (`rustls` only when network drivers are added — zero OpenSSL dependency).
+- **Desktop Runtime**: Tauri v2 with strict local CSP (`src-tauri/tauri.conf.json`).
 - **Backend Language**: Rust (edition 2021), `tokio` async runtime, bundled SQLite via `rusqlite`.
-- **Frontend**: React 19, TypeScript, Vite 8, Tailwind CSS v4, Zustand, `lucide-react`.
-- **Planned Phase 1 Core UI Libraries**:
-  - **CodeMirror 6** (`@codemirror/lang-sql`) for lightweight SQL editing and schema-aware completion.
-  - **TanStack Table + TanStack Virtual** for constant-DOM virtualized data grids.
+- **Database Driver (Phase 1)**: `mysql_async 0.37` with `default-rustls-ring` + `client_ed25519` (pure Rust TLS — zero OpenSSL dependency).
+- **Frontend**: React 19, TypeScript 7, Vite 8, Tailwind CSS v4, Zustand, `lucide-react`.
+- **Editor & Grid**:
+  - **CodeMirror 6** (`@codemirror/lang-sql`) for lightweight SQL editing, dark/light themes, and schema-aware completion.
+  - **TanStack Virtual** (`@tanstack/react-virtual`) for constant-DOM virtualized data grids with column resizing, cell inspection, and TSV/CSV/JSON copy.
+- **Localization**: Zero-dependency, type-safe bilingual i18n (`zh-CN` / `en-US`) persisted in `data/dbcat.db`.
 
 ## 2. Portable-First (Zero Host & Registry Pollution)
 
@@ -37,9 +39,9 @@ DbCat/
 
 `src-tauri/tauri.conf.json` intentionally declares `"windows": []`. The `main` window is constructed programmatically inside Rust `setup()` using `WebviewWindowBuilder::data_directory(paths.webview_dir.clone())`, redirecting all WebView2 profile/cache/localStorage files inside `data/webview/`.
 
-### Windows Distribution
+### Windows Distribution & Dev Launcher
 
-Release bundling defaults to portable distribution (`"bundle": { "active": false, "targets": [] }`) rather than MSI/NSIS installers that write uninstall keys to the Windows Registry.
+Release bundling defaults to portable distribution (`"bundle": { "active": false, "targets": [] }`) rather than MSI/NSIS installers that write uninstall keys to the Windows Registry. On Windows, `start-dev.bat` wraps `vfox` `RUSTFLAGS` / `RUSTDOCFLAGS` inside `setlocal` / `endlocal` so no environment variables leak to the host.
 
 ### Read-Only Install Directory Note (macOS / Linux)
 
@@ -48,22 +50,53 @@ When deployed inside a read-only mount (e.g., an unmounted macOS DMG or Linux `/
 ## 3. Local Credential Encryption (`LocalVault`)
 
 - **Cipher**: `ChaCha20-Poly1305` AEAD (pure Rust).
-- **Key Storage**: `data/vault.key` formatted as versioned JSON:
+- **Memory Hygiene**: `LocalVault` disables `Clone` and wipes key bytes and temporary serialization/decoding buffers via `zeroize` on drop.
+- **Key Storage**: `data/vault.key` created with `create_new(true)` (and mode `0o600` on Unix) in versioned JSON:
   ```json
   { "version": 1, "mode": "portable", "key_b64": "<32-byte random key>" }
   ```
 - **Ciphertext Envelope**: `v1:<nonce_b64>:<ciphertext_b64>` (fresh 96-bit random nonce per encryption).
+- **Backend-Only Decryption**: Plaintext passwords are decrypted strictly inside Rust IPC handlers and are never returned to the frontend.
 - **Future Upgrade Path**: `mode` can evolve to `"master_password"` using `Argon2id` key derivation to wrap the data encryption key without changing stored connection records.
 
-## 4. Database Driver & Dialect Abstraction
+## 4. Database Driver & Dialect Layer (`src-tauri/src/driver/`)
 
-All database engines live behind `src-tauri/src/driver/` with a unified async interface:
+- **`mod.rs`**: Shared DTOs (`DbType`, `TlsMode`, `ConnectionOptions`, `DatabaseObjects`, `ColumnInfo`, `IndexInfo`, `CellValue`, `QueryResultSet`, `TablePageResponse`).
+- **`sql_split.rs`**: Quote/comment-aware SQL statement splitter, read-only keyword allowlist guard, and `quote_mysql_ident` identifier escaping.
+- **`mysql.rs`**: Async MySQL / MariaDB operations over `mysql_async::Pool` (ping with timeout, metadata queries via parameterized `information_schema`, `SHOW CREATE TABLE`, paginated browsing, multi-statement streaming with `max_rows` truncation).
+- **`manager.rs`**: Per-connection isolated pools and running query tracking for `KILL QUERY <thread_id>` cancellation.
 
-- **Phase 1 Targets**: MySQL / MariaDB (`DbType::Mysql`, `DbType::Mariadb`).
-- **Precision Safety**: `BIGINT`, `BIGINT UNSIGNED`, and `DECIMAL` values are serialized as strings (`CellValue::Int(String)`, `CellValue::Decimal(String)`) to avoid IEEE-754 precision loss in JavaScript numbers.
-- **Result Safety**: Table browsing enforces default pagination and query cancellation hooks (`KILL QUERY`).
-- **IPC Error Contract**: Every Tauri command returns `Result<T, AppError>`, serialized as:
-  ```json
-  { "code": "storage_error", "message": "human-readable details" }
-  ```
-- **Cross-Platform Shortcuts**: UI shortcuts use a `Mod` abstraction mapped to `⌘` on macOS and `Ctrl` on Windows/Linux.
+### Precision & Wire-Protocol Safety
+
+- `BIGINT`, `BIGINT UNSIGNED`, and `DECIMAL` values are serialized as strings (`CellValue::Int(String)`, `CellValue::Decimal(String)`) to avoid IEEE-754 precision loss in JavaScript numbers.
+- Text-protocol `FLOAT` / `DOUBLE` byte payloads are parsed into `CellValue::Float(f64)` (non-finite values safely fall back to `Text`).
+- Binary string columns (`character_set == 63` with `BINARY_FLAG`) display accurately as `VARBINARY` / `BINARY` and render hex previews (`0x...`) truncated at 4 KB.
+- Connections flagged `read_only = true` block non-read statements before execution and set `SET SESSION TRANSACTION READ ONLY`.
+
+### IPC Error Contract
+
+Every Tauri command returns `Result<T, AppError>`, serialized as:
+
+```json
+{ "code": "storage_error", "message": "human-readable details" }
+```
+
+### Cross-Platform Shortcuts
+
+UI shortcuts use a `Mod` abstraction mapped to `⌘` on macOS and `Ctrl` on Windows/Linux (`Mod+T`, `Mod+B`, `Mod+J`, `Mod+Enter`).
+
+## 5. Live E2E Verification (No Committed Credentials)
+
+An env-driven `#[ignore]` integration test (`driver::mysql::tests::live_e2e_suite`) verifies plain/TLS ping, metadata, DDL, pagination, precision-safe decoding, read-only guard, and `KILL QUERY` against live servers and always drops its temporary database afterward.
+
+Pass target credentials strictly via per-command environment variables (never store them in the repo):
+
+- `DBCAT_TEST_HOST`
+- `DBCAT_TEST_PORT`
+- `DBCAT_TEST_TYPE` (`mysql` or `mariadb`)
+- `DBCAT_TEST_USER`
+- `DBCAT_TEST_PASS`
+
+```powershell
+cargo test --manifest-path src-tauri/Cargo.toml live_e2e_suite -- --ignored --nocapture
+```

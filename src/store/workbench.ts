@@ -1,22 +1,72 @@
 import { create } from "zustand";
 import { type Locale, type MessageKey, detectDefaultLocale, translate } from "@/i18n";
 import {
+  type ColumnInfo,
   type ConnectionSummary,
+  type DatabaseObjects,
+  type IndexInfo,
+  type QueryExecutionResponse,
+  type QueryHistoryItem,
   type RuntimeInfo,
+  type TablePageResponse,
+  browseTable,
+  cancelQuery,
+  clearQueryHistory,
+  connectConnection,
+  deleteConnection,
+  disconnectConnection,
+  executeSql,
+  formatIpcError,
   getRuntimeInfo,
   getSettings,
+  getTableDdl,
   listConnections,
+  listDatabaseObjects,
+  listDatabases,
+  listQueryHistory,
+  listTableColumns,
+  listTableIndexes,
   setSetting,
 } from "@/lib/ipc";
 
 export type ThemeMode = "dark" | "light";
+export type BottomPanelTab = "logs" | "history";
 
-export interface WorkbenchTab {
+export interface WelcomeTab {
   id: string;
-  type: "welcome" | "query";
-  queryIndex?: number;
-  sql?: string;
+  type: "welcome";
 }
+
+export interface QueryTab {
+  id: string;
+  type: "query";
+  queryIndex: number;
+  titleOverride?: string;
+  connectionId?: string;
+  database?: string;
+  sql: string;
+  maxRows: number;
+  isRunning: boolean;
+  activeQueryId?: string;
+  response?: QueryExecutionResponse;
+  error?: string;
+  activeResultIndex: number;
+}
+
+export interface TableTab {
+  id: string;
+  type: "table";
+  connectionId: string;
+  database: string;
+  table: string;
+  page: number;
+  pageSize: number;
+  isLoading: boolean;
+  pageData?: TablePageResponse;
+  error?: string;
+}
+
+export type WorkbenchTab = WelcomeTab | QueryTab | TableTab;
 
 export interface LogEntry {
   id: string;
@@ -27,46 +77,28 @@ export interface LogEntry {
   message?: string;
 }
 
-interface WorkbenchState {
-  theme: ThemeMode;
-  locale: Locale;
-  sidebarWidth: number;
-  sidebarCollapsed: boolean;
-  bottomPanelHeight: number;
-  bottomPanelOpen: boolean;
-  tabs: WorkbenchTab[];
-  activeTabId: string;
-  runtimeInfo: RuntimeInfo | null;
-  connections: ConnectionSummary[];
-  logs: LogEntry[];
-  queryCounter: number;
-  hydrated: boolean;
+interface ConnectionModalState {
+  open: boolean;
+  editing: ConnectionSummary | null;
+}
 
-  hydrate: () => Promise<void>;
-  setTheme: (theme: ThemeMode) => Promise<void>;
-  toggleTheme: () => Promise<void>;
-  setLocale: (locale: Locale) => Promise<void>;
-  toggleLocale: () => Promise<void>;
-  setSidebarWidth: (width: number) => void;
-  toggleSidebar: () => void;
-  setBottomPanelHeight: (height: number) => void;
-  toggleBottomPanel: () => void;
-  openQueryTab: () => void;
-  closeTab: (id: string) => void;
-  setActiveTab: (id: string) => void;
-  updateTabSql: (id: string, sql: string) => void;
-  addLog: (level: LogEntry["level"], message: string) => void;
-  addLogKey: (
-    level: LogEntry["level"],
-    key: MessageKey,
-    params?: Record<string, string | number>,
-  ) => void;
-  clearLogs: () => void;
+export function dbCacheKey(connId: string, db: string): string {
+  return `${connId}::${db}`;
+}
+
+export function tableCacheKey(connId: string, db: string, table: string): string {
+  return `${connId}::${db}::${table}`;
 }
 
 function nowTime(): string {
-  const d = new Date();
-  return d.toTimeString().slice(0, 8);
+  return new Date().toTimeString().slice(0, 8);
+}
+
+function makeQueryId(): string {
+  if (typeof crypto !== "undefined" && "randomUUID" in crypto) {
+    return crypto.randomUUID();
+  }
+  return `q-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
 function applyThemeAttr(theme: ThemeMode) {
@@ -86,17 +118,101 @@ applyLocaleAttr(initialLocale);
 
 let hydrateInFlight = false;
 
+interface WorkbenchState {
+  theme: ThemeMode;
+  locale: Locale;
+  sidebarWidth: number;
+  sidebarCollapsed: boolean;
+  bottomPanelHeight: number;
+  bottomPanelOpen: boolean;
+  bottomPanelTab: BottomPanelTab;
+  tabs: WorkbenchTab[];
+  activeTabId: string;
+  runtimeInfo: RuntimeInfo | null;
+  connections: ConnectionSummary[];
+  connectedIds: Record<string, { serverVersion: string }>;
+  databasesByConn: Record<string, string[]>;
+  objectsByDb: Record<string, DatabaseObjects>;
+  columnsByTable: Record<string, ColumnInfo[]>;
+  indexesByTable: Record<string, IndexInfo[]>;
+  connectionModal: ConnectionModalState;
+  queryHistory: QueryHistoryItem[];
+  logs: LogEntry[];
+  queryCounter: number;
+  hydrated: boolean;
+
+  hydrate: () => Promise<void>;
+  setTheme: (theme: ThemeMode) => Promise<void>;
+  toggleTheme: () => Promise<void>;
+  setLocale: (locale: Locale) => Promise<void>;
+  toggleLocale: () => Promise<void>;
+  setSidebarWidth: (width: number) => void;
+  toggleSidebar: () => void;
+  setBottomPanelHeight: (height: number) => void;
+  toggleBottomPanel: () => void;
+  setBottomPanelTab: (tab: BottomPanelTab) => void;
+
+  openNewConnectionModal: () => void;
+  openEditConnectionModal: (conn: ConnectionSummary) => void;
+  closeConnectionModal: () => void;
+  refreshConnections: () => Promise<void>;
+  deleteConnectionAction: (id: string) => Promise<void>;
+  connectAction: (id: string) => Promise<boolean>;
+  disconnectAction: (id: string) => Promise<void>;
+  loadDatabases: (connId: string) => Promise<string[]>;
+  loadDatabaseObjects: (connId: string, db: string) => Promise<DatabaseObjects | null>;
+  loadTableSchema: (connId: string, db: string, table: string) => Promise<void>;
+
+  openQueryTab: (opts?: {
+    connectionId?: string;
+    database?: string;
+    initialSql?: string;
+    titleOverride?: string;
+  }) => void;
+  openTableTab: (connectionId: string, database: string, table: string) => Promise<void>;
+  loadTablePage: (tabId: string, page?: number, pageSize?: number) => Promise<void>;
+  openDdlTab: (connectionId: string, database: string, table: string) => Promise<void>;
+  closeTab: (id: string) => void;
+  setActiveTab: (id: string) => void;
+  updateQueryTab: (
+    id: string,
+    patch: Partial<
+      Pick<QueryTab, "connectionId" | "database" | "sql" | "maxRows" | "activeResultIndex">
+    >,
+  ) => void;
+  runQueryInTab: (tabId: string, sqlOverride?: string) => Promise<void>;
+  cancelQueryInTab: (tabId: string) => Promise<void>;
+
+  refreshQueryHistory: () => Promise<void>;
+  clearQueryHistoryAction: () => Promise<void>;
+  addLog: (level: LogEntry["level"], message: string) => void;
+  addLogKey: (
+    level: LogEntry["level"],
+    key: MessageKey,
+    params?: Record<string, string | number>,
+  ) => void;
+  clearLogs: () => void;
+}
+
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   theme: "dark",
   locale: initialLocale,
-  sidebarWidth: 280,
+  sidebarWidth: 290,
   sidebarCollapsed: false,
   bottomPanelHeight: 200,
   bottomPanelOpen: true,
+  bottomPanelTab: "logs",
   tabs: [{ id: "welcome", type: "welcome" }],
   activeTabId: "welcome",
   runtimeInfo: null,
   connections: [],
+  connectedIds: {},
+  databasesByConn: {},
+  objectsByDb: {},
+  columnsByTable: {},
+  indexesByTable: {},
+  connectionModal: { open: false, editing: null },
+  queryHistory: [],
   logs: [
     {
       id: "boot-1",
@@ -112,10 +228,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (get().hydrated || hydrateInFlight) return;
     hydrateInFlight = true;
     try {
-      const [info, settings, connections] = await Promise.all([
+      const [info, settings, connections, history] = await Promise.all([
         getRuntimeInfo(),
         getSettings(),
         listConnections(),
+        listQueryHistory(null, 100),
       ]);
 
       const nextTheme: ThemeMode = settings.theme === "light" ? "light" : "dark";
@@ -130,6 +247,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       set((state) => ({
         runtimeInfo: info,
         connections,
+        queryHistory: history,
         theme: nextTheme,
         locale: nextLocale,
         hydrated: true,
@@ -152,8 +270,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         ],
       }));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      get().addLogKey("error", "logs.hydrateFailed", { error: msg });
+      get().addLogKey("error", "logs.hydrateFailed", { error: formatIpcError(err) });
     } finally {
       hydrateInFlight = false;
     }
@@ -165,14 +282,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     try {
       await setSetting("theme", theme);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      get().addLogKey("warn", "logs.themePersistFailed", { error: msg });
+      get().addLogKey("warn", "logs.themePersistFailed", { error: formatIpcError(err) });
     }
   },
 
   toggleTheme: async () => {
-    const next: ThemeMode = get().theme === "dark" ? "light" : "dark";
-    await get().setTheme(next);
+    await get().setTheme(get().theme === "dark" ? "light" : "dark");
   },
 
   setLocale: async (locale) => {
@@ -181,40 +296,172 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     try {
       await setSetting("locale", locale);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      get().addLogKey("warn", "logs.localePersistFailed", { error: msg });
+      get().addLogKey("warn", "logs.localePersistFailed", { error: formatIpcError(err) });
     }
   },
 
   toggleLocale: async () => {
-    const next: Locale = get().locale === "zh-CN" ? "en-US" : "zh-CN";
-    await get().setLocale(next);
+    await get().setLocale(get().locale === "zh-CN" ? "en-US" : "zh-CN");
   },
 
-  setSidebarWidth: (width) => {
-    set({ sidebarWidth: Math.max(200, Math.min(520, width)) });
+  setSidebarWidth: (width) => set({ sidebarWidth: Math.max(220, Math.min(540, width)) }),
+  toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
+  setBottomPanelHeight: (height) => set({ bottomPanelHeight: Math.max(120, Math.min(460, height)) }),
+  toggleBottomPanel: () => set((s) => ({ bottomPanelOpen: !s.bottomPanelOpen })),
+  setBottomPanelTab: (tab) => {
+    set({ bottomPanelTab: tab, bottomPanelOpen: true });
+    if (tab === "history") void get().refreshQueryHistory();
   },
 
-  toggleSidebar: () => {
-    set((state) => ({ sidebarCollapsed: !state.sidebarCollapsed }));
+  openNewConnectionModal: () => set({ connectionModal: { open: true, editing: null } }),
+  openEditConnectionModal: (conn) => set({ connectionModal: { open: true, editing: conn } }),
+  closeConnectionModal: () => set({ connectionModal: { open: false, editing: null } }),
+
+  refreshConnections: async () => {
+    try {
+      const connections = await listConnections();
+      set({ connections });
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+    }
   },
 
-  setBottomPanelHeight: (height) => {
-    set({ bottomPanelHeight: Math.max(120, Math.min(460, height)) });
+  deleteConnectionAction: async (id) => {
+    const conn = get().connections.find((c) => c.id === id);
+    try {
+      await deleteConnection(id);
+      set((state) => {
+        const nextConnected = { ...state.connectedIds };
+        delete nextConnected[id];
+        const nextDbs = { ...state.databasesByConn };
+        delete nextDbs[id];
+        const nextObjs = Object.fromEntries(
+          Object.entries(state.objectsByDb).filter(([k]) => !k.startsWith(`${id}::`)),
+        );
+        const nextCols = Object.fromEntries(
+          Object.entries(state.columnsByTable).filter(([k]) => !k.startsWith(`${id}::`)),
+        );
+        const nextIdxs = Object.fromEntries(
+          Object.entries(state.indexesByTable).filter(([k]) => !k.startsWith(`${id}::`)),
+        );
+        return {
+          connections: state.connections.filter((c) => c.id !== id),
+          connectedIds: nextConnected,
+          databasesByConn: nextDbs,
+          objectsByDb: nextObjs,
+          columnsByTable: nextCols,
+          indexesByTable: nextIdxs,
+        };
+      });
+      get().addLogKey("info", "logs.connectionDeleted", { name: conn?.name ?? id });
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+    }
   },
 
-  toggleBottomPanel: () => {
-    set((state) => ({ bottomPanelOpen: !state.bottomPanelOpen }));
+  connectAction: async (id) => {
+    const conn = get().connections.find((c) => c.id === id);
+    try {
+      const ping = await connectConnection(id);
+      set((state) => ({
+        connectedIds: {
+          ...state.connectedIds,
+          [id]: { serverVersion: ping.server_version },
+        },
+      }));
+      get().addLogKey("info", "logs.connected", {
+        name: conn?.name ?? id,
+        version: ping.server_version,
+        ms: ping.latency_ms,
+      });
+      await get().loadDatabases(id);
+      return true;
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+      set({ bottomPanelOpen: true, bottomPanelTab: "logs" });
+      return false;
+    }
   },
 
-  openQueryTab: () => {
+  disconnectAction: async (id) => {
+    const conn = get().connections.find((c) => c.id === id);
+    try {
+      await disconnectConnection(id);
+      set((state) => {
+        const nextConnected = { ...state.connectedIds };
+        delete nextConnected[id];
+        return { connectedIds: nextConnected };
+      });
+      get().addLogKey("info", "logs.disconnected", { name: conn?.name ?? id });
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+    }
+  },
+
+  loadDatabases: async (connId) => {
+    try {
+      const dbs = await listDatabases(connId);
+      set((state) => ({
+        databasesByConn: { ...state.databasesByConn, [connId]: dbs },
+      }));
+      return dbs;
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+      return [];
+    }
+  },
+
+  loadDatabaseObjects: async (connId, db) => {
+    try {
+      const objs = await listDatabaseObjects(connId, db);
+      set((state) => ({
+        objectsByDb: { ...state.objectsByDb, [dbCacheKey(connId, db)]: objs },
+      }));
+      return objs;
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+      return null;
+    }
+  },
+
+  loadTableSchema: async (connId, db, table) => {
+    try {
+      const [cols, idxs] = await Promise.all([
+        listTableColumns(connId, db, table),
+        listTableIndexes(connId, db, table),
+      ]);
+      const key = tableCacheKey(connId, db, table);
+      set((state) => ({
+        columnsByTable: { ...state.columnsByTable, [key]: cols },
+        indexesByTable: { ...state.indexesByTable, [key]: idxs },
+      }));
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+    }
+  },
+
+  openQueryTab: (opts) => {
     const n = get().queryCounter;
     const id = `query-${n}-${Date.now()}`;
-    const newTab: WorkbenchTab = {
+    const defaultConnId =
+      opts?.connectionId ??
+      Object.keys(get().connectedIds)[0] ??
+      get().connections[0]?.id ??
+      undefined;
+    const conn = defaultConnId ? get().connections.find((c) => c.id === defaultConnId) : undefined;
+    const defaultDb = opts?.database ?? conn?.database_name ?? undefined;
+
+    const newTab: QueryTab = {
       id,
       type: "query",
       queryIndex: n,
-      sql: translate(get().locale, "query.initialSql"),
+      titleOverride: opts?.titleOverride,
+      connectionId: defaultConnId,
+      database: defaultDb,
+      sql: opts?.initialSql ?? translate(get().locale, "query.initialSql"),
+      maxRows: 1000,
+      isRunning: false,
+      activeResultIndex: 0,
     };
     set((state) => ({
       tabs: [...state.tabs, newTab],
@@ -223,21 +470,106 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }));
   },
 
+  openTableTab: async (connectionId, database, table) => {
+    const existing = get().tabs.find(
+      (t): t is TableTab =>
+        t.type === "table" &&
+        t.connectionId === connectionId &&
+        t.database === database &&
+        t.table === table,
+    );
+    if (existing) {
+      set({ activeTabId: existing.id });
+      if (!existing.pageData && !existing.isLoading) {
+        await get().loadTablePage(existing.id, existing.page, existing.pageSize);
+      }
+      return;
+    }
+
+    const id = `table-${connectionId}-${database}-${table}`;
+    const newTab: TableTab = {
+      id,
+      type: "table",
+      connectionId,
+      database,
+      table,
+      page: 1,
+      pageSize: 200,
+      isLoading: true,
+    };
+    set((state) => ({
+      tabs: [...state.tabs, newTab],
+      activeTabId: id,
+    }));
+    await get().loadTablePage(id, 1, 200);
+  },
+
+  loadTablePage: async (tabId, page, pageSize) => {
+    const current = get().tabs.find((t): t is TableTab => t.id === tabId && t.type === "table");
+    if (!current) return;
+    const nextPage = page ?? current.page;
+    const nextSize = pageSize ?? current.pageSize;
+
+    set((state) => ({
+      tabs: state.tabs.map((t) =>
+        t.id === tabId && t.type === "table"
+          ? { ...t, page: nextPage, pageSize: nextSize, isLoading: true, error: undefined }
+          : t,
+      ),
+    }));
+
+    try {
+      const data = await browseTable(
+        current.connectionId,
+        current.database,
+        current.table,
+        nextPage,
+        nextSize,
+      );
+      set((state) => ({
+        tabs: state.tabs.map((t) =>
+          t.id === tabId && t.type === "table"
+            ? { ...t, pageData: data, isLoading: false, error: undefined }
+            : t,
+        ),
+      }));
+    } catch (err) {
+      const msg = formatIpcError(err);
+      set((state) => ({
+        tabs: state.tabs.map((t) =>
+          t.id === tabId && t.type === "table" ? { ...t, isLoading: false, error: msg } : t,
+        ),
+      }));
+      get().addLogKey("error", "logs.actionFailed", { error: msg });
+    }
+  },
+
+  openDdlTab: async (connectionId, database, table) => {
+    try {
+      const ddl = await getTableDdl(connectionId, database, table);
+      get().openQueryTab({
+        connectionId,
+        database,
+        initialSql: `${ddl}\n`,
+        titleOverride: `${table}.sql`,
+      });
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+      set({ bottomPanelOpen: true, bottomPanelTab: "logs" });
+    }
+  },
+
   closeTab: (id) => {
     set((state) => {
       const idx = state.tabs.findIndex((t) => t.id === id);
       if (idx === -1) return state;
       const nextTabs = state.tabs.filter((t) => t.id !== id);
       if (nextTabs.length === 0) {
-        return {
-          tabs: [{ id: "welcome", type: "welcome" }],
-          activeTabId: "welcome",
-        };
+        return { tabs: [{ id: "welcome", type: "welcome" }], activeTabId: "welcome" };
       }
       let nextActive = state.activeTabId;
       if (state.activeTabId === id) {
-        const fallback = nextTabs[Math.max(0, idx - 1)];
-        nextActive = fallback.id;
+        nextActive = nextTabs[Math.max(0, idx - 1)].id;
       }
       return { tabs: nextTabs, activeTabId: nextActive };
     });
@@ -245,10 +577,101 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   setActiveTab: (id) => set({ activeTabId: id }),
 
-  updateTabSql: (id, sql) => {
+  updateQueryTab: (id, patch) => {
     set((state) => ({
-      tabs: state.tabs.map((t) => (t.id === id ? { ...t, sql } : t)),
+      tabs: state.tabs.map((t) => (t.id === id && t.type === "query" ? { ...t, ...patch } : t)),
     }));
+  },
+
+  runQueryInTab: async (tabId, sqlOverride) => {
+    const tab = get().tabs.find((t): t is QueryTab => t.id === tabId && t.type === "query");
+    if (!tab || tab.isRunning) return;
+    if (!tab.connectionId) {
+      set((state) => ({
+        tabs: state.tabs.map((t) =>
+          t.id === tabId && t.type === "query"
+            ? { ...t, error: translate(state.locale, "query.noConnectionHint") }
+            : t,
+        ),
+      }));
+      return;
+    }
+
+    const sqlToRun = (sqlOverride ?? tab.sql).trim();
+    if (!sqlToRun) return;
+
+    const queryId = makeQueryId();
+    set((state) => ({
+      tabs: state.tabs.map((t) =>
+        t.id === tabId && t.type === "query"
+          ? {
+              ...t,
+              isRunning: true,
+              activeQueryId: queryId,
+              error: undefined,
+              activeResultIndex: 0,
+            }
+          : t,
+      ),
+    }));
+
+    try {
+      const response = await executeSql({
+        connectionId: tab.connectionId,
+        database: tab.database || null,
+        sql: sqlToRun,
+        queryId,
+        maxRows: tab.maxRows,
+      });
+      set((state) => ({
+        tabs: state.tabs.map((t) =>
+          t.id === tabId && t.type === "query"
+            ? { ...t, isRunning: false, activeQueryId: undefined, response, error: undefined }
+            : t,
+        ),
+      }));
+      void get().refreshQueryHistory();
+    } catch (err) {
+      const msg = formatIpcError(err);
+      set((state) => ({
+        tabs: state.tabs.map((t) =>
+          t.id === tabId && t.type === "query"
+            ? { ...t, isRunning: false, activeQueryId: undefined, error: msg }
+            : t,
+        ),
+      }));
+      get().addLogKey("error", "logs.actionFailed", { error: msg });
+      void get().refreshQueryHistory();
+    }
+  },
+
+  cancelQueryInTab: async (tabId) => {
+    const tab = get().tabs.find((t): t is QueryTab => t.id === tabId && t.type === "query");
+    if (!tab?.activeQueryId) return;
+    try {
+      await cancelQuery(tab.activeQueryId);
+      get().addLogKey("warn", "logs.queryCancelled");
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+    }
+  },
+
+  refreshQueryHistory: async () => {
+    try {
+      const queryHistory = await listQueryHistory(null, 100);
+      set({ queryHistory });
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+    }
+  },
+
+  clearQueryHistoryAction: async () => {
+    try {
+      await clearQueryHistory(null);
+      set({ queryHistory: [] });
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+    }
   },
 
   addLog: (level, message) => {

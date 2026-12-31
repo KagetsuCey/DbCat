@@ -1,5 +1,6 @@
 import { useEffect } from "react";
 import { BottomPanel } from "@/components/BottomPanel";
+import { ConnectionModal } from "@/components/ConnectionModal";
 import { Sidebar } from "@/components/Sidebar";
 import { StatusBar } from "@/components/StatusBar";
 import { TabWorkspace } from "@/components/TabWorkspace";
@@ -47,6 +48,7 @@ export function App() {
         </div>
       </main>
       <StatusBar />
+      <ConnectionModal />
     </div>
   );
 }

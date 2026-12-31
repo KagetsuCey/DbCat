@@ -21,11 +21,10 @@ export function TopBar() {
   const bottomPanelOpen = useWorkbenchStore((s) => s.bottomPanelOpen);
   const toggleBottomPanel = useWorkbenchStore((s) => s.toggleBottomPanel);
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
-  const addLogKey = useWorkbenchStore((s) => s.addLogKey);
+  const openNewConnectionModal = useWorkbenchStore((s) => s.openNewConnectionModal);
 
   const handleNewConnection = () => {
-    addLogKey("info", "logs.newConnectionComingSoon");
-    if (!bottomPanelOpen) toggleBottomPanel();
+    openNewConnectionModal();
   };
 
   return (
@@ -72,7 +71,7 @@ export function TopBar() {
 
         <button
           type="button"
-          onClick={openQueryTab}
+          onClick={() => openQueryTab()}
           title={t("topBar.newQuery") + ` (${formatShortcut("Mod+T")})`}
           className="flex cursor-pointer items-center gap-1.5 rounded border px-3 py-1.5 text-[13px] font-medium transition-colors"
           style={{
