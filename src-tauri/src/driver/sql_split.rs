@@ -1,3 +1,4 @@
+use crate::driver::DestructiveWarning;
 use crate::error::AppError;
 
 /// Splits a SQL script into individual statements on `;` while ignoring
@@ -172,77 +173,56 @@ pub fn split_sql_statements(input: &str) -> Vec<String> {
     statements
 }
 
-/// Checks whether a single SQL statement begins with a read-only keyword.
+/// Checks whether a single SQL statement begins with a read-only keyword and
+/// does not contain top-level write/DDL keywords inside a CTE or MySQL executable comment.
 /// Used as a defense-in-depth guard when a connection is flagged `read_only`.
 pub fn is_read_only_statement(sql: &str) -> bool {
-    let keyword = leading_keyword(sql);
-    matches!(
-        keyword.as_deref(),
-        Some(
-            "SELECT"
-                | "SHOW"
-                | "DESCRIBE"
-                | "DESC"
-                | "EXPLAIN"
-                | "WITH"
-                | "VALUES"
-                | "TABLE"
-                | "USE"
-                | "HELP"
-        )
-    )
-}
-
-fn leading_keyword(sql: &str) -> Option<String> {
-    let chars: Vec<char> = sql.chars().collect();
-    let mut i = 0;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        let next = chars.get(i + 1).copied();
-
-        if ch.is_whitespace() {
-            i += 1;
-            continue;
-        }
-        if ch == '-' && next == Some('-') {
-            i += 2;
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
+    let tokens = extract_tokens_with_depth(sql);
+    let Some((first, _)) = tokens.first() else {
+        return false;
+    };
+    match first.as_str() {
+        "WITH" => {
+            let mut has_read_main = false;
+            for (tok, depth) in &tokens {
+                if *depth != 0 {
+                    continue;
+                }
+                if matches!(
+                    tok.as_str(),
+                    "INSERT"
+                        | "UPDATE"
+                        | "DELETE"
+                        | "REPLACE"
+                        | "DROP"
+                        | "ALTER"
+                        | "CREATE"
+                        | "TRUNCATE"
+                        | "CALL"
+                        | "SET"
+                        | "GRANT"
+                        | "REVOKE"
+                        | "LOCK"
+                        | "UNLOCK"
+                        | "RENAME"
+                        | "LOAD"
+                        | "DO"
+                ) {
+                    return false;
+                }
+                if matches!(tok.as_str(), "SELECT" | "TABLE" | "VALUES") {
+                    has_read_main = true;
+                }
             }
-            continue;
+            has_read_main
         }
-        if ch == '#' {
-            i += 1;
-            while i < chars.len() && chars[i] != '\n' {
-                i += 1;
-            }
-            continue;
+        "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "VALUES" | "TABLE" | "USE"
+        | "HELP" => {
+            // Also block executable comments or trailing write keywords at depth 0 for SELECT ... FOR UPDATE?
+            // (SELECT ... INTO OUTFILE/DUMPFILE is still blocked only when DDL/DML keywords appear.)
+            true
         }
-        if ch == '/' && next == Some('*') {
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
-            }
-            i += 2;
-            continue;
-        }
-        break;
-    }
-
-    if i >= chars.len() {
-        return None;
-    }
-
-    let mut word = String::new();
-    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
-        word.push(chars[i].to_ascii_uppercase());
-        i += 1;
-    }
-    if word.is_empty() {
-        None
-    } else {
-        Some(word)
+        _ => false,
     }
 }
 
@@ -258,6 +238,209 @@ pub fn quote_mysql_ident(ident: &str) -> Result<String, AppError> {
     }
     let escaped = ident.replace('`', "``");
     Ok(format!("`{escaped}`"))
+}
+
+/// Extracts uppercase SQL keywords paired with their parenthesis nesting depth,
+/// stripping regular comments and string/identifier literal contents while still
+/// lexing inside MySQL conditional executable comments (`/*!50000 ... */`).
+fn extract_tokens_with_depth(sql: &str) -> Vec<(String, usize)> {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    let mut depth: usize = 0;
+    let mut in_exec_comment = false;
+    let mut tokens = Vec::new();
+
+    while i < chars.len() {
+        let ch = chars[i];
+        let next = chars.get(i + 1).copied();
+
+        if ch.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        // Closing marker of MySQL executable comment
+        if in_exec_comment && ch == '*' && next == Some('/') {
+            in_exec_comment = false;
+            i += 2;
+            continue;
+        }
+        // Comments
+        if ch == '-' && next == Some('-') {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '#' {
+            i += 1;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && next == Some('*') {
+            if chars.get(i + 2).copied() == Some('!') {
+                // MySQL conditional executable comment: skip `/*!` and optional version digits
+                i += 3;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                in_exec_comment = true;
+                continue;
+            }
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        }
+        // String literals (skip content completely)
+        if ch == '\'' || ch == '"' {
+            let quote = ch;
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == quote {
+                    if chars.get(i + 1).copied() == Some(quote) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Backtick identifier (skip content)
+        if ch == '`' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == '`' {
+                    if chars.get(i + 1).copied() == Some('`') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if ch == '(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if ch == ')' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let mut word = String::new();
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                word.push(chars[i].to_ascii_uppercase());
+                i += 1;
+            }
+            tokens.push((word, depth));
+            continue;
+        }
+
+        i += 1;
+    }
+
+    tokens
+}
+
+/// Detects potentially destructive SQL statements requiring explicit user confirmation.
+pub fn analyze_destructive_statements(statements: &[String]) -> Vec<DestructiveWarning> {
+    let mut warnings = Vec::new();
+    for (idx, stmt) in statements.iter().enumerate() {
+        let tokens = extract_tokens_with_depth(stmt);
+        let Some((first, _)) = tokens.first() else {
+            continue;
+        };
+
+        let has_top_level_where = tokens
+            .iter()
+            .any(|(t, d)| *d == 0 && t == "WHERE");
+
+        let reason = match first.as_str() {
+            "DELETE" if !has_top_level_where => Some("delete_without_where"),
+            "UPDATE" if !has_top_level_where => Some("update_without_where"),
+            "WITH" => {
+                let main_action = tokens.iter().find_map(|(t, d)| {
+                    if *d != 0 {
+                        return None;
+                    }
+                    match t.as_str() {
+                        "DELETE" => Some("DELETE"),
+                        "UPDATE" => Some("UPDATE"),
+                        "SELECT" | "TABLE" | "VALUES" | "INSERT" | "REPLACE" => Some("OTHER"),
+                        _ => None,
+                    }
+                });
+                match main_action {
+                    Some("DELETE") if !has_top_level_where => Some("delete_without_where"),
+                    Some("UPDATE") if !has_top_level_where => Some("update_without_where"),
+                    _ => None,
+                }
+            }
+            "DROP"
+                if tokens
+                    .get(1)
+                    .map(|(t, _)| {
+                        matches!(
+                            t.as_str(),
+                            "TABLE"
+                                | "DATABASE"
+                                | "SCHEMA"
+                                | "VIEW"
+                                | "TRIGGER"
+                                | "PROCEDURE"
+                                | "FUNCTION"
+                                | "EVENT"
+                        )
+                    })
+                    .unwrap_or(false) =>
+            {
+                Some("drop_object")
+            }
+            "TRUNCATE" => Some("truncate_table"),
+            "ALTER"
+                if tokens.get(1).map(|(t, _)| t.as_str()) == Some("TABLE")
+                    && tokens.iter().any(|(t, d)| *d == 0 && t == "DROP") =>
+            {
+                Some("alter_drop")
+            }
+            _ => None,
+        };
+
+        if let Some(reason) = reason {
+            let compact: String = stmt
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(160)
+                .collect();
+            warnings.push(DestructiveWarning {
+                statement_index: idx,
+                statement_preview: compact,
+                reason: reason.to_string(),
+            });
+        }
+    }
+    warnings
 }
 
 #[cfg(test)]
@@ -301,6 +484,9 @@ mod tests {
         assert!(!is_read_only_statement("ALTER TABLE users ADD c INT"));
         assert!(!is_read_only_statement("SET @x = 1"));
         assert!(!is_read_only_statement("CALL do_something()"));
+        assert!(!is_read_only_statement("WITH cte AS (SELECT 1) DELETE FROM users"));
+        assert!(!is_read_only_statement("WITH cte AS (SELECT 1) UPDATE users SET a = 1"));
+        assert!(!is_read_only_statement("/*!50000 DELETE FROM users */"));
     }
 
     #[test]
@@ -309,5 +495,44 @@ mod tests {
         assert_eq!(quote_mysql_ident("my`table").unwrap(), "`my``table`");
         assert!(quote_mysql_ident("").is_err());
         assert!(quote_mysql_ident("bad\0name").is_err());
+    }
+
+    #[test]
+    fn analyzes_destructive_statements_accurately() {
+        let safe = vec![
+            "SELECT * FROM users".into(),
+            "DELETE FROM users WHERE id = 1".into(),
+            "UPDATE users SET name = 'bob' WHERE id = 2".into(),
+            "WITH cte AS (SELECT 1) DELETE FROM users WHERE id IN (SELECT 1 FROM cte)".into(),
+        ];
+        assert!(analyze_destructive_statements(&safe).is_empty());
+
+        let risky = vec![
+            "DELETE FROM users".into(),
+            "UPDATE users SET note = 'WHERE 1=1'".into(),
+            "UPDATE users SET a = (SELECT b FROM t WHERE id = 1)".into(),
+            "WITH cte AS (SELECT 1) DELETE FROM users".into(),
+            "DROP TABLE users".into(),
+            "/*!50000 DROP TABLE users */".into(),
+            "DROP PROCEDURE p1".into(),
+            "TRUNCATE TABLE logs".into(),
+            "ALTER TABLE users DROP COLUMN old_col".into(),
+        ];
+        let warnings = analyze_destructive_statements(&risky);
+        let reasons: Vec<&str> = warnings.iter().map(|w| w.reason.as_str()).collect();
+        assert_eq!(
+            reasons,
+            vec![
+                "delete_without_where",
+                "update_without_where",
+                "update_without_where",
+                "delete_without_where",
+                "drop_object",
+                "drop_object",
+                "drop_object",
+                "truncate_table",
+                "alter_drop"
+            ]
+        );
     }
 }

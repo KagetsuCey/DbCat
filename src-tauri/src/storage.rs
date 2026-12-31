@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::AppError;
 
+const SCHEMA_VERSION: i64 = 2;
 const MAX_SETTING_KEY_LEN: usize = 128;
 const MAX_SETTING_VALUE_LEN: usize = 65_536;
 const MAX_HISTORY_LIMIT: usize = 500;
@@ -25,6 +26,8 @@ pub struct ConnectionSummary {
     pub color_tag: Option<String>,
     pub read_only: bool,
     pub has_password: bool,
+    pub has_ssh_secret: bool,
+    pub has_proxy_password: bool,
     pub options_json: String,
     pub created_at: String,
     pub updated_at: String,
@@ -33,12 +36,15 @@ pub struct ConnectionSummary {
 #[derive(Debug, Clone)]
 pub struct StoredConnectionRecord {
     pub id: String,
+    #[allow(dead_code)]
     pub name: String,
     pub db_type: String,
     pub host: String,
     pub port: i64,
     pub username: String,
     pub encrypted_password: Option<String>,
+    pub encrypted_ssh_secret: Option<String>,
+    pub encrypted_proxy_password: Option<String>,
     pub database_name: Option<String>,
     pub read_only: bool,
     pub options_json: String,
@@ -116,34 +122,49 @@ impl LocalStorage {
             .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
 
         let tx = conn.transaction()?;
-        tx.execute_batch(
-            "CREATE TABLE IF NOT EXISTS schema_migrations (
-                version INTEGER PRIMARY KEY,
-                applied_at TEXT NOT NULL
-            );",
-        )?;
-
-        let applied: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = 1)",
+        let has_migrations_table: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migrations')",
             [],
             |row| row.get(0),
         )?;
 
-        if !applied {
+        let current_version: Option<i64> = if has_migrations_table {
+            tx.query_row("SELECT MAX(version) FROM schema_migrations", [], |row| {
+                row.get(0)
+            })
+            .optional()?
+            .flatten()
+        } else {
+            None
+        };
+
+        // Pre-release policy: discard outdated dev schemas cleanly and recreate from scratch.
+        if current_version != Some(SCHEMA_VERSION) {
             let now = Utc::now().to_rfc3339();
             tx.execute_batch(
-                "CREATE TABLE IF NOT EXISTS app_settings (
+                "DROP TABLE IF EXISTS query_history;
+                 DROP TABLE IF EXISTS sql_snippets;
+                 DROP TABLE IF EXISTS connections;
+                 DROP TABLE IF EXISTS connection_groups;
+                 DROP TABLE IF EXISTS app_settings;
+                 DROP TABLE IF EXISTS schema_migrations;
+
+                 CREATE TABLE schema_migrations (
+                     version INTEGER PRIMARY KEY,
+                     applied_at TEXT NOT NULL
+                 );
+                 CREATE TABLE app_settings (
                      key TEXT PRIMARY KEY,
                      value TEXT NOT NULL,
                      updated_at TEXT NOT NULL
                  );
-                 CREATE TABLE IF NOT EXISTS connection_groups (
+                 CREATE TABLE connection_groups (
                      id TEXT PRIMARY KEY,
                      name TEXT NOT NULL,
                      sort_order INTEGER NOT NULL DEFAULT 0,
                      created_at TEXT NOT NULL
                  );
-                 CREATE TABLE IF NOT EXISTS connections (
+                 CREATE TABLE connections (
                      id TEXT PRIMARY KEY,
                      group_id TEXT,
                      name TEXT NOT NULL,
@@ -152,6 +173,8 @@ impl LocalStorage {
                      port INTEGER NOT NULL,
                      username TEXT NOT NULL,
                      encrypted_password TEXT,
+                     encrypted_ssh_secret TEXT,
+                     encrypted_proxy_password TEXT,
                      database_name TEXT,
                      color_tag TEXT,
                      read_only INTEGER NOT NULL DEFAULT 0,
@@ -160,7 +183,7 @@ impl LocalStorage {
                      updated_at TEXT NOT NULL,
                      FOREIGN KEY(group_id) REFERENCES connection_groups(id) ON DELETE SET NULL
                  );
-                 CREATE TABLE IF NOT EXISTS query_history (
+                 CREATE TABLE query_history (
                      id TEXT PRIMARY KEY,
                      connection_id TEXT,
                      database_name TEXT,
@@ -170,11 +193,20 @@ impl LocalStorage {
                      status TEXT NOT NULL,
                      error_message TEXT,
                      executed_at TEXT NOT NULL
+                 );
+                 CREATE TABLE sql_snippets (
+                     id TEXT PRIMARY KEY,
+                     title TEXT NOT NULL,
+                     description TEXT NOT NULL DEFAULT '',
+                     sql_text TEXT NOT NULL,
+                     tags TEXT NOT NULL DEFAULT '',
+                     created_at TEXT NOT NULL,
+                     updated_at TEXT NOT NULL
                  );",
             )?;
             tx.execute(
-                "INSERT INTO schema_migrations (version, applied_at) VALUES (1, ?1)",
-                params![now],
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
+                params![SCHEMA_VERSION, now],
             )?;
         }
 
@@ -234,8 +266,11 @@ impl LocalStorage {
             .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
         let mut stmt = conn.prepare(
             "SELECT id, group_id, name, db_type, host, port, username, database_name,
-                    color_tag, read_only, encrypted_password IS NOT NULL, options_json,
-                    created_at, updated_at
+                    color_tag, read_only,
+                    encrypted_password IS NOT NULL,
+                    encrypted_ssh_secret IS NOT NULL,
+                    encrypted_proxy_password IS NOT NULL,
+                    options_json, created_at, updated_at
              FROM connections
              ORDER BY name ASC",
         )?;
@@ -255,7 +290,8 @@ impl LocalStorage {
             .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
         let rec = conn
             .query_row(
-                "SELECT id, name, db_type, host, port, username, encrypted_password,
+                "SELECT id, name, db_type, host, port, username,
+                        encrypted_password, encrypted_ssh_secret, encrypted_proxy_password,
                         database_name, read_only, options_json
                  FROM connections
                  WHERE id = ?1",
@@ -269,9 +305,11 @@ impl LocalStorage {
                         port: row.get(4)?,
                         username: row.get(5)?,
                         encrypted_password: row.get(6)?,
-                        database_name: row.get(7)?,
-                        read_only: row.get::<_, i64>(8)? != 0,
-                        options_json: row.get(9)?,
+                        encrypted_ssh_secret: row.get(7)?,
+                        encrypted_proxy_password: row.get(8)?,
+                        database_name: row.get(9)?,
+                        read_only: row.get::<_, i64>(10)? != 0,
+                        options_json: row.get(11)?,
                     })
                 },
             )
@@ -283,6 +321,8 @@ impl LocalStorage {
         &self,
         record: &UpsertConnectionRecord,
         password_update: PasswordUpdate,
+        ssh_secret_update: PasswordUpdate,
+        proxy_password_update: PasswordUpdate,
     ) -> Result<ConnectionSummary, AppError> {
         let conn = self
             .conn
@@ -290,24 +330,35 @@ impl LocalStorage {
             .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
         let now = Utc::now().to_rfc3339();
 
-        let existing_password: Option<Option<String>> = conn
+        let existing: Option<(Option<String>, Option<String>, Option<String>)> = conn
             .query_row(
-                "SELECT encrypted_password FROM connections WHERE id = ?1",
+                "SELECT encrypted_password, encrypted_ssh_secret, encrypted_proxy_password
+                 FROM connections WHERE id = ?1",
                 params![record.id],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
 
-        let resolved_password: Option<String> = match password_update {
-            PasswordUpdate::KeepExisting => existing_password.flatten(),
+        let (prev_db, prev_ssh, prev_proxy) = existing.unwrap_or((None, None, None));
+        let resolved_db_pw = match password_update {
+            PasswordUpdate::KeepExisting => prev_db,
+            PasswordUpdate::Set(val) => val,
+        };
+        let resolved_ssh = match ssh_secret_update {
+            PasswordUpdate::KeepExisting => prev_ssh,
+            PasswordUpdate::Set(val) => val,
+        };
+        let resolved_proxy = match proxy_password_update {
+            PasswordUpdate::KeepExisting => prev_proxy,
             PasswordUpdate::Set(val) => val,
         };
 
         conn.execute(
             "INSERT INTO connections (
-                id, group_id, name, db_type, host, port, username, encrypted_password,
+                id, group_id, name, db_type, host, port, username,
+                encrypted_password, encrypted_ssh_secret, encrypted_proxy_password,
                 database_name, color_tag, read_only, options_json, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)
              ON CONFLICT(id) DO UPDATE SET
                 group_id = excluded.group_id,
                 name = excluded.name,
@@ -316,6 +367,8 @@ impl LocalStorage {
                 port = excluded.port,
                 username = excluded.username,
                 encrypted_password = excluded.encrypted_password,
+                encrypted_ssh_secret = excluded.encrypted_ssh_secret,
+                encrypted_proxy_password = excluded.encrypted_proxy_password,
                 database_name = excluded.database_name,
                 color_tag = excluded.color_tag,
                 read_only = excluded.read_only,
@@ -329,7 +382,9 @@ impl LocalStorage {
                 record.host,
                 record.port,
                 record.username,
-                resolved_password,
+                resolved_db_pw,
+                resolved_ssh,
+                resolved_proxy,
                 record.database_name,
                 record.color_tag,
                 if record.read_only { 1 } else { 0 },
@@ -340,8 +395,11 @@ impl LocalStorage {
 
         let summary = conn.query_row(
             "SELECT id, group_id, name, db_type, host, port, username, database_name,
-                    color_tag, read_only, encrypted_password IS NOT NULL, options_json,
-                    created_at, updated_at
+                    color_tag, read_only,
+                    encrypted_password IS NOT NULL,
+                    encrypted_ssh_secret IS NOT NULL,
+                    encrypted_proxy_password IS NOT NULL,
+                    options_json, created_at, updated_at
              FROM connections
              WHERE id = ?1",
             params![record.id],
@@ -457,9 +515,11 @@ fn map_connection_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<Connectio
         color_tag: row.get(8)?,
         read_only: row.get::<_, i64>(9)? != 0,
         has_password: row.get(10)?,
-        options_json: row.get(11)?,
-        created_at: row.get(12)?,
-        updated_at: row.get(13)?,
+        has_ssh_secret: row.get(11)?,
+        has_proxy_password: row.get(12)?,
+        options_json: row.get(13)?,
+        created_at: row.get(14)?,
+        updated_at: row.get(15)?,
     })
 }
 
@@ -508,51 +568,74 @@ mod tests {
     }
 
     #[test]
-    fn settings_and_connections_persist_across_reopen() {
+    fn old_schema_v1_resets_cleanly_to_v2() {
+        let (dir, db_path) = temp_db_path();
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
+                 INSERT INTO schema_migrations VALUES (1, '2026-01-01');
+                 CREATE TABLE connections (id TEXT PRIMARY KEY, name TEXT NOT NULL);",
+            )
+            .unwrap();
+        }
+
+        let storage = LocalStorage::open(&db_path).unwrap();
+        assert!(storage.list_connections().unwrap().is_empty());
+        let saved = storage
+            .save_connection(
+                &sample_record("c1", "Fresh"),
+                PasswordUpdate::Set(Some("v1:db".into())),
+                PasswordUpdate::Set(Some("v1:ssh".into())),
+                PasswordUpdate::Set(Some("v1:proxy".into())),
+            )
+            .unwrap();
+        assert!(saved.has_password);
+        assert!(saved.has_ssh_secret);
+        assert!(saved.has_proxy_password);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_and_connections_persist_secrets_independently() {
         let (dir, db_path) = temp_db_path();
         {
             let storage = LocalStorage::open(&db_path).unwrap();
             storage.set_setting("theme", "light").unwrap();
-            let summary = storage
+            storage
                 .save_connection(
                     &sample_record("conn-1", "Local MySQL"),
-                    PasswordUpdate::Set(Some("v1:abc:def".into())),
+                    PasswordUpdate::Set(Some("v1:db".into())),
+                    PasswordUpdate::Set(Some("v1:ssh".into())),
+                    PasswordUpdate::Set(Some("v1:proxy".into())),
                 )
                 .unwrap();
-            assert!(summary.has_password);
         }
 
         let reopened = LocalStorage::open(&db_path).unwrap();
         let settings = reopened.get_all_settings().unwrap();
         assert_eq!(settings.get("theme").map(String::as_str), Some("light"));
 
-        let connections = reopened.list_connections().unwrap();
-        assert_eq!(connections.len(), 1);
-        assert_eq!(connections[0].name, "Local MySQL");
-        assert!(connections[0].has_password);
-
-        // KeepExisting preserves encrypted password
+        // Updating only proxy password preserves db and ssh secrets.
         let updated = reopened
             .save_connection(
                 &sample_record("conn-1", "Renamed MySQL"),
                 PasswordUpdate::KeepExisting,
+                PasswordUpdate::KeepExisting,
+                PasswordUpdate::Set(None),
             )
             .unwrap();
         assert_eq!(updated.name, "Renamed MySQL");
         assert!(updated.has_password);
+        assert!(updated.has_ssh_secret);
+        assert!(!updated.has_proxy_password);
+
         let stored = reopened.get_connection("conn-1").unwrap().unwrap();
-        assert_eq!(stored.encrypted_password.as_deref(), Some("v1:abc:def"));
+        assert_eq!(stored.encrypted_password.as_deref(), Some("v1:db"));
+        assert_eq!(stored.encrypted_ssh_secret.as_deref(), Some("v1:ssh"));
+        assert!(stored.encrypted_proxy_password.is_none());
 
-        // Overwrite password with None clears it
-        let cleared = reopened
-            .save_connection(
-                &sample_record("conn-1", "Renamed MySQL"),
-                PasswordUpdate::Set(None),
-            )
-            .unwrap();
-        assert!(!cleared.has_password);
-
-        // Delete removes record
         reopened.delete_connection("conn-1").unwrap();
         assert!(reopened.list_connections().unwrap().is_empty());
 

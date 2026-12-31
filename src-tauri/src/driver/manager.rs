@@ -3,9 +3,10 @@ use std::sync::Arc;
 
 use mysql_async::prelude::Queryable;
 use mysql_async::Pool;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 use crate::driver::mysql;
+use crate::driver::tunnel::{self, TunnelHandle};
 use crate::driver::{ConnectionConfig, DbType, PingResult};
 use crate::error::AppError;
 
@@ -15,6 +16,7 @@ pub struct ActivePool {
     pub read_only: bool,
     #[allow(dead_code)]
     pub db_type: DbType,
+    tunnel: Option<Arc<Mutex<Option<TunnelHandle>>>>,
 }
 
 #[derive(Clone)]
@@ -35,14 +37,35 @@ impl ConnectionManager {
     }
 
     pub async fn connect(&self, config: &ConnectionConfig) -> Result<PingResult, AppError> {
-        let pool = mysql::create_pool(config, 4)?;
+        let tunnel_handle = tunnel::start_forwarder(config).await?;
+        let local_port = tunnel_handle.as_ref().map(|h| h.local_port);
+
+        let pool = match mysql::create_pool(config, 4, local_port) {
+            Ok(p) => p,
+            Err(err) => {
+                if let Some(t) = tunnel_handle {
+                    t.shutdown().await;
+                }
+                return Err(err);
+            }
+        };
+
         let ping = match mysql::ping_pool(&pool).await {
             Ok(p) => p,
             Err(err) => {
                 let _ = pool.disconnect().await;
+                if let Some(t) = tunnel_handle {
+                    let tunnel_err = t.last_error().await;
+                    t.shutdown().await;
+                    if let Some(t_err) = tunnel_err {
+                        return Err(AppError::Driver(format!("{t_err} (underlying: {err})")));
+                    }
+                }
                 return Err(err);
             }
         };
+
+        let tunnel = tunnel_handle.map(|h| Arc::new(Mutex::new(Some(h))));
 
         let old = {
             let mut guard = self.pools.write().await;
@@ -52,11 +75,17 @@ impl ConnectionManager {
                     pool,
                     read_only: config.read_only,
                     db_type: config.db_type,
+                    tunnel,
                 },
             )
         };
         if let Some(prev) = old {
             let _ = prev.pool.disconnect().await;
+            if let Some(t_arc) = prev.tunnel {
+                if let Some(t) = t_arc.lock().await.take() {
+                    t.shutdown().await;
+                }
+            }
         }
 
         Ok(ping)
@@ -69,6 +98,11 @@ impl ConnectionManager {
         };
         if let Some(active) = removed {
             let _ = active.pool.disconnect().await;
+            if let Some(t_arc) = active.tunnel {
+                if let Some(t) = t_arc.lock().await.take() {
+                    t.shutdown().await;
+                }
+            }
         }
     }
 

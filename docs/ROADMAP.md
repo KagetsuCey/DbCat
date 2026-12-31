@@ -26,13 +26,23 @@
 - [x] Lazy-loaded SQL formatter (`sql-formatter`, `Mod+Shift+F`) and code-split `CodeMirror 6` / `TableDesigner` chunks.
 - [x] Live E2E verified against MariaDB 12.3.4 & MySQL 9.7.4.
 
-## Phase 3 — Productivity & Security Essentials (Next)
-- SSH tunneling (password / private key, pure Rust) and SSL/TLS custom CA certificate configuration.
-- Destructive-SQL confirmation (`DELETE`/`UPDATE` without `WHERE`, `DROP`/`TRUNCATE`).
-- Streaming Import/Export wizards (CSV, JSON, Excel, SQL Dump).
-- SQL snippets library, `Mod+K` global object search, Navicat `.ncx` connection import.
-- `EXPLAIN` plan viewer and Processlist monitor with session kill.
-- Optional Master Password mode (`Argon2id` wrapping `vault.key`).
+## Phase 3 — Productivity & Security Essentials
+
+### Milestone 3A — Security, Tunneling & Proxy Essentials (Completed)
+- [x] Per-connection HTTP / HTTPS / SOCKS5 proxy support (pure Rust, CRLF-hardened, `zeroize` credentials).
+- [x] Pure-Rust SSH tunneling (`russh 0.67`, password or private key + passphrase) with **SSH over Proxy** chaining.
+- [x] Custom SSL/TLS CA certificate file picker (`tauri-plugin-dialog`) and validation (`SslOpts::with_root_certs`).
+- [x] Destructive-SQL confirmation guard (blocks `DELETE`/`UPDATE` without top-level `WHERE`, CTE writes, `/*!...*/` executable comments, `DROP`, `TRUNCATE`, `ALTER TABLE ... DROP`).
+- [x] Optional Master Password vault mode (`Argon2id` wrapping `ChaCha20-Poly1305` DEK, async non-blocking unlock/update, IPC lock enforcement).
+- [x] Pre-release SQLite Schema v2 clean reset (`encrypted_ssh_secret`, `encrypted_proxy_password`, `sql_snippets`).
+
+### Milestone 3B — Streaming Import/Export & Navicat Migration (Next)
+- [ ] Streaming Import/Export wizards (CSV, JSON/NDJSON, Excel `.xlsx`, SQL Dump).
+- [ ] Navicat `.ncx` connection import (AES-128-CBC / Blowfish decryption).
+
+### Milestone 3C — Developer Productivity & Diagnostics (Planned)
+- [ ] SQL snippets library UI, `Mod+K` global object search / command palette.
+- [ ] `EXPLAIN` plan viewer and Processlist monitor with session kill.
 
 ## Phase 4 — Multi-Database Expansion & Advanced Tools
 - PostgreSQL (schema hierarchy), SQLite, Redis, ClickHouse, MongoDB, SQL Server.

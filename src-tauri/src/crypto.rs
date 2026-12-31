@@ -1,9 +1,12 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
 
+use argon2::Argon2;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
+use chacha20poly1305::aead::rand_core::RngCore;
 use chacha20poly1305::aead::{Aead, KeyInit, OsRng};
 use chacha20poly1305::{AeadCore, ChaCha20Poly1305, Key, Nonce};
 use serde::{Deserialize, Serialize};
@@ -13,89 +16,371 @@ use crate::error::AppError;
 
 const VAULT_VERSION: u32 = 1;
 const VAULT_MODE_PORTABLE: &str = "portable";
+const VAULT_MODE_MASTER: &str = "master_password";
 const ENVELOPE_PREFIX: &str = "v1:";
+const MIN_MASTER_PASSWORD_LEN: usize = 6;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct VaultKeyFile {
-    version: u32,
+pub struct VaultStatus {
+    pub mode: String,
+    pub is_locked: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "mode")]
+enum VaultKeyFile {
+    #[serde(rename = "portable")]
+    Portable { version: u32, key_b64: String },
+    #[serde(rename = "master_password")]
+    MasterPassword {
+        version: u32,
+        kdf: String,
+        salt_b64: String,
+        nonce_b64: String,
+        wrapped_key_b64: String,
+    },
+}
+
+struct VaultInner {
+    key_path: PathBuf,
     mode: String,
-    key_b64: String,
+    key_bytes: Option<[u8; 32]>,
+    wrapped_file: Option<VaultKeyFile>,
+}
+
+impl Drop for VaultInner {
+    fn drop(&mut self) {
+        if let Some(ref mut kb) = self.key_bytes {
+            kb.zeroize();
+        }
+    }
 }
 
 pub struct LocalVault {
-    key_bytes: [u8; 32],
+    inner: RwLock<VaultInner>,
 }
 
-impl Drop for LocalVault {
-    fn drop(&mut self) {
-        self.key_bytes.zeroize();
+fn write_key_file(key_path: &Path, file: &VaultKeyFile, create_only: bool) -> Result<(), AppError> {
+    if let Some(parent) = key_path.parent() {
+        fs::create_dir_all(parent)?;
     }
+    let mut serialized = serde_json::to_string_pretty(file)
+        .map_err(|e| AppError::Crypto(format!("Failed to serialize vault key: {e}")))?;
+
+    let target = if create_only {
+        key_path.to_path_buf()
+    } else {
+        key_path.with_extension("key.tmp")
+    };
+
+    let mut opts = OpenOptions::new();
+    opts.write(true);
+    if create_only {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let write_result = (|| -> Result<(), AppError> {
+        let mut f = opts.open(&target)?;
+        f.write_all(serialized.as_bytes())?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    serialized.zeroize();
+
+    if let Err(err) = write_result {
+        if !create_only {
+            let _ = fs::remove_file(&target);
+        }
+        return Err(err);
+    }
+
+    if !create_only {
+        if let Err(err) = fs::rename(&target, key_path) {
+            let _ = fs::remove_file(&target);
+            return Err(err.into());
+        }
+    }
+    Ok(())
+}
+
+fn derive_kek(password: &str, salt: &[u8; 16]) -> Result<[u8; 32], AppError> {
+    let mut kek = [0u8; 32];
+    Argon2::default()
+        .hash_password_into(password.as_bytes(), salt, &mut kek)
+        .map_err(|e| AppError::Crypto(format!("Key derivation failed: {e}")))?;
+    Ok(kek)
+}
+
+fn wrap_dek(dek: &[u8; 32], password: &str) -> Result<VaultKeyFile, AppError> {
+    if password.chars().count() < MIN_MASTER_PASSWORD_LEN {
+        return Err(AppError::InvalidInput(format!(
+            "Master password must be at least {MIN_MASTER_PASSWORD_LEN} characters"
+        )));
+    }
+    let mut salt = [0u8; 16];
+    OsRng.fill_bytes(&mut salt);
+    let mut kek = derive_kek(password, &salt)?;
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&kek));
+    kek.zeroize();
+
+    let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let wrapped = cipher
+        .encrypt(&nonce, dek.as_ref())
+        .map_err(|e| AppError::Crypto(format!("Failed to wrap vault key: {e}")))?;
+
+    Ok(VaultKeyFile::MasterPassword {
+        version: VAULT_VERSION,
+        kdf: "argon2id".into(),
+        salt_b64: BASE64.encode(salt),
+        nonce_b64: BASE64.encode(nonce.as_slice()),
+        wrapped_key_b64: BASE64.encode(wrapped),
+    })
+}
+
+fn unwrap_dek(file: &VaultKeyFile, password: &str) -> Result<[u8; 32], AppError> {
+    let VaultKeyFile::MasterPassword {
+        version,
+        kdf,
+        salt_b64,
+        nonce_b64,
+        wrapped_key_b64,
+    } = file
+    else {
+        return Err(AppError::Crypto("Vault is not in master_password mode".into()));
+    };
+
+    if *version != VAULT_VERSION {
+        return Err(AppError::Crypto(format!(
+            "Unsupported vault key version: {version}"
+        )));
+    }
+    if kdf != "argon2id" {
+        return Err(AppError::Crypto(format!("Unsupported KDF: {kdf}")));
+    }
+
+    let salt_vec = BASE64
+        .decode(salt_b64.trim())
+        .map_err(|e| AppError::Crypto(format!("Invalid salt encoding: {e}")))?;
+    let salt: [u8; 16] = salt_vec
+        .as_slice()
+        .try_into()
+        .map_err(|_| AppError::Crypto("Invalid salt length".into()))?;
+    let nonce_vec = BASE64
+        .decode(nonce_b64.trim())
+        .map_err(|e| AppError::Crypto(format!("Invalid nonce encoding: {e}")))?;
+    if nonce_vec.len() != 12 {
+        return Err(AppError::Crypto("Invalid nonce length".into()));
+    }
+    let wrapped_vec = BASE64
+        .decode(wrapped_key_b64.trim())
+        .map_err(|e| AppError::Crypto(format!("Invalid wrapped key encoding: {e}")))?;
+
+    let mut kek = derive_kek(password, &salt)?;
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(&kek));
+    kek.zeroize();
+
+    let mut plain = cipher
+        .decrypt(Nonce::from_slice(&nonce_vec), wrapped_vec.as_ref())
+        .map_err(|_| AppError::Crypto("Incorrect master password".into()))?;
+    let dek: [u8; 32] = plain
+        .as_slice()
+        .try_into()
+        .map_err(|_| AppError::Crypto("Unwrapped key must be 32 bytes".into()))?;
+    plain.zeroize();
+    Ok(dek)
 }
 
 impl LocalVault {
     pub fn load_or_create(key_path: &Path) -> Result<Self, AppError> {
         if key_path.exists() {
-            let content = fs::read_to_string(key_path)?;
-            let parsed: VaultKeyFile = serde_json::from_str(&content)
+            let mut content = fs::read_to_string(key_path)?;
+            let parsed_res: Result<VaultKeyFile, _> = serde_json::from_str(&content);
+            content.zeroize();
+            let parsed = parsed_res
                 .map_err(|e| AppError::Crypto(format!("Invalid vault.key format: {e}")))?;
 
-            if parsed.version != VAULT_VERSION {
-                return Err(AppError::Crypto(format!(
-                    "Unsupported vault key version: {}",
-                    parsed.version
-                )));
-            }
+            let inner = match parsed {
+                VaultKeyFile::Portable {
+                    version,
+                    mut key_b64,
+                } => {
+                    if version != VAULT_VERSION {
+                        key_b64.zeroize();
+                        return Err(AppError::Crypto(format!(
+                            "Unsupported vault key version: {version}"
+                        )));
+                    }
+                    let decode_res = BASE64.decode(key_b64.trim());
+                    key_b64.zeroize();
+                    let mut decoded = decode_res
+                        .map_err(|e| AppError::Crypto(format!("Invalid base64 key: {e}")))?;
+                    let key_bytes: [u8; 32] = decoded.as_slice().try_into().map_err(|_| {
+                        decoded.zeroize();
+                        AppError::Crypto("Vault key must be exactly 32 bytes".into())
+                    })?;
+                    decoded.zeroize();
 
-            if parsed.mode != VAULT_MODE_PORTABLE {
-                return Err(AppError::Crypto(format!(
-                    "Unsupported vault key mode: {}",
-                    parsed.mode
-                )));
-            }
+                    VaultInner {
+                        key_path: key_path.to_path_buf(),
+                        mode: VAULT_MODE_PORTABLE.into(),
+                        key_bytes: Some(key_bytes),
+                        wrapped_file: None,
+                    }
+                }
+                file @ VaultKeyFile::MasterPassword { .. } => VaultInner {
+                    key_path: key_path.to_path_buf(),
+                    mode: VAULT_MODE_MASTER.into(),
+                    key_bytes: None,
+                    wrapped_file: Some(file),
+                },
+            };
 
-            let mut decoded = BASE64
-                .decode(parsed.key_b64.trim())
-                .map_err(|e| AppError::Crypto(format!("Invalid base64 key: {e}")))?;
-            let key_bytes: [u8; 32] = decoded
-                .as_slice()
-                .try_into()
-                .map_err(|_| AppError::Crypto("Vault key must be exactly 32 bytes".into()))?;
-            decoded.zeroize();
-
-            return Ok(Self { key_bytes });
-        }
-
-        if let Some(parent) = key_path.parent() {
-            fs::create_dir_all(parent)?;
+            return Ok(Self {
+                inner: RwLock::new(inner),
+            });
         }
 
         let key = ChaCha20Poly1305::generate_key(&mut OsRng);
         let key_bytes: [u8; 32] = key.into();
-        let mut serialized = serde_json::to_string_pretty(&VaultKeyFile {
+        let file = VaultKeyFile::Portable {
             version: VAULT_VERSION,
-            mode: VAULT_MODE_PORTABLE.into(),
             key_b64: BASE64.encode(key_bytes),
+        };
+        write_key_file(key_path, &file, true)?;
+
+        Ok(Self {
+            inner: RwLock::new(VaultInner {
+                key_path: key_path.to_path_buf(),
+                mode: VAULT_MODE_PORTABLE.into(),
+                key_bytes: Some(key_bytes),
+                wrapped_file: None,
+            }),
         })
-        .map_err(|e| AppError::Crypto(format!("Failed to serialize vault key: {e}")))?;
+    }
 
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
+    pub fn status(&self) -> VaultStatus {
+        match self.inner.read() {
+            Ok(guard) => VaultStatus {
+                mode: guard.mode.clone(),
+                is_locked: guard.key_bytes.is_none(),
+            },
+            Err(_) => VaultStatus {
+                mode: VAULT_MODE_PORTABLE.into(),
+                is_locked: true,
+            },
         }
-        let mut file = opts.open(key_path)?;
-        file.write_all(serialized.as_bytes())?;
-        file.sync_all()?;
-        serialized.zeroize();
+    }
 
-        Ok(Self { key_bytes })
+    pub fn unlock(&self, master_password: &str) -> Result<(), AppError> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| AppError::Crypto("Vault lock poisoned".into()))?;
+        if guard.key_bytes.is_some() {
+            return Ok(());
+        }
+        let Some(ref file) = guard.wrapped_file else {
+            return Err(AppError::Crypto("Missing wrapped vault key".into()));
+        };
+        let dek = unwrap_dek(file, master_password)?;
+        guard.key_bytes = Some(dek);
+        Ok(())
+    }
+
+    pub fn enable_master_password(&self, new_password: &str) -> Result<(), AppError> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| AppError::Crypto("Vault lock poisoned".into()))?;
+        if guard.mode == VAULT_MODE_MASTER {
+            return Err(AppError::InvalidInput(
+                "Master password is already enabled".into(),
+            ));
+        }
+        let mut dek = guard
+            .key_bytes
+            .ok_or_else(|| AppError::Crypto("Vault is locked".into()))?;
+        let wrapped = wrap_dek(&dek, new_password);
+        dek.zeroize();
+        let wrapped = wrapped?;
+        write_key_file(&guard.key_path, &wrapped, false)?;
+        guard.mode = VAULT_MODE_MASTER.into();
+        guard.wrapped_file = Some(wrapped);
+        Ok(())
+    }
+
+    pub fn change_master_password(
+        &self,
+        current_password: &str,
+        new_password: &str,
+    ) -> Result<(), AppError> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| AppError::Crypto("Vault lock poisoned".into()))?;
+        let Some(ref existing) = guard.wrapped_file else {
+            return Err(AppError::InvalidInput(
+                "Master password mode is not enabled".into(),
+            ));
+        };
+        let mut dek = unwrap_dek(existing, current_password)?;
+        let wrapped = wrap_dek(&dek, new_password)?;
+        write_key_file(&guard.key_path, &wrapped, false)?;
+        guard.key_bytes = Some(dek);
+        dek.zeroize();
+        guard.wrapped_file = Some(wrapped);
+        Ok(())
+    }
+
+    pub fn disable_master_password(&self, current_password: &str) -> Result<(), AppError> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| AppError::Crypto("Vault lock poisoned".into()))?;
+        let Some(ref existing) = guard.wrapped_file else {
+            return Err(AppError::InvalidInput(
+                "Master password mode is not enabled".into(),
+            ));
+        };
+        let mut dek = unwrap_dek(existing, current_password)?;
+        let mut key_b64 = BASE64.encode(dek);
+        let file = VaultKeyFile::Portable {
+            version: VAULT_VERSION,
+            key_b64: key_b64.clone(),
+        };
+        key_b64.zeroize();
+        let write_res = write_key_file(&guard.key_path, &file, false);
+        if let VaultKeyFile::Portable { mut key_b64, .. } = file {
+            key_b64.zeroize();
+        }
+        if let Err(err) = write_res {
+            dek.zeroize();
+            return Err(err);
+        }
+        guard.mode = VAULT_MODE_PORTABLE.into();
+        guard.key_bytes = Some(dek);
+        dek.zeroize();
+        guard.wrapped_file = None;
+        Ok(())
     }
 
     pub fn encrypt_secret(&self, plaintext: &str) -> Result<String, AppError> {
-        let key = Key::from_slice(&self.key_bytes);
-        let cipher = ChaCha20Poly1305::new(key);
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| AppError::Crypto("Vault lock poisoned".into()))?;
+        let key_bytes = guard
+            .key_bytes
+            .as_ref()
+            .ok_or_else(|| AppError::Crypto("Vault is locked".into()))?;
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(key_bytes));
         let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
 
         let ciphertext = cipher
@@ -110,6 +395,15 @@ impl LocalVault {
     }
 
     pub fn decrypt_secret(&self, encoded: &str) -> Result<String, AppError> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| AppError::Crypto("Vault lock poisoned".into()))?;
+        let key_bytes = guard
+            .key_bytes
+            .as_ref()
+            .ok_or_else(|| AppError::Crypto("Vault is locked".into()))?;
+
         let rest = encoded
             .strip_prefix(ENVELOPE_PREFIX)
             .ok_or_else(|| AppError::Crypto("Unsupported secret envelope version".into()))?;
@@ -131,8 +425,7 @@ impl LocalVault {
             .decode(ct_b64)
             .map_err(|e| AppError::Crypto(format!("Invalid ciphertext encoding: {e}")))?;
 
-        let key = Key::from_slice(&self.key_bytes);
-        let cipher = ChaCha20Poly1305::new(key);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(key_bytes));
         let plaintext = cipher
             .decrypt(Nonce::from_slice(&nonce_bytes), ct_bytes.as_ref())
             .map_err(|e| AppError::Crypto(format!("Decryption failed: {e}")))?;
@@ -145,7 +438,6 @@ impl LocalVault {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use uuid::Uuid;
 
     fn temp_key_path() -> (PathBuf, PathBuf) {
@@ -183,13 +475,48 @@ mod tests {
     fn unsupported_vault_mode_rejected() {
         let (dir, key_path) = temp_key_path();
         fs::create_dir_all(&dir).unwrap();
-        let invalid = VaultKeyFile {
-            version: VAULT_VERSION,
-            mode: "master_password".into(),
-            key_b64: BASE64.encode([7u8; 32]),
-        };
-        fs::write(&key_path, serde_json::to_string(&invalid).unwrap()).unwrap();
+        fs::write(
+            &key_path,
+            r#"{"version":1,"mode":"unknown_mode","key_b64":"AAAA"}"#,
+        )
+        .unwrap();
         assert!(LocalVault::load_or_create(&key_path).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn master_password_lifecycle_preserves_encrypted_secrets() {
+        let (dir, key_path) = temp_key_path();
+        let vault = LocalVault::load_or_create(&key_path).unwrap();
+        assert!(!vault.status().is_locked);
+        let secret = vault.encrypt_secret("db-pass-123").unwrap();
+
+        assert!(vault.enable_master_password("123").is_err());
+        vault.enable_master_password("my-master-pass").unwrap();
+        assert_eq!(vault.status().mode, VAULT_MODE_MASTER);
+
+        let locked = LocalVault::load_or_create(&key_path).unwrap();
+        assert!(locked.status().is_locked);
+        assert!(locked.decrypt_secret(&secret).is_err());
+        assert!(locked.unlock("wrong-pass").is_err());
+        locked.unlock("my-master-pass").unwrap();
+        assert!(!locked.status().is_locked);
+        assert_eq!(locked.decrypt_secret(&secret).unwrap(), "db-pass-123");
+
+        locked
+            .change_master_password("my-master-pass", "new-master-pass")
+            .unwrap();
+        let reloaded = LocalVault::load_or_create(&key_path).unwrap();
+        assert!(reloaded.unlock("my-master-pass").is_err());
+        reloaded.unlock("new-master-pass").unwrap();
+        assert_eq!(reloaded.decrypt_secret(&secret).unwrap(), "db-pass-123");
+
+        reloaded.disable_master_password("new-master-pass").unwrap();
+        let portable = LocalVault::load_or_create(&key_path).unwrap();
+        assert_eq!(portable.status().mode, VAULT_MODE_PORTABLE);
+        assert!(!portable.status().is_locked);
+        assert_eq!(portable.decrypt_secret(&secret).unwrap(), "db-pass-123");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

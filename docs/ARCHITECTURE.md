@@ -6,7 +6,7 @@ DbCat is a lightweight, cross-platform, **portable-first** desktop database tool
 
 - **Desktop Runtime**: Tauri v2 with strict local CSP (`src-tauri/tauri.conf.json`).
 - **Backend Language**: Rust (edition 2021), `tokio` async runtime, bundled SQLite via `rusqlite`.
-- **Database Driver (Phase 1 & 2)**: `mysql_async 0.37` with `default-rustls-ring` + `client_ed25519` (pure Rust TLS — zero OpenSSL dependency).
+- **Database Driver (Phase 1–3A)**: `mysql_async 0.37` with `default-rustls-ring` + `client_ed25519` (pure Rust TLS — zero OpenSSL dependency), plus pure-Rust `russh 0.67` SSH tunneling and HTTP/HTTPS/SOCKS5 proxy chaining (`tokio-rustls` + `ring`).
 - **Frontend**: React 19, TypeScript 7, Vite 8, Tailwind CSS v4, Zustand, `lucide-react`.
 - **Editor, Grid & Lazy Chunking**:
   - **CodeMirror 6** (`@codemirror/lang-sql`), **TableDesigner**, and **`sql-formatter`** are lazy-loaded via dynamic imports / `React.lazy` so initial startup stays fast and lean.
@@ -49,21 +49,26 @@ When deployed inside a read-only mount (e.g., an unmounted macOS DMG or Linux `/
 
 ## 3. Local Credential Encryption (`LocalVault`)
 
-- **Cipher**: `ChaCha20-Poly1305` AEAD (pure Rust).
-- **Memory Hygiene**: `LocalVault` disables `Clone` and wipes key bytes and temporary serialization/decoding buffers via `zeroize` on drop.
-- **Key Storage**: `data/vault.key` created with `create_new(true)` (and mode `0o600` on Unix) in versioned JSON:
-  ```json
-  { "version": 1, "mode": "portable", "key_b64": "<32-byte random key>" }
-  ```
-- **Ciphertext Envelope**: `v1:<nonce_b64>:<ciphertext_b64>` (fresh 96-bit random nonce per encryption).
-- **Backend-Only Decryption**: Plaintext passwords are decrypted strictly inside Rust IPC handlers and are never returned to the frontend.
-- **Future Upgrade Path**: `mode` can evolve to `"master_password"` using `Argon2id` key derivation to wrap the data encryption key without changing stored connection records.
+- **Cipher & KDF**: `ChaCha20-Poly1305` AEAD (pure Rust) with optional `Argon2id` key derivation wrapping the 32-byte data encryption key (DEK).
+- **Modes**:
+  - `portable` (default): seamless auto-unlock using the local random DEK in `data/vault.key`.
+  - `master_password`: wraps the DEK with a user password (`Argon2id` KEK + random 16-byte salt + fresh 96-bit nonce). Unlock/enable/change/disable run asynchronously on blocking threads via `tokio::task::spawn_blocking`. While locked, connection/query IPC commands are rejected by `ensure_unlocked` and `VaultUnlockScreen` blocks the workbench.
+- **Memory Hygiene**: `LocalVault` disables `Clone` and wipes key bytes, passwords, and temporary serialization/decoding buffers via `zeroize` on drop and immediately after use.
+- **Key Storage**: `data/vault.key` created with `create_new(true)` (and mode `0o600` on Unix) and updated atomically via `.key.tmp` + rename with cleanup on failure.
+- **Ciphertext Envelope**: `v1:<nonce_b64>:<ciphertext_b64>` (fresh 96-bit random nonce per encryption). Independent columns store `encrypted_password`, `encrypted_ssh_secret`, and `encrypted_proxy_password`.
+- **Backend-Only Decryption**: Plaintext secrets are decrypted strictly inside Rust IPC handlers and are never returned to the frontend.
+
+## 3.1 Pre-Release SQLite Schema Policy (`Schema v2`)
+
+Prior to the first formal release, `LocalStorage::migrate()` cleanly drops and recreates outdated dev tables whenever `schema_migrations` version != `2`, rather than maintaining legacy migration shims. Schema v2 includes `encrypted_ssh_secret`, `encrypted_proxy_password`, and the `sql_snippets` table.
 
 ## 4. Database Driver & Dialect Layer (`src-tauri/src/driver/`)
 
-- **`mod.rs`**: Shared DTOs (`DbType`, `TlsMode`, `ConnectionOptions`, `DatabaseObjects`, `ColumnInfo`, `IndexInfo`, `CellValue`, `QueryResultSet`, `TableFilter`, `TableSort`, `TableMutation`, `TableDesignDraft`, `TableMaintenanceAction`).
-- **`sql_split.rs`**: Quote/comment-aware SQL statement splitter, read-only keyword allowlist guard, and `quote_mysql_ident` identifier escaping.
-- **`mysql.rs`**: Async MySQL / MariaDB operations over `mysql_async::Pool` (ping with timeout, metadata queries via parameterized `information_schema`, `SHOW CREATE TABLE`, filtered/sorted paginated browsing with `ESCAPE '\\'` LIKE escaping, `get_table_design`, `apply_table_design`, `table_maintenance`, multi-statement streaming with `max_rows` truncation).
+- **`mod.rs`**: Shared DTOs (`DbType`, `TlsMode`, `ProxyType`, `ProxyConfig`, `SshAuthType`, `SshConfig`, `ConnectionOptions`, `DestructiveWarning`, `DatabaseObjects`, `ColumnInfo`, `IndexInfo`, `CellValue`, `QueryResultSet`, `TableFilter`, `TableSort`, `TableMutation`, `TableDesignDraft`, `TableMaintenanceAction`).
+- **`proxy.rs`**: Pure-Rust HTTP `CONNECT`, HTTPS `CONNECT` (`tokio-rustls` + `webpki-roots`), and SOCKS5 (RFC 1928/1929 auth, IPv4/IPv6/domain targets) with strict CRLF/control-character validation and `zeroize` credential cleanup.
+- **`tunnel.rs`**: Pure-Rust `russh 0.67` SSH tunnel (password or private key + passphrase loaded off-thread) and local TCP forwarder (`127.0.0.1:0`, `TCP_NODELAY`), supporting Proxy-only, SSH-only, and **SSH over Proxy** chaining. Tracks relay tasks via `JoinSet` and surfaces the underlying proxy/SSH error if a dial fails.
+- **`sql_split.rs`**: Quote/comment-aware SQL statement splitter, parenthesis-depth-aware lexer that also inspects MySQL conditional executable comments (`/*!50000 ... */`), strict read-only keyword guard (blocking `WITH ... DELETE/UPDATE`), `analyze_destructive_statements` (catching `DELETE`/`UPDATE` without top-level `WHERE`, `DROP`, `TRUNCATE`, `ALTER TABLE ... DROP`), and `quote_mysql_ident`.
+- **`mysql.rs`**: Async MySQL / MariaDB operations over `mysql_async::Pool` (ping with timeout, custom CA cert file validation + `SslOpts::with_root_certs`, tunneled port forwarding, metadata queries via parameterized `information_schema`, `SHOW CREATE TABLE`, filtered/sorted paginated browsing with `ESCAPE '\\'` LIKE escaping, `get_table_design`, `apply_table_design`, `table_maintenance`, multi-statement streaming with `max_rows` truncation).
 - **`mutate.rs`**: Parameterized transactional batch editor (`INSERT` / `UPDATE` / `DELETE` with atomic commit/rollback) and human-readable SQL preview.
 - **`ddl.rs`**: Strict-validated `CREATE TABLE` and diff-based `ALTER TABLE` generator (safe `engine`/`charset`/`collation` identifiers, balanced/comment-free `column_type`, safe allowlisted `DEFAULT` keywords and finite numeric literals, foreign-key drop-before-alter ordering).
 - **`manager.rs`**: Per-connection isolated pools and running query tracking for `KILL QUERY <thread_id>` cancellation.

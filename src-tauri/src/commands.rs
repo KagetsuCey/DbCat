@@ -4,16 +4,19 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
+use crate::crypto::VaultStatus;
 use crate::driver::ddl;
 use crate::driver::manager::ActivePool;
 use crate::driver::mutate;
 use crate::driver::mysql;
-use crate::driver::sql_split::split_sql_statements;
+use crate::driver::sql_split::{analyze_destructive_statements, split_sql_statements};
 use crate::driver::{
-    ColumnInfo, ConnectionConfig, ConnectionOptions, DatabaseObjects, DbType, IndexInfo,
-    MutationResult, PingResult, QueryExecutionResponse, TableDesignDraft, TableFilter,
-    TableMaintenanceAction, TableMutation, TablePageResponse, TableSort, TlsMode,
+    ColumnInfo, ConnectionConfig, ConnectionOptions, DatabaseObjects, DbType, DestructiveWarning,
+    IndexInfo, MutationResult, PingResult, ProxyConfig, QueryExecutionResponse, SshConfig,
+    TableDesignDraft, TableFilter, TableMaintenanceAction, TableMutation, TablePageResponse,
+    TableSort, TlsMode,
 };
 use crate::error::AppError;
 use crate::storage::{
@@ -57,8 +60,16 @@ pub struct SaveConnectionInput {
     pub tls_mode: TlsMode,
     #[serde(default)]
     pub accept_invalid_certs: bool,
+    #[serde(default)]
+    pub ca_cert_path: Option<String>,
     #[serde(default = "default_timeout_secs")]
     pub connect_timeout_secs: u64,
+    #[serde(default)]
+    pub ssh: SshConfig,
+    pub ssh_secret: Option<String>,
+    #[serde(default)]
+    pub proxy: ProxyConfig,
+    pub proxy_password: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,8 +87,16 @@ pub struct TestConnectionInput {
     pub tls_mode: TlsMode,
     #[serde(default)]
     pub accept_invalid_certs: bool,
+    #[serde(default)]
+    pub ca_cert_path: Option<String>,
     #[serde(default = "default_timeout_secs")]
     pub connect_timeout_secs: u64,
+    #[serde(default)]
+    pub ssh: SshConfig,
+    pub ssh_secret: Option<String>,
+    #[serde(default)]
+    pub proxy: ProxyConfig,
+    pub proxy_password: Option<String>,
 }
 
 fn default_timeout_secs() -> u64 {
@@ -111,6 +130,34 @@ fn validate_connection_fields(
     Ok(())
 }
 
+fn ensure_unlocked(state: &AppState) -> Result<(), AppError> {
+    if state.vault.status().is_locked {
+        return Err(AppError::Crypto("Vault is locked".into()));
+    }
+    Ok(())
+}
+
+fn resolve_secret_input(
+    state: &State<'_, AppState>,
+    raw: Option<String>,
+) -> Result<PasswordUpdate, AppError> {
+    match raw {
+        None => Ok(PasswordUpdate::KeepExisting),
+        Some(s) if s.is_empty() => Ok(PasswordUpdate::Set(None)),
+        Some(s) => Ok(PasswordUpdate::Set(Some(state.vault.encrypt_secret(&s)?))),
+    }
+}
+
+fn decrypt_optional(
+    state: &State<'_, AppState>,
+    enc: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    match enc {
+        Some(e) => Ok(Some(state.vault.decrypt_secret(e)?)),
+        None => Ok(None),
+    }
+}
+
 fn resolve_connection_config(
     state: &State<'_, AppState>,
     id: &str,
@@ -121,10 +168,9 @@ fn resolve_connection_config(
         .ok_or_else(|| AppError::NotFound(format!("Connection not found: {id}")))?;
 
     let db_type = DbType::from_str_name(&record.db_type)?;
-    let password = match record.encrypted_password.as_deref() {
-        Some(enc) => Some(state.vault.decrypt_secret(enc)?),
-        None => None,
-    };
+    let password = decrypt_optional(state, record.encrypted_password.as_deref())?;
+    let ssh_secret = decrypt_optional(state, record.encrypted_ssh_secret.as_deref())?;
+    let proxy_password = decrypt_optional(state, record.encrypted_proxy_password.as_deref())?;
     let options: ConnectionOptions =
         serde_json::from_str(&record.options_json).unwrap_or_default();
 
@@ -135,6 +181,8 @@ fn resolve_connection_config(
         port: u16::try_from(record.port).unwrap_or(3306),
         username: record.username,
         password,
+        ssh_secret,
+        proxy_password,
         database: record.database_name,
         read_only: record.read_only,
         options,
@@ -145,6 +193,7 @@ async fn ensure_active_pool(
     state: &State<'_, AppState>,
     connection_id: &str,
 ) -> Result<ActivePool, AppError> {
+    ensure_unlocked(state)?;
     if let Some(pool) = state.connections.get_pool(connection_id).await {
         return Ok(pool);
     }
@@ -159,6 +208,7 @@ async fn ensure_active_pool(
 
 #[tauri::command]
 pub fn get_runtime_info(state: State<'_, AppState>) -> RuntimeInfo {
+    let status = state.vault.status();
     RuntimeInfo {
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         data_dir: state.paths.root.to_string_lossy().into_owned(),
@@ -167,12 +217,86 @@ pub fn get_runtime_info(state: State<'_, AppState>) -> RuntimeInfo {
         is_debug: state.paths.is_debug,
         platform: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
-        encryption_mode: "portable (ChaCha20-Poly1305)".to_string(),
+        encryption_mode: if status.mode == "master_password" {
+            "master_password (Argon2id + ChaCha20-Poly1305)".to_string()
+        } else {
+            "portable (ChaCha20-Poly1305)".to_string()
+        },
         supported_drivers: vec![
             DbType::Mysql.display_name().to_string(),
             DbType::Mariadb.display_name().to_string(),
         ],
     }
+}
+
+#[tauri::command]
+pub fn get_vault_status(state: State<'_, AppState>) -> VaultStatus {
+    state.vault.status()
+}
+
+#[tauri::command]
+pub async fn unlock_vault(
+    state: State<'_, AppState>,
+    mut password: String,
+) -> Result<(), AppError> {
+    let vault = state.vault.clone();
+    tokio::task::spawn_blocking(move || {
+        let res = vault.unlock(&password);
+        password.zeroize();
+        res
+    })
+    .await
+    .map_err(|e| AppError::Crypto(format!("Vault unlock task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn enable_master_password(
+    state: State<'_, AppState>,
+    mut new_password: String,
+) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
+    let vault = state.vault.clone();
+    tokio::task::spawn_blocking(move || {
+        let res = vault.enable_master_password(&new_password);
+        new_password.zeroize();
+        res
+    })
+    .await
+    .map_err(|e| AppError::Crypto(format!("Vault update task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn change_master_password(
+    state: State<'_, AppState>,
+    mut current_password: String,
+    mut new_password: String,
+) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
+    let vault = state.vault.clone();
+    tokio::task::spawn_blocking(move || {
+        let res = vault.change_master_password(&current_password, &new_password);
+        current_password.zeroize();
+        new_password.zeroize();
+        res
+    })
+    .await
+    .map_err(|e| AppError::Crypto(format!("Vault update task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn disable_master_password(
+    state: State<'_, AppState>,
+    mut current_password: String,
+) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
+    let vault = state.vault.clone();
+    tokio::task::spawn_blocking(move || {
+        let res = vault.disable_master_password(&current_password);
+        current_password.zeroize();
+        res
+    })
+    .await
+    .map_err(|e| AppError::Crypto(format!("Vault update task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -191,6 +315,7 @@ pub fn set_setting(
 
 #[tauri::command]
 pub fn list_connections(state: State<'_, AppState>) -> Result<Vec<ConnectionSummary>, AppError> {
+    ensure_unlocked(&state)?;
     state.storage.list_connections()
 }
 
@@ -199,6 +324,7 @@ pub async fn save_connection(
     state: State<'_, AppState>,
     input: SaveConnectionInput,
 ) -> Result<ConnectionSummary, AppError> {
+    ensure_unlocked(&state)?;
     validate_connection_fields(Some(&input.name), &input.host, input.port, &input.username)?;
     let db_type = DbType::from_str_name(&input.db_type)?;
 
@@ -207,16 +333,20 @@ pub async fn save_connection(
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    let password_update = match input.password {
-        None => PasswordUpdate::KeepExisting,
-        Some(raw) if raw.is_empty() => PasswordUpdate::Set(None),
-        Some(raw) => PasswordUpdate::Set(Some(state.vault.encrypt_secret(&raw)?)),
-    };
+    let db_pw_update = resolve_secret_input(&state, input.password)?;
+    let ssh_update = resolve_secret_input(&state, input.ssh_secret)?;
+    let proxy_update = resolve_secret_input(&state, input.proxy_password)?;
 
     let options = ConnectionOptions {
         tls_mode: input.tls_mode,
         accept_invalid_certs: input.accept_invalid_certs,
+        ca_cert_path: input
+            .ca_cert_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty()),
         connect_timeout_secs: input.connect_timeout_secs.clamp(2, 120),
+        ssh: input.ssh,
+        proxy: input.proxy,
     };
     let options_json = serde_json::to_string(&options)
         .map_err(|e| AppError::InvalidInput(format!("Invalid options: {e}")))?;
@@ -238,17 +368,18 @@ pub async fn save_connection(
             read_only: input.read_only,
             options_json,
         },
-        password_update,
+        db_pw_update,
+        ssh_update,
+        proxy_update,
     )?;
 
-    // Drop any stale pool so the next operation uses updated credentials/options.
     state.connections.disconnect(&id).await;
-
     Ok(summary)
 }
 
 #[tauri::command]
 pub async fn delete_connection(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
     state.connections.disconnect(&id).await;
     state.storage.delete_connection(&id)
 }
@@ -258,27 +389,38 @@ pub async fn test_connection(
     state: State<'_, AppState>,
     input: TestConnectionInput,
 ) -> Result<PingResult, AppError> {
+    ensure_unlocked(&state)?;
     validate_connection_fields(None, &input.host, input.port, &input.username)?;
     let db_type = DbType::from_str_name(&input.db_type)?;
 
-    let password = match input.password {
-        Some(raw) if !raw.is_empty() => Some(raw),
-        Some(_) => None,
-        None => {
-            if let Some(id) = input.id.as_deref().filter(|s| !s.trim().is_empty()) {
-                if let Some(stored) = state.storage.get_connection(id)? {
-                    match stored.encrypted_password.as_deref() {
-                        Some(enc) => Some(state.vault.decrypt_secret(enc)?),
-                        None => None,
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
+    let saved = if let Some(id) = input.id.as_deref().filter(|s| !s.trim().is_empty()) {
+        state.storage.get_connection(id)?
+    } else {
+        None
+    };
+
+    let pick_secret = |raw: Option<String>, fallback: Option<&str>| -> Result<Option<String>, AppError> {
+        match raw {
+            Some(s) if !s.is_empty() => Ok(Some(s)),
+            Some(_) => Ok(None),
+            None => decrypt_optional(&state, fallback),
         }
     };
+
+    let password = pick_secret(
+        input.password,
+        saved.as_ref().and_then(|s| s.encrypted_password.as_deref()),
+    )?;
+    let ssh_secret = pick_secret(
+        input.ssh_secret,
+        saved.as_ref().and_then(|s| s.encrypted_ssh_secret.as_deref()),
+    )?;
+    let proxy_password = pick_secret(
+        input.proxy_password,
+        saved
+            .as_ref()
+            .and_then(|s| s.encrypted_proxy_password.as_deref()),
+    )?;
 
     let config = ConnectionConfig {
         id: input.id.unwrap_or_else(|| "test".into()),
@@ -287,6 +429,8 @@ pub async fn test_connection(
         port: input.port,
         username: input.username.trim().to_string(),
         password,
+        ssh_secret,
+        proxy_password,
         database: input
             .database_name
             .map(|s| s.trim().to_string())
@@ -295,7 +439,13 @@ pub async fn test_connection(
         options: ConnectionOptions {
             tls_mode: input.tls_mode,
             accept_invalid_certs: input.accept_invalid_certs,
+            ca_cert_path: input
+                .ca_cert_path
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             connect_timeout_secs: input.connect_timeout_secs.clamp(2, 120),
+            ssh: input.ssh,
+            proxy: input.proxy,
         },
     };
 
@@ -307,6 +457,7 @@ pub async fn connect_connection(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<PingResult, AppError> {
+    ensure_unlocked(&state)?;
     let config = resolve_connection_config(&state, &id)?;
     state.connections.connect(&config).await
 }
@@ -316,6 +467,7 @@ pub async fn disconnect_connection(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
     state.connections.disconnect(&id).await;
     Ok(())
 }
@@ -473,6 +625,12 @@ pub async fn table_maintenance(
 }
 
 #[tauri::command]
+pub fn analyze_sql_risks(sql: String) -> Vec<DestructiveWarning> {
+    let statements = split_sql_statements(&sql);
+    analyze_destructive_statements(&statements)
+}
+
+#[tauri::command]
 pub async fn execute_sql(
     state: State<'_, AppState>,
     connection_id: String,
@@ -480,6 +638,7 @@ pub async fn execute_sql(
     sql: String,
     query_id: String,
     max_rows: Option<usize>,
+    confirm_destructive: Option<bool>,
 ) -> Result<QueryExecutionResponse, AppError> {
     if sql.len() > MAX_SQL_LENGTH {
         return Err(AppError::InvalidInput(
@@ -490,6 +649,13 @@ pub async fn execute_sql(
     let statements = split_sql_statements(&sql);
     if statements.is_empty() {
         return Err(AppError::InvalidInput("SQL statement is empty".into()));
+    }
+
+    let warnings = analyze_destructive_statements(&statements);
+    if !warnings.is_empty() && confirm_destructive != Some(true) {
+        return Err(AppError::InvalidInput(
+            "Destructive SQL requires explicit confirmation".into(),
+        ));
     }
 
     let active = ensure_active_pool(&state, &connection_id).await?;
@@ -578,6 +744,7 @@ pub fn list_query_history(
     connection_id: Option<String>,
     limit: Option<usize>,
 ) -> Result<Vec<QueryHistoryItem>, AppError> {
+    ensure_unlocked(&state)?;
     state
         .storage
         .list_query_history(connection_id.as_deref(), limit.unwrap_or(100))
@@ -588,5 +755,6 @@ pub fn clear_query_history(
     state: State<'_, AppState>,
     connection_id: Option<String>,
 ) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
     state.storage.clear_query_history(connection_id.as_deref())
 }

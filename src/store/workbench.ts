@@ -4,6 +4,7 @@ import {
   type ColumnInfo,
   type ConnectionSummary,
   type DatabaseObjects,
+  type DestructiveWarning,
   type IndexInfo,
   type QueryExecutionResponse,
   type QueryHistoryItem,
@@ -13,6 +14,8 @@ import {
   type TableMaintenanceAction,
   type TablePageResponse,
   type TableSort,
+  type VaultStatus,
+  analyzeSqlRisks,
   applyTableDesign,
   browseTable,
   cancelQuery,
@@ -26,6 +29,7 @@ import {
   getSettings,
   getTableDdl,
   getTableDesign,
+  getVaultStatus,
   listConnections,
   listDatabaseObjects,
   listDatabases,
@@ -166,6 +170,14 @@ applyLocaleAttr(initialLocale);
 
 let hydrateInFlight = false;
 
+interface PendingDestructiveState {
+  tabId: string;
+  sql: string;
+  connectionName: string;
+  colorTag: string | null;
+  warnings: DestructiveWarning[];
+}
+
 interface WorkbenchState {
   theme: ThemeMode;
   locale: Locale;
@@ -177,6 +189,9 @@ interface WorkbenchState {
   tabs: WorkbenchTab[];
   activeTabId: string;
   runtimeInfo: RuntimeInfo | null;
+  vaultStatus: VaultStatus | null;
+  securityModalOpen: boolean;
+  pendingDestructive: PendingDestructiveState | null;
   connections: ConnectionSummary[];
   connectedIds: Record<string, { serverVersion: string }>;
   databasesByConn: Record<string, string[]>;
@@ -190,6 +205,12 @@ interface WorkbenchState {
   hydrated: boolean;
 
   hydrate: () => Promise<void>;
+  loadUnlockedData: () => Promise<void>;
+  refreshVaultStatus: () => Promise<void>;
+  openSecurityModal: () => void;
+  closeSecurityModal: () => void;
+  cancelPendingDestructive: () => void;
+  confirmPendingDestructive: () => Promise<void>;
   setTheme: (theme: ThemeMode) => Promise<void>;
   toggleTheme: () => Promise<void>;
   setLocale: (locale: Locale) => Promise<void>;
@@ -247,7 +268,11 @@ interface WorkbenchState {
       Pick<QueryTab, "connectionId" | "database" | "sql" | "maxRows" | "activeResultIndex">
     >,
   ) => void;
-  runQueryInTab: (tabId: string, sqlOverride?: string) => Promise<void>;
+  runQueryInTab: (
+    tabId: string,
+    sqlOverride?: string,
+    confirmDestructive?: boolean,
+  ) => Promise<void>;
   cancelQueryInTab: (tabId: string) => Promise<void>;
 
   refreshQueryHistory: () => Promise<void>;
@@ -272,6 +297,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   tabs: [{ id: "welcome", type: "welcome" }],
   activeTabId: "welcome",
   runtimeInfo: null,
+  vaultStatus: null,
+  securityModalOpen: false,
+  pendingDestructive: null,
   connections: [],
   connectedIds: {},
   databasesByConn: {},
@@ -295,11 +323,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (get().hydrated || hydrateInFlight) return;
     hydrateInFlight = true;
     try {
-      const [info, settings, connections, history] = await Promise.all([
+      const [info, vaultStatus, settings] = await Promise.all([
         getRuntimeInfo(),
+        getVaultStatus(),
         getSettings(),
-        listConnections(),
-        listQueryHistory(null, 100),
       ]);
 
       const nextTheme: ThemeMode = settings.theme === "light" ? "light" : "dark";
@@ -311,8 +338,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       applyThemeAttr(nextTheme);
       applyLocaleAttr(nextLocale);
 
+      const [connections, history] = vaultStatus.is_locked
+        ? [[], []]
+        : await Promise.all([listConnections(), listQueryHistory(null, 100)]);
+
       set((state) => ({
         runtimeInfo: info,
+        vaultStatus,
         connections,
         queryHistory: history,
         theme: nextTheme,
@@ -341,6 +373,37 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     } finally {
       hydrateInFlight = false;
     }
+  },
+
+  loadUnlockedData: async () => {
+    try {
+      const [connections, history] = await Promise.all([
+        listConnections(),
+        listQueryHistory(null, 100),
+      ]);
+      set({ connections, queryHistory: history });
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+    }
+  },
+
+  refreshVaultStatus: async () => {
+    try {
+      const [vaultStatus, runtimeInfo] = await Promise.all([getVaultStatus(), getRuntimeInfo()]);
+      set({ vaultStatus, runtimeInfo });
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+    }
+  },
+
+  openSecurityModal: () => set({ securityModalOpen: true }),
+  closeSecurityModal: () => set({ securityModalOpen: false }),
+  cancelPendingDestructive: () => set({ pendingDestructive: null }),
+  confirmPendingDestructive: async () => {
+    const pending = get().pendingDestructive;
+    if (!pending) return;
+    set({ pendingDestructive: null });
+    await get().runQueryInTab(pending.tabId, pending.sql, true);
   },
 
   setTheme: async (theme) => {
@@ -875,7 +938,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }));
   },
 
-  runQueryInTab: async (tabId, sqlOverride) => {
+  runQueryInTab: async (tabId, sqlOverride, confirmDestructive = false) => {
     const tab = get().tabs.find((t): t is QueryTab => t.id === tabId && t.type === "query");
     if (!tab || tab.isRunning) return;
     if (!tab.connectionId) {
@@ -891,6 +954,27 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
     const sqlToRun = (sqlOverride ?? tab.sql).trim();
     if (!sqlToRun) return;
+
+    if (!confirmDestructive) {
+      try {
+        const warnings = await analyzeSqlRisks(sqlToRun);
+        if (warnings.length > 0) {
+          const conn = get().connections.find((c) => c.id === tab.connectionId);
+          set({
+            pendingDestructive: {
+              tabId,
+              sql: sqlToRun,
+              connectionName: conn?.name ?? tab.connectionId,
+              colorTag: conn?.color_tag ?? null,
+              warnings,
+            },
+          });
+          return;
+        }
+      } catch {
+        // backend enforces confirmation too
+      }
+    }
 
     const queryId = makeQueryId();
     set((state) => ({
@@ -914,6 +998,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         sql: sqlToRun,
         queryId,
         maxRows: tab.maxRows,
+        confirmDestructive,
       });
       set((state) => ({
         tabs: state.tabs.map((t) =>

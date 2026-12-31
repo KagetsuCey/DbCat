@@ -1,10 +1,13 @@
 import { useEffect } from "react";
 import { BottomPanel } from "@/components/BottomPanel";
 import { ConnectionModal } from "@/components/ConnectionModal";
+import { DestructiveConfirmModal } from "@/components/DestructiveConfirmModal";
+import { SecurityModal } from "@/components/SecurityModal";
 import { Sidebar } from "@/components/Sidebar";
 import { StatusBar } from "@/components/StatusBar";
 import { TabWorkspace } from "@/components/TabWorkspace";
 import { TopBar } from "@/components/TopBar";
+import { VaultUnlockScreen } from "@/components/VaultUnlockScreen";
 import { isModPressed } from "@/lib/platform";
 import { useWorkbenchStore } from "@/store/workbench";
 
@@ -12,6 +15,7 @@ export function App() {
   const hydrate = useWorkbenchStore((s) => s.hydrate);
   const sidebarCollapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
   const bottomPanelOpen = useWorkbenchStore((s) => s.bottomPanelOpen);
+  const vaultStatus = useWorkbenchStore((s) => s.vaultStatus);
 
   useEffect(() => {
     void hydrate();
@@ -19,6 +23,7 @@ export function App() {
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (useWorkbenchStore.getState().vaultStatus?.is_locked) return;
       if (!isModPressed(event)) return;
       const key = event.key.toLowerCase();
       if (key === "t") {
@@ -37,6 +42,10 @@ export function App() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, []);
 
+  if (vaultStatus?.is_locked) {
+    return <VaultUnlockScreen />;
+  }
+
   return (
     <div className="flex h-screen w-screen flex-col overflow-hidden select-none">
       <TopBar />
@@ -49,6 +58,8 @@ export function App() {
       </main>
       <StatusBar />
       <ConnectionModal />
+      <SecurityModal />
+      <DestructiveConfirmModal />
     </div>
   );
 }

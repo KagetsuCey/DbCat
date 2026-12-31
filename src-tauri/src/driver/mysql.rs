@@ -22,10 +22,19 @@ const DEFAULT_MAX_ROWS: usize = 1000;
 const HARD_MAX_ROWS: usize = 10_000;
 const MAX_PAGE_SIZE: u32 = 2000;
 
-pub fn build_opts(config: &ConnectionConfig, max_conns: usize) -> Result<Opts, AppError> {
+pub fn build_opts(
+    config: &ConnectionConfig,
+    max_conns: usize,
+    override_local_port: Option<u16>,
+) -> Result<Opts, AppError> {
+    let (target_host, target_port) = match override_local_port {
+        Some(local_port) => ("127.0.0.1", local_port),
+        None => (config.host.trim(), config.port),
+    };
+
     let mut builder = OptsBuilder::default()
-        .ip_or_hostname(config.host.trim())
-        .tcp_port(config.port)
+        .ip_or_hostname(target_host)
+        .tcp_port(target_port)
         .user(Some(config.username.trim()))
         .pass(config.password.clone())
         .pool_opts(
@@ -40,8 +49,26 @@ pub fn build_opts(config: &ConnectionConfig, max_conns: usize) -> Result<Opts, A
     match config.options.tls_mode {
         TlsMode::Disabled => {}
         TlsMode::Preferred | TlsMode::Required => {
-            let ssl_opts = SslOpts::default()
+            let mut ssl_opts = SslOpts::default()
                 .with_danger_accept_invalid_certs(config.options.accept_invalid_certs);
+            if override_local_port.is_some() {
+                ssl_opts = ssl_opts.with_danger_skip_domain_validation(true);
+            }
+            if let Some(ca_path) = config
+                .options
+                .ca_cert_path
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+            {
+                let trimmed = ca_path.trim();
+                let path = std::path::PathBuf::from(trimmed);
+                if !path.is_file() {
+                    return Err(AppError::InvalidInput(format!(
+                        "CA certificate file not found: {trimmed}"
+                    )));
+                }
+                ssl_opts = ssl_opts.with_root_certs(vec![path.into()]);
+            }
             builder = builder.ssl_opts(ssl_opts);
         }
     }
@@ -49,8 +76,12 @@ pub fn build_opts(config: &ConnectionConfig, max_conns: usize) -> Result<Opts, A
     Ok(Opts::from(builder))
 }
 
-pub fn create_pool(config: &ConnectionConfig, max_conns: usize) -> Result<Pool, AppError> {
-    let opts = build_opts(config, max_conns)?;
+pub fn create_pool(
+    config: &ConnectionConfig,
+    max_conns: usize,
+    override_local_port: Option<u16>,
+) -> Result<Pool, AppError> {
+    let opts = build_opts(config, max_conns, override_local_port)?;
     Ok(Pool::new(opts))
 }
 
@@ -74,7 +105,17 @@ pub async fn ping_pool(pool: &Pool) -> Result<PingResult, AppError> {
 }
 
 pub async fn ping_config(config: &ConnectionConfig) -> Result<PingResult, AppError> {
-    let pool = create_pool(config, 1)?;
+    let tunnel = crate::driver::tunnel::start_forwarder(config).await?;
+    let local_port = tunnel.as_ref().map(|h| h.local_port);
+    let pool = match create_pool(config, 1, local_port) {
+        Ok(p) => p,
+        Err(err) => {
+            if let Some(t) = tunnel {
+                t.shutdown().await;
+            }
+            return Err(err);
+        }
+    };
     let timeout_dur = Duration::from_secs(config.options.connect_timeout_secs.clamp(2, 120));
     let result = match tokio::time::timeout(timeout_dur, ping_pool(&pool)).await {
         Ok(res) => res,
@@ -84,6 +125,13 @@ pub async fn ping_config(config: &ConnectionConfig) -> Result<PingResult, AppErr
         ))),
     };
     let _ = pool.disconnect().await;
+    if let Some(t) = tunnel {
+        let tunnel_err = t.last_error().await;
+        t.shutdown().await;
+        if let (Err(err), Some(t_err)) = (&result, tunnel_err) {
+            return Err(AppError::Driver(format!("{t_err} (underlying: {err})")));
+        }
+    }
     result
 }
 
@@ -1084,12 +1132,17 @@ mod tests {
             port,
             username,
             password,
+            ssh_secret: None,
+            proxy_password: None,
             database: None,
             read_only: false,
             options: ConnectionOptions {
                 tls_mode: TlsMode::Disabled,
                 accept_invalid_certs: false,
+                ca_cert_path: None,
                 connect_timeout_secs: 15,
+                ssh: crate::driver::SshConfig::default(),
+                proxy: crate::driver::ProxyConfig::default(),
             },
         };
 

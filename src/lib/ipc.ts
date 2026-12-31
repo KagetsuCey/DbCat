@@ -12,12 +12,40 @@ export interface RuntimeInfo {
   supported_drivers: string[];
 }
 
+export interface VaultStatus {
+  mode: "portable" | "master_password" | string;
+  is_locked: boolean;
+}
+
 export type TlsMode = "disabled" | "preferred" | "required";
+export type ProxyType = "http" | "https" | "socks5";
+export type SshAuthType = "password" | "private_key";
+
+export interface ProxyConfig {
+  enabled: boolean;
+  proxy_type: ProxyType;
+  host: string;
+  port: number;
+  username?: string | null;
+  accept_invalid_certs: boolean;
+}
+
+export interface SshConfig {
+  enabled: boolean;
+  host: string;
+  port: number;
+  username: string;
+  auth_type: SshAuthType;
+  private_key_path?: string | null;
+}
 
 export interface ConnectionOptions {
   tls_mode: TlsMode;
   accept_invalid_certs: boolean;
+  ca_cert_path?: string | null;
   connect_timeout_secs: number;
+  ssh: SshConfig;
+  proxy: ProxyConfig;
 }
 
 export interface ConnectionSummary {
@@ -32,6 +60,8 @@ export interface ConnectionSummary {
   color_tag: string | null;
   read_only: boolean;
   has_password: boolean;
+  has_ssh_secret: boolean;
+  has_proxy_password: boolean;
   options_json: string;
   created_at: string;
   updated_at: string;
@@ -51,7 +81,12 @@ export interface SaveConnectionInput {
   read_only: boolean;
   tls_mode: TlsMode;
   accept_invalid_certs: boolean;
+  ca_cert_path?: string | null;
   connect_timeout_secs: number;
+  ssh: SshConfig;
+  ssh_secret?: string | null;
+  proxy: ProxyConfig;
+  proxy_password?: string | null;
 }
 
 export interface TestConnectionInput {
@@ -65,12 +100,23 @@ export interface TestConnectionInput {
   read_only: boolean;
   tls_mode: TlsMode;
   accept_invalid_certs: boolean;
+  ca_cert_path?: string | null;
   connect_timeout_secs: number;
+  ssh: SshConfig;
+  ssh_secret?: string | null;
+  proxy: ProxyConfig;
+  proxy_password?: string | null;
 }
 
 export interface PingResult {
   server_version: string;
   latency_ms: number;
+}
+
+export interface DestructiveWarning {
+  statement_index: number;
+  statement_preview: string;
+  reason: string;
 }
 
 export interface TableInfo {
@@ -258,10 +304,23 @@ export interface QueryHistoryItem {
   executed_at: string;
 }
 
-export interface IpcError {
-  code: string;
-  message: string;
-}
+export const DEFAULT_SSH_CONFIG: SshConfig = {
+  enabled: false,
+  host: "",
+  port: 22,
+  username: "",
+  auth_type: "password",
+  private_key_path: null,
+};
+
+export const DEFAULT_PROXY_CONFIG: ProxyConfig = {
+  enabled: false,
+  proxy_type: "http",
+  host: "",
+  port: 7890,
+  username: null,
+  accept_invalid_certs: false,
+};
 
 export function formatIpcError(err: unknown): string {
   if (typeof err === "string") return err;
@@ -282,17 +341,44 @@ export function parseConnectionOptions(json: string): ConnectionOptions {
       parsed.tls_mode === "preferred" || parsed.tls_mode === "required"
         ? parsed.tls_mode
         : "disabled";
+    const ssh: Partial<SshConfig> = parsed.ssh ?? {};
+    const proxy: Partial<ProxyConfig> = parsed.proxy ?? {};
+    const proxyType: ProxyType =
+      proxy.proxy_type === "https" || proxy.proxy_type === "socks5" ? proxy.proxy_type : "http";
+    const authType: SshAuthType =
+      ssh.auth_type === "private_key" ? "private_key" : "password";
+
     return {
       tls_mode: tlsMode,
       accept_invalid_certs: Boolean(parsed.accept_invalid_certs),
+      ca_cert_path: parsed.ca_cert_path ?? null,
       connect_timeout_secs:
         typeof parsed.connect_timeout_secs === "number" ? parsed.connect_timeout_secs : 10,
+      ssh: {
+        enabled: Boolean(ssh.enabled),
+        host: ssh.host ?? "",
+        port: typeof ssh.port === "number" ? ssh.port : 22,
+        username: ssh.username ?? "",
+        auth_type: authType,
+        private_key_path: ssh.private_key_path ?? null,
+      },
+      proxy: {
+        enabled: Boolean(proxy.enabled),
+        proxy_type: proxyType,
+        host: proxy.host ?? "",
+        port: typeof proxy.port === "number" ? proxy.port : 7890,
+        username: proxy.username ?? null,
+        accept_invalid_certs: Boolean(proxy.accept_invalid_certs),
+      },
     };
   } catch {
     return {
       tls_mode: "disabled",
       accept_invalid_certs: false,
+      ca_cert_path: null,
       connect_timeout_secs: 10,
+      ssh: { ...DEFAULT_SSH_CONFIG },
+      proxy: { ...DEFAULT_PROXY_CONFIG },
     };
   }
 }
@@ -325,6 +411,34 @@ const BROWSER_FALLBACK_RUNTIME: RuntimeInfo = {
 export async function getRuntimeInfo(): Promise<RuntimeInfo> {
   if (!isTauriRuntime()) return BROWSER_FALLBACK_RUNTIME;
   return invoke<RuntimeInfo>("get_runtime_info");
+}
+
+export async function getVaultStatus(): Promise<VaultStatus> {
+  if (!isTauriRuntime()) return { mode: "portable", is_locked: false };
+  return invoke<VaultStatus>("get_vault_status");
+}
+
+export async function unlockVault(password: string): Promise<void> {
+  requireTauri();
+  await invoke<void>("unlock_vault", { password });
+}
+
+export async function enableMasterPassword(newPassword: string): Promise<void> {
+  requireTauri();
+  await invoke<void>("enable_master_password", { newPassword });
+}
+
+export async function changeMasterPassword(
+  currentPassword: string,
+  newPassword: string,
+): Promise<void> {
+  requireTauri();
+  await invoke<void>("change_master_password", { currentPassword, newPassword });
+}
+
+export async function disableMasterPassword(currentPassword: string): Promise<void> {
+  requireTauri();
+  await invoke<void>("disable_master_password", { currentPassword });
 }
 
 export async function getSettings(): Promise<Record<string, string>> {
@@ -508,12 +622,18 @@ export async function tableMaintenance(
   return invoke<string>("table_maintenance", { connectionId, database, table, action });
 }
 
+export async function analyzeSqlRisks(sql: string): Promise<DestructiveWarning[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<DestructiveWarning[]>("analyze_sql_risks", { sql });
+}
+
 export async function executeSql(params: {
   connectionId: string;
   database?: string | null;
   sql: string;
   queryId: string;
   maxRows?: number;
+  confirmDestructive?: boolean;
 }): Promise<QueryExecutionResponse> {
   requireTauri();
   return invoke<QueryExecutionResponse>("execute_sql", {
@@ -522,6 +642,7 @@ export async function executeSql(params: {
     sql: params.sql,
     queryId: params.queryId,
     maxRows: params.maxRows ?? 1000,
+    confirmDestructive: params.confirmDestructive ?? false,
   });
 }
 

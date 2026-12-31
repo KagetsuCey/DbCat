@@ -2,7 +2,9 @@ pub mod ddl;
 pub mod manager;
 pub mod mutate;
 pub mod mysql;
+pub mod proxy;
 pub mod sql_split;
+pub mod tunnel;
 
 use serde::{Deserialize, Serialize};
 
@@ -50,14 +52,103 @@ pub enum TlsMode {
     Required,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ProxyType {
+    #[default]
+    Http,
+    Https,
+    Socks5,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub proxy_type: ProxyType,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_proxy_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub accept_invalid_certs: bool,
+}
+
+fn default_proxy_port() -> u16 {
+    7890
+}
+
+impl Default for ProxyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            proxy_type: ProxyType::Http,
+            host: String::new(),
+            port: default_proxy_port(),
+            username: None,
+            accept_invalid_certs: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SshAuthType {
+    #[default]
+    Password,
+    PrivateKey,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub username: String,
+    #[serde(default)]
+    pub auth_type: SshAuthType,
+    #[serde(default)]
+    pub private_key_path: Option<String>,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+impl Default for SshConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            port: default_ssh_port(),
+            username: String::new(),
+            auth_type: SshAuthType::Password,
+            private_key_path: None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionOptions {
     #[serde(default)]
     pub tls_mode: TlsMode,
     #[serde(default)]
     pub accept_invalid_certs: bool,
+    #[serde(default)]
+    pub ca_cert_path: Option<String>,
     #[serde(default = "default_connect_timeout_secs")]
     pub connect_timeout_secs: u64,
+    #[serde(default)]
+    pub ssh: SshConfig,
+    #[serde(default)]
+    pub proxy: ProxyConfig,
 }
 
 fn default_connect_timeout_secs() -> u64 {
@@ -69,7 +160,10 @@ impl Default for ConnectionOptions {
         Self {
             tls_mode: TlsMode::Disabled,
             accept_invalid_certs: false,
+            ca_cert_path: None,
             connect_timeout_secs: default_connect_timeout_secs(),
+            ssh: SshConfig::default(),
+            proxy: ProxyConfig::default(),
         }
     }
 }
@@ -82,9 +176,18 @@ pub struct ConnectionConfig {
     pub port: u16,
     pub username: String,
     pub password: Option<String>,
+    pub ssh_secret: Option<String>,
+    pub proxy_password: Option<String>,
     pub database: Option<String>,
     pub read_only: bool,
     pub options: ConnectionOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DestructiveWarning {
+    pub statement_index: usize,
+    pub statement_preview: String,
+    pub reason: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

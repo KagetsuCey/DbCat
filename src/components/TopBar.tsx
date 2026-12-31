@@ -6,6 +6,7 @@ import {
   PanelBottom,
   PanelLeft,
   Plus,
+  Shield,
   Sun,
 } from "lucide-react";
 import { useI18n } from "@/i18n";
@@ -22,6 +23,9 @@ export function TopBar() {
   const toggleBottomPanel = useWorkbenchStore((s) => s.toggleBottomPanel);
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
   const openNewConnectionModal = useWorkbenchStore((s) => s.openNewConnectionModal);
+  const openSecurityModal = useWorkbenchStore((s) => s.openSecurityModal);
+  const vaultStatus = useWorkbenchStore((s) => s.vaultStatus);
+  const isMasterVault = vaultStatus?.mode === "master_password";
 
   const handleNewConnection = () => {
     openNewConnectionModal();
@@ -110,6 +114,19 @@ export function TopBar() {
           }}
         >
           <PanelBottom className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={openSecurityModal}
+          title={t("topBar.security")}
+          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors"
+          style={{
+            color: isMasterVault ? "var(--success)" : "var(--text-secondary)",
+            backgroundColor: isMasterVault ? "rgba(34,197,94,0.12)" : "transparent",
+          }}
+        >
+          <Shield className="h-4 w-4" />
         </button>
 
         <button

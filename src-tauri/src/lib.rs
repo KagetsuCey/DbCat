@@ -5,6 +5,8 @@ mod error;
 mod portable;
 mod storage;
 
+use std::sync::Arc;
+
 use tauri::{WebviewUrl, WebviewWindowBuilder};
 use tracing_appender::non_blocking::WorkerGuard;
 use tracing_subscriber::EnvFilter;
@@ -16,7 +18,7 @@ use crate::storage::LocalStorage;
 
 pub struct AppState {
     pub paths: PortablePaths,
-    pub vault: LocalVault,
+    pub vault: Arc<LocalVault>,
     pub storage: LocalStorage,
     pub connections: ConnectionManager,
     _log_guard: WorkerGuard,
@@ -51,8 +53,9 @@ pub fn run() {
         "Starting DbCat in portable mode"
     );
 
-    let vault =
-        LocalVault::load_or_create(&paths.key_path).expect("Failed to initialize local vault");
+    let vault = Arc::new(
+        LocalVault::load_or_create(&paths.key_path).expect("Failed to initialize local vault"),
+    );
     let storage =
         LocalStorage::open(&paths.db_path).expect("Failed to initialize local SQLite storage");
     let connections = ConnectionManager::new();
@@ -67,9 +70,15 @@ pub fn run() {
     };
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             commands::get_runtime_info,
+            commands::get_vault_status,
+            commands::unlock_vault,
+            commands::enable_master_password,
+            commands::change_master_password,
+            commands::disable_master_password,
             commands::get_settings,
             commands::set_setting,
             commands::list_connections,
@@ -90,6 +99,7 @@ pub fn run() {
             commands::preview_table_design_ddl,
             commands::apply_table_design,
             commands::table_maintenance,
+            commands::analyze_sql_risks,
             commands::execute_sql,
             commands::cancel_query,
             commands::list_query_history,
