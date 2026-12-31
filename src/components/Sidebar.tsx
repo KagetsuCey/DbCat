@@ -25,6 +25,7 @@ import { useI18n } from "@/i18n";
 import { dbCacheKey, tableCacheKey, useWorkbenchStore } from "@/store/workbench";
 
 type PendingDialog =
+  | { kind: "delete_conn"; connId: string; name: string }
   | { kind: "rename"; connId: string; db: string; table: string }
   | { kind: "duplicate"; connId: string; db: string; table: string }
   | { kind: "truncate"; connId: string; db: string; table: string }
@@ -161,6 +162,70 @@ export function Sidebar() {
         await loadTableSchema(connId, db, table);
       });
     }
+  };
+
+  const openConnContextMenu = (
+    e: React.MouseEvent,
+    conn: (typeof connections)[number],
+    isConnected: boolean,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const connKey = `conn:${conn.id}`;
+    const items: ContextMenuItem[] = [
+      isConnected
+        ? {
+            label: t("sidebar.ctxDisconnect"),
+            onClick: () => {
+              void disconnectAction(conn.id);
+              setExpanded((prev) => ({ ...prev, [connKey]: false }));
+            },
+          }
+        : {
+            label: t("sidebar.ctxConnect"),
+            onClick: () => {
+              void withLoading(connKey, async () => {
+                const ok = await connectAction(conn.id);
+                if (ok) setExpanded((prev) => ({ ...prev, [connKey]: true }));
+              });
+            },
+          },
+      ...(isConnected
+        ? [
+            {
+              label: t("sidebar.actionRefresh"),
+              onClick: () => {
+                void withLoading(connKey, async () => {
+                  await loadDatabases(conn.id);
+                });
+              },
+            },
+          ]
+        : []),
+      {
+        label: t("sidebar.actionNewQuery"),
+        onClick: () => openQueryTab({ connectionId: conn.id }),
+      },
+      ...(isConnected
+        ? [
+            {
+              label: t("sidebar.actionProcesslist"),
+              onClick: () => openProcesslistModal(conn.id),
+            },
+          ]
+        : []),
+      {
+        label: t("sidebar.actionEdit"),
+        dividerBefore: true,
+        onClick: () => openEditConnectionModal(conn),
+      },
+      {
+        label: t("sidebar.actionDelete"),
+        danger: true,
+        onClick: () => setPendingDialog({ kind: "delete_conn", connId: conn.id, name: conn.name }),
+      },
+    ];
+    setCtxMenu({ x: e.clientX, y: e.clientY, items });
   };
 
   const openDbContextMenu = (e: React.MouseEvent, connId: string, db: string) => {
@@ -418,6 +483,7 @@ export function Sidebar() {
                     onClick={() => {
                       void handleToggleConn(conn.id);
                     }}
+                    onContextMenu={(e) => openConnContextMenu(e, conn, isConnected)}
                   >
                     {isLoading ? (
                       <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
@@ -874,6 +940,19 @@ export function Sidebar() {
           y={ctxMenu.y}
           items={ctxMenu.items}
           onClose={() => setCtxMenu(null)}
+        />
+      )}
+
+      {pendingDialog?.kind === "delete_conn" && (
+        <ActionDialog
+          title={t("sidebar.ctxDeleteConnTitle")}
+          description={t("sidebar.ctxDeleteConnDesc", { name: pendingDialog.name })}
+          danger
+          onCancel={() => setPendingDialog(null)}
+          onConfirm={async () => {
+            await deleteConnectionAction(pendingDialog.connId);
+            setPendingDialog(null);
+          }}
         />
       )}
 

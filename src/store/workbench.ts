@@ -1212,7 +1212,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       logs: [
         ...state.logs,
         { id: `log-${Date.now()}-${Math.random()}`, timestamp: nowTime(), level, message },
-      ],
+      ].slice(-500),
     }));
   },
 
@@ -1221,7 +1221,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       logs: [
         ...state.logs,
         { id: `log-${Date.now()}-${Math.random()}`, timestamp: nowTime(), level, key, params },
-      ],
+      ].slice(-500),
     }));
   },
 

@@ -181,8 +181,18 @@ pub fn leading_keyword_upper(sql: &str) -> Option<String> {
         .map(|(t, _)| t)
 }
 
+fn has_into_file_export(tokens: &[(String, usize)]) -> bool {
+    let top: Vec<&str> = tokens
+        .iter()
+        .filter_map(|(t, d)| if *d == 0 { Some(t.as_str()) } else { None })
+        .collect();
+    top.windows(2)
+        .any(|w| w[0] == "INTO" && matches!(w[1], "OUTFILE" | "DUMPFILE"))
+}
+
 /// Checks whether a single SQL statement begins with a read-only keyword and
-/// does not contain top-level write/DDL keywords inside a CTE or MySQL executable comment.
+/// does not contain top-level write/DDL keywords inside a CTE, MySQL executable
+/// comment, or `INTO OUTFILE` / `INTO DUMPFILE` clause.
 /// Used as a defense-in-depth guard when a connection is flagged `read_only`.
 pub fn is_read_only_statement(sql: &str) -> bool {
     let tokens = extract_tokens_with_depth(sql);
@@ -191,6 +201,9 @@ pub fn is_read_only_statement(sql: &str) -> bool {
     };
     match first.as_str() {
         "WITH" => {
+            if has_into_file_export(&tokens) {
+                return false;
+            }
             let mut has_read_main = false;
             for (tok, depth) in &tokens {
                 if *depth != 0 {
@@ -224,12 +237,8 @@ pub fn is_read_only_statement(sql: &str) -> bool {
             }
             has_read_main
         }
-        "SELECT" | "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "VALUES" | "TABLE" | "USE"
-        | "HELP" => {
-            // Also block executable comments or trailing write keywords at depth 0 for SELECT ... FOR UPDATE?
-            // (SELECT ... INTO OUTFILE/DUMPFILE is still blocked only when DDL/DML keywords appear.)
-            true
-        }
+        "SELECT" | "TABLE" => !has_into_file_export(&tokens),
+        "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "VALUES" | "USE" | "HELP" => true,
         _ => false,
     }
 }
@@ -483,7 +492,11 @@ mod tests {
         assert!(is_read_only_statement("  /* note */ show tables"));
         assert!(is_read_only_statement("-- comment\nEXPLAIN SELECT 1"));
         assert!(is_read_only_statement("WITH cte AS (SELECT 1) SELECT * FROM cte"));
+        assert!(is_read_only_statement("SELECT 'INTO OUTFILE' AS s"));
 
+        assert!(!is_read_only_statement("SELECT * FROM users INTO OUTFILE '/tmp/a'"));
+        assert!(!is_read_only_statement("SELECT 1 INTO DUMPFILE '/tmp/b'"));
+        assert!(!is_read_only_statement("WITH c AS (SELECT 1) SELECT * FROM c INTO OUTFILE '/tmp/c'"));
         assert!(!is_read_only_statement("DELETE FROM users"));
         assert!(!is_read_only_statement("UPDATE users SET a = 1"));
         assert!(!is_read_only_statement("INSERT INTO users VALUES (1)"));

@@ -432,4 +432,23 @@ export const zhCN: Messages = {
   "processlist.killConn": "断开会话",
   "processlist.confirmKill": "确认?",
   "processlist.readOnlyHint": "只读连接已禁用终止会话操作。",
+
+  "ctx.cut": "剪切",
+  "ctx.copy": "复制",
+  "ctx.paste": "粘贴",
+  "ctx.selectAll": "全选",
+
+  "sidebar.ctxConnect": "连接",
+  "sidebar.ctxDisconnect": "断开连接",
+  "sidebar.ctxDeleteConnTitle": "删除连接",
+  "sidebar.ctxDeleteConnDesc": "确定要删除连接“{name}”吗？此操作无法撤销。",
+
+  "grid.ctxCopyCell": "复制单元格",
+  "grid.ctxCopyRowTsv": "复制整行为 TSV",
+  "grid.ctxCopyRowCsv": "复制整行为 CSV",
+  "grid.ctxCopyRowJson": "复制整行为 JSON",
+  "grid.ctxEditCell": "编辑单元格",
+  "grid.ctxSetNull": "设为 NULL",
+  "grid.ctxDeleteRow": "删除此行",
+  "grid.ctxUndoDeleteRow": "撤销删除",
 };

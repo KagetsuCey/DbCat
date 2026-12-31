@@ -740,6 +740,7 @@ pub async fn cancel_query(
     state: State<'_, AppState>,
     query_id: String,
 ) -> Result<bool, AppError> {
+    ensure_unlocked(&state)?;
     state.connections.cancel_query(&query_id).await
 }
 

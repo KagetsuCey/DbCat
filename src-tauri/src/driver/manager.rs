@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use mysql_async::prelude::Queryable;
 use mysql_async::Pool;
@@ -50,7 +51,15 @@ impl ConnectionManager {
             }
         };
 
-        let ping = match mysql::ping_pool(&pool).await {
+        let timeout_dur = Duration::from_secs(config.options.connect_timeout_secs.clamp(2, 120));
+        let ping_res = match tokio::time::timeout(timeout_dur, mysql::ping_pool(&pool)).await {
+            Ok(res) => res,
+            Err(_) => Err(AppError::Driver(format!(
+                "Connection timed out after {}s",
+                timeout_dur.as_secs()
+            ))),
+        };
+        let ping = match ping_res {
             Ok(p) => p,
             Err(err) => {
                 let _ = pool.disconnect().await;

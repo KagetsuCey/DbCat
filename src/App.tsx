@@ -2,6 +2,7 @@ import { Suspense, lazy, useEffect } from "react";
 import { BottomPanel } from "@/components/BottomPanel";
 import { ConnectionModal } from "@/components/ConnectionModal";
 import { DestructiveConfirmModal } from "@/components/DestructiveConfirmModal";
+import { GlobalContextMenu } from "@/components/GlobalContextMenu";
 import { SecurityModal } from "@/components/SecurityModal";
 import { Sidebar } from "@/components/Sidebar";
 import { StatusBar } from "@/components/StatusBar";
@@ -67,7 +68,12 @@ export function App() {
   }, []);
 
   if (vaultStatus?.is_locked) {
-    return <VaultUnlockScreen />;
+    return (
+      <>
+        <VaultUnlockScreen />
+        <GlobalContextMenu />
+      </>
+    );
   }
 
   return (
@@ -92,6 +98,7 @@ export function App() {
         <CommandPalette />
         <ProcesslistModal />
       </Suspense>
+      <GlobalContextMenu />
     </div>
   );
 }

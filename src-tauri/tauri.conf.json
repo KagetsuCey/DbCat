@@ -5,7 +5,7 @@
   "identifier": "io.dbcat.app",
   "build": {
     "beforeDevCommand": "pnpm dev",
-    "devUrl": "http://localhost:1420",
+    "devUrl": "http://localhost:34210",
     "beforeBuildCommand": "pnpm build",
     "frontendDist": "../dist"
   },

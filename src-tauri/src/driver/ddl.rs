@@ -41,6 +41,7 @@ fn validate_column_type(ty: &str) -> Result<(), AppError> {
         || trimmed.contains("/*")
         || trimmed.contains("*/")
         || trimmed.contains('#')
+        || trimmed.contains('`')
         || trimmed.contains('\0')
         || trimmed.contains('\r')
         || trimmed.contains('\n')
@@ -52,13 +53,24 @@ fn validate_column_type(ty: &str) -> Result<(), AppError> {
 
     let mut paren_depth: i32 = 0;
     let mut in_single = false;
-    let mut prev = '\0';
-    for ch in trimmed.chars() {
+    let mut escaped = false;
+    let chars: Vec<char> = trimmed.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
         if in_single {
-            if ch == '\'' && prev != '\\' {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '\'' {
+                if chars.get(i + 1).copied() == Some('\'') {
+                    i += 2;
+                    continue;
+                }
                 in_single = false;
             }
-            prev = ch;
+            i += 1;
             continue;
         }
         match ch {
@@ -74,7 +86,7 @@ fn validate_column_type(ty: &str) -> Result<(), AppError> {
             }
             _ => {}
         }
-        prev = ch;
+        i += 1;
     }
     if in_single || paren_depth != 0 {
         return Err(AppError::InvalidInput(format!(
@@ -599,6 +611,14 @@ mod tests {
         let mut unbalanced = base_draft();
         unbalanced.columns[1].column_type = "ENUM('a','b'".into();
         assert!(generate_create_table_sql("shop", &unbalanced).is_err());
+
+        let mut escaped_quote = base_draft();
+        escaped_quote.columns[1].column_type = "ENUM('a\\\\'); DROP TABLE x".into();
+        assert!(generate_create_table_sql("shop", &escaped_quote).is_err());
+
+        let mut backtick_type = base_draft();
+        backtick_type.columns[1].column_type = "VARCHAR(32) `x`".into();
+        assert!(generate_create_table_sql("shop", &backtick_type).is_err());
 
         // Unsafe expressions and raw quoted defaults must always be safely quoted/escaped.
         assert_eq!(

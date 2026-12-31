@@ -431,6 +431,25 @@ export const enUS = {
   "processlist.killConn": "Kill Session",
   "processlist.confirmKill": "Confirm?",
   "processlist.readOnlyHint": "Kill disabled on read-only connection.",
+
+  "ctx.cut": "Cut",
+  "ctx.copy": "Copy",
+  "ctx.paste": "Paste",
+  "ctx.selectAll": "Select All",
+
+  "sidebar.ctxConnect": "Connect",
+  "sidebar.ctxDisconnect": "Disconnect",
+  "sidebar.ctxDeleteConnTitle": "Delete Connection",
+  "sidebar.ctxDeleteConnDesc": "Delete saved connection \"{name}\"? This cannot be undone.",
+
+  "grid.ctxCopyCell": "Copy Cell",
+  "grid.ctxCopyRowTsv": "Copy Row as TSV",
+  "grid.ctxCopyRowCsv": "Copy Row as CSV",
+  "grid.ctxCopyRowJson": "Copy Row as JSON",
+  "grid.ctxEditCell": "Edit Cell",
+  "grid.ctxSetNull": "Set NULL",
+  "grid.ctxDeleteRow": "Delete Row",
+  "grid.ctxUndoDeleteRow": "Undo Delete Row",
 } as const;
 
 export type MessageKey = keyof typeof enUS;

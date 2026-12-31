@@ -14,6 +14,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { ContextMenu, type ContextMenuItem } from "@/components/ContextMenu";
 import { useI18n } from "@/i18n";
 import {
   type CellValue,
@@ -134,6 +135,9 @@ export function DataGrid({
   const [isCommitting, setIsCommitting] = useState(false);
   const [commitError, setCommitError] = useState<string | null>(null);
   const [previewSqls, setPreviewSqls] = useState<string[] | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(
+    null,
+  );
 
   const canEdit =
     editable && !readOnlyConnection && primaryKeyColumns.length > 0 && Boolean(onCommitMutations);
@@ -147,6 +151,7 @@ export function DataGrid({
     setPendingInserts([]);
     setCommitError(null);
     setPreviewSqls(null);
+    setCtxMenu(null);
   }, [result]);
 
   useEffect(() => {
@@ -820,6 +825,149 @@ export function DataGrid({
                           <div
                             key={colIdx}
                             onClick={() => setSelectedCell({ rowIdx: vRow.index, colIdx })}
+                            onContextMenu={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              setSelectedCell({ rowIdx: vRow.index, colIdx });
+
+                              const effectiveRowCells: CellValue[] = result.columns.map((_, cIdx) => {
+                                if (isNewRow) {
+                                  const d = pendingInserts[newRowIdx]?.[cIdx];
+                                  if (!d || d.isNull) return { type: "null" as const };
+                                  return { type: "text" as const, value: d.value };
+                                }
+                                const dirty = dirtyEdits[vRow.index]?.[cIdx];
+                                if (dirty) {
+                                  return dirty.isNull
+                                    ? { type: "null" as const }
+                                    : { type: "text" as const, value: dirty.value };
+                                }
+                                return result.rows[vRow.index][cIdx] ?? { type: "null" as const };
+                              });
+
+                              const cellVal = effectiveRowCells[colIdx] ?? { type: "null" as const };
+                              const items: ContextMenuItem[] = [
+                                {
+                                  label: t("grid.ctxCopyCell"),
+                                  onClick: () => {
+                                    void navigator.clipboard
+                                      .writeText(formatCellPretty(cellVal))
+                                      .then(() => flashCopied("cell"));
+                                  },
+                                },
+                                {
+                                  label: t("grid.ctxCopyRowTsv"),
+                                  dividerBefore: true,
+                                  onClick: () => {
+                                    const tsv = effectiveRowCells
+                                      .map((c) => formatCellText(c).replaceAll(/[\t\r\n]+/g, " "))
+                                      .join("\t");
+                                    void navigator.clipboard
+                                      .writeText(tsv)
+                                      .then(() => flashCopied("tsv"));
+                                  },
+                                },
+                                {
+                                  label: t("grid.ctxCopyRowCsv"),
+                                  onClick: () => {
+                                    const csv = effectiveRowCells.map(formatCellCsv).join(",");
+                                    void navigator.clipboard
+                                      .writeText(csv)
+                                      .then(() => flashCopied("csv"));
+                                  },
+                                },
+                                {
+                                  label: t("grid.ctxCopyRowJson"),
+                                  onClick: () => {
+                                    const obj: Record<string, string | number | boolean | null> = {};
+                                    result.columns.forEach((col, i) => {
+                                      const c = effectiveRowCells[i];
+                                      if (!c || c.type === "null") obj[col.name] = null;
+                                      else if (c.type === "bool" || c.type === "float")
+                                        obj[col.name] = c.value;
+                                      else obj[col.name] = c.value;
+                                    });
+                                    void navigator.clipboard
+                                      .writeText(JSON.stringify(obj, null, 2))
+                                      .then(() => flashCopied("json"));
+                                  },
+                                },
+                              ];
+
+                              if (canEdit) {
+                                items.push(
+                                  {
+                                    label: t("grid.ctxEditCell"),
+                                    dividerBefore: true,
+                                    disabled: isDeleted,
+                                    onClick: () => {
+                                      const draft = isNewRow
+                                        ? (pendingInserts[newRowIdx]?.[colIdx] ?? {
+                                            value: "",
+                                            isNull: false,
+                                          })
+                                        : (dirtyEdits[vRow.index]?.[colIdx] ??
+                                          cellToDraft(
+                                            result.rows[vRow.index][colIdx] ?? {
+                                              type: "null" as const,
+                                            },
+                                          ));
+                                      setEditingCell({
+                                        isNew: isNewRow,
+                                        rowIdx: isNewRow ? newRowIdx : vRow.index,
+                                        colIdx,
+                                        draft: { ...draft },
+                                      });
+                                    },
+                                  },
+                                  {
+                                    label: t("grid.ctxSetNull"),
+                                    disabled: isDeleted,
+                                    onClick: () => {
+                                      if (isNewRow) {
+                                        setPendingInserts((prev) =>
+                                          prev.map((rowObj, idx) =>
+                                            idx === newRowIdx
+                                              ? {
+                                                  ...rowObj,
+                                                  [colIdx]: { value: "", isNull: true },
+                                                }
+                                              : rowObj,
+                                          ),
+                                        );
+                                      } else {
+                                        setDirtyEdits((prev) => ({
+                                          ...prev,
+                                          [vRow.index]: {
+                                            ...(prev[vRow.index] ?? {}),
+                                            [colIdx]: { value: "", isNull: true },
+                                          },
+                                        }));
+                                      }
+                                    },
+                                  },
+                                );
+                                if (!isNewRow) {
+                                  items.push({
+                                    label: isDeleted
+                                      ? t("grid.ctxUndoDeleteRow")
+                                      : t("grid.ctxDeleteRow"),
+                                    danger: !isDeleted,
+                                    dividerBefore: true,
+                                    onClick: () => {
+                                      setPendingDeletes((prev) => {
+                                        const next = { ...prev };
+                                        if (next[vRow.index]) delete next[vRow.index];
+                                        else next[vRow.index] = true;
+                                        return next;
+                                      });
+                                    },
+                                  });
+                                }
+                              }
+
+                              setCtxMenu({ x: e.clientX, y: e.clientY, items });
+                            }}
                             onDoubleClick={() => {
                               if (!canEdit || isDeleted) return;
                               const draft = isNewRow
@@ -1048,6 +1196,14 @@ export function DataGrid({
             </div>
           </div>
         </div>
+      )}
+      {ctxMenu && (
+        <ContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          items={ctxMenu.items}
+          onClose={() => setCtxMenu(null)}
+        />
       )}
     </div>
   );

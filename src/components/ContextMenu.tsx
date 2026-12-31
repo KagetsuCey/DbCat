@@ -4,6 +4,8 @@ import { useI18n } from "@/i18n";
 
 export interface ContextMenuItem {
   label: string;
+  shortcut?: string;
+  disabled?: boolean;
   danger?: boolean;
   dividerBefore?: boolean;
   onClick: () => void;
@@ -38,20 +40,36 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
         onClose();
       }
     };
+    const onContext = (e: MouseEvent) => {
+      if (menuRef.current && !menuRef.current.contains(e.target as Node)) {
+        onClose();
+      }
+    };
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape") onClose();
     };
+    const onDismiss = () => onClose();
     window.addEventListener("mousedown", onDown);
+    window.addEventListener("contextmenu", onContext, true);
     window.addEventListener("keydown", onKey);
+    window.addEventListener("blur", onDismiss);
+    window.addEventListener("resize", onDismiss);
     return () => {
       window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("contextmenu", onContext, true);
       window.removeEventListener("keydown", onKey);
+      window.removeEventListener("blur", onDismiss);
+      window.removeEventListener("resize", onDismiss);
     };
   }, [onClose]);
 
   return (
     <div
       ref={menuRef}
+      onContextMenu={(e) => {
+        e.preventDefault();
+        e.stopPropagation();
+      }}
       className="fixed z-50 min-w-44 rounded-lg border py-1 text-xs shadow-xl"
       style={{
         left: pos.left,
@@ -67,14 +85,25 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
           )}
           <button
             type="button"
+            disabled={item.disabled}
+            onMouseDown={(e) => {
+              // Keep focus and text selection intact inside inputs / CodeMirror.
+              e.preventDefault();
+            }}
             onClick={() => {
+              if (item.disabled) return;
               onClose();
               item.onClick();
             }}
-            className="flex w-full cursor-pointer items-center px-3 py-1.5 text-left transition-colors hover:bg-white/10"
+            className="flex w-full cursor-pointer items-center justify-between gap-4 px-3 py-1.5 text-left transition-colors hover:bg-white/10 disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent"
             style={{ color: item.danger ? "var(--danger)" : "var(--text-primary)" }}
           >
-            {item.label}
+            <span>{item.label}</span>
+            {item.shortcut && (
+              <span className="font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                {item.shortcut}
+              </span>
+            )}
           </button>
         </div>
       ))}
