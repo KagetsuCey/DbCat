@@ -1,11 +1,13 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
+  BookMarked,
   Code2,
   Database,
   Download,
   FileCode2,
   Filter,
   FolderOpen,
+  Gauge,
   Loader2,
   Lock,
   Play,
@@ -28,6 +30,9 @@ const SqlEditor = lazy(() =>
 );
 const TableDesigner = lazy(() =>
   import("@/components/TableDesigner").then((m) => ({ default: m.TableDesigner })),
+);
+const ExplainPanel = lazy(() =>
+  import("@/components/ExplainPanel").then((m) => ({ default: m.ExplainPanel })),
 );
 import {
   type FilterOp,
@@ -93,6 +98,7 @@ function WelcomeView() {
   ];
 
   const shortcuts = [
+    { label: t("welcome.shortcutPalette"), combo: formatShortcut("Mod+K") },
     { label: t("welcome.shortcutNewQuery"), combo: formatShortcut("Mod+T") },
     { label: t("welcome.shortcutToggleSidebar"), combo: formatShortcut("Mod+B") },
     { label: t("welcome.shortcutToggleOutput"), combo: formatShortcut("Mod+J") },
@@ -214,7 +220,9 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
   const columnsByTable = useWorkbenchStore((s) => s.columnsByTable);
   const updateQueryTab = useWorkbenchStore((s) => s.updateQueryTab);
   const runQueryInTab = useWorkbenchStore((s) => s.runQueryInTab);
+  const explainQueryInTab = useWorkbenchStore((s) => s.explainQueryInTab);
   const cancelQueryInTab = useWorkbenchStore((s) => s.cancelQueryInTab);
+  const openSnippetsModal = useWorkbenchStore((s) => s.openSnippetsModal);
   const loadDatabases = useWorkbenchStore((s) => s.loadDatabases);
   const loadDatabaseObjects = useWorkbenchStore((s) => s.loadDatabaseObjects);
 
@@ -290,6 +298,7 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
   const results = tab.response?.results ?? [];
   const activeResult = results[tab.activeResultIndex];
   const showingMessages = tab.activeResultIndex === -1;
+  const showingPlan = tab.activeResultIndex === -2;
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -356,6 +365,42 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
         >
           <Sparkles className="h-3.5 w-3.5" />
           {t("query.format")}
+        </button>
+
+        <button
+          type="button"
+          disabled={tab.isRunning || tab.isExplaining || !tab.connectionId || !tab.sql.trim()}
+          onClick={() => {
+            void explainQueryInTab(tab.id, selection.trim() || undefined);
+          }}
+          className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs disabled:opacity-40"
+          style={{
+            borderColor: "var(--border-subtle)",
+            backgroundColor: "var(--bg-elevated)",
+            color: "var(--text-primary)",
+          }}
+        >
+          {tab.isExplaining ? (
+            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+          ) : (
+            <Gauge className="h-3.5 w-3.5" />
+          )}
+          {tab.isExplaining ? t("query.explaining") : t("query.explain")}
+        </button>
+
+        <button
+          type="button"
+          disabled={!tab.sql.trim()}
+          onClick={() => openSnippetsModal(selection.trim() || tab.sql)}
+          className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs disabled:opacity-40"
+          style={{
+            borderColor: "var(--border-subtle)",
+            backgroundColor: "var(--bg-elevated)",
+            color: "var(--text-primary)",
+          }}
+        >
+          <BookMarked className="h-3.5 w-3.5" />
+          {t("query.saveSnippet")}
         </button>
 
         <span className="h-4 w-px" style={{ backgroundColor: "var(--border-strong)" }} />
@@ -515,7 +560,7 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
             >
               {tab.error}
             </div>
-          ) : !tab.response ? (
+          ) : !tab.response && !tab.explainPlan ? (
             <div
               className="flex h-full items-center justify-center text-xs"
               style={{ color: "var(--text-muted)" }}
@@ -549,21 +594,40 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
                     {t("query.resultTab", { n: idx + 1 })} ({r.rows.length})
                   </button>
                 ))}
-                <button
-                  type="button"
-                  onClick={() => updateQueryTab(tab.id, { activeResultIndex: -1 })}
-                  className="cursor-pointer rounded px-2.5 py-1 text-xs font-medium"
-                  style={{
-                    backgroundColor: showingMessages ? "var(--bg-canvas)" : "transparent",
-                    color: showingMessages ? "var(--text-primary)" : "var(--text-secondary)",
-                  }}
-                >
-                  {t("query.messagesTab")}
-                </button>
+                {tab.response && (
+                  <button
+                    type="button"
+                    onClick={() => updateQueryTab(tab.id, { activeResultIndex: -1 })}
+                    className="cursor-pointer rounded px-2.5 py-1 text-xs font-medium"
+                    style={{
+                      backgroundColor: showingMessages ? "var(--bg-canvas)" : "transparent",
+                      color: showingMessages ? "var(--text-primary)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {t("query.messagesTab")}
+                  </button>
+                )}
+                {tab.explainPlan && (
+                  <button
+                    type="button"
+                    onClick={() => updateQueryTab(tab.id, { activeResultIndex: -2 })}
+                    className="cursor-pointer rounded px-2.5 py-1 text-xs font-medium"
+                    style={{
+                      backgroundColor: showingPlan ? "var(--bg-canvas)" : "transparent",
+                      color: showingPlan ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {t("query.planTab")}
+                  </button>
+                )}
               </div>
 
               <div className="min-h-0 flex-1 overflow-hidden">
-                {showingMessages ? (
+                {showingPlan && tab.explainPlan ? (
+                  <Suspense fallback={null}>
+                    <ExplainPanel plan={tab.explainPlan} />
+                  </Suspense>
+                ) : showingMessages && tab.response ? (
                   <div className="space-y-2 p-4 font-mono text-xs select-text">
                     <div style={{ color: "var(--success)" }}>
                       {t("query.executedSummary", {

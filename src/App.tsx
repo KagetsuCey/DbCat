@@ -20,6 +20,15 @@ const ImportModal = lazy(() =>
 const NcxImportModal = lazy(() =>
   import("@/components/NcxImportModal").then((m) => ({ default: m.NcxImportModal })),
 );
+const SnippetsModal = lazy(() =>
+  import("@/components/SnippetsModal").then((m) => ({ default: m.SnippetsModal })),
+);
+const CommandPalette = lazy(() =>
+  import("@/components/CommandPalette").then((m) => ({ default: m.CommandPalette })),
+);
+const ProcesslistModal = lazy(() =>
+  import("@/components/ProcesslistModal").then((m) => ({ default: m.ProcesslistModal })),
+);
 
 export function App() {
   const hydrate = useWorkbenchStore((s) => s.hydrate);
@@ -45,6 +54,11 @@ export function App() {
       } else if (key === "j") {
         event.preventDefault();
         useWorkbenchStore.getState().toggleBottomPanel();
+      } else if (key === "k") {
+        event.preventDefault();
+        const st = useWorkbenchStore.getState();
+        if (st.commandPaletteOpen) st.closeCommandPalette();
+        else st.openCommandPalette();
       }
     };
 
@@ -74,6 +88,9 @@ export function App() {
         <ExportModal />
         <ImportModal />
         <NcxImportModal />
+        <SnippetsModal />
+        <CommandPalette />
+        <ProcesslistModal />
       </Suspense>
     </div>
   );

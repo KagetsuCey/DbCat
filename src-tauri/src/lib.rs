@@ -118,6 +118,12 @@ pub fn run() {
             commands::cancel_transfer,
             commands::preview_ncx_file,
             commands::import_ncx_connections,
+            commands::list_snippets,
+            commands::save_snippet,
+            commands::delete_snippet,
+            commands::explain_sql,
+            commands::list_processlist,
+            commands::kill_session,
         ])
         .setup(move |app| {
             // Programmatically create the main window so WebView2 user data is strictly

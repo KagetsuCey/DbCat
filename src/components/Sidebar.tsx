@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   ChevronDown,
   ChevronRight,
   Columns3,
@@ -57,6 +58,7 @@ export function Sidebar() {
   const openExportModal = useWorkbenchStore((s) => s.openExportModal);
   const openImportModal = useWorkbenchStore((s) => s.openImportModal);
   const openNcxModal = useWorkbenchStore((s) => s.openNcxModal);
+  const openProcesslistModal = useWorkbenchStore((s) => s.openProcesslistModal);
   const runTableMaintenanceAction = useWorkbenchStore((s) => s.runTableMaintenanceAction);
 
   const [filter, setFilter] = useState("");
@@ -479,17 +481,27 @@ export function Sidebar() {
                         <Pencil className="h-3 w-3" />
                       </button>
                       {isConnected && (
-                        <button
-                          type="button"
-                          title={t("sidebar.actionDisconnect")}
-                          onClick={() => {
-                            void disconnectAction(conn.id);
-                            setExpanded((prev) => ({ ...prev, [connKey]: false }));
-                          }}
-                          className={iconBtnClass}
-                        >
-                          <Unplug className="h-3 w-3" />
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            title={t("sidebar.actionProcesslist")}
+                            onClick={() => openProcesslistModal(conn.id)}
+                            className={iconBtnClass}
+                          >
+                            <Activity className="h-3 w-3" />
+                          </button>
+                          <button
+                            type="button"
+                            title={t("sidebar.actionDisconnect")}
+                            onClick={() => {
+                              void disconnectAction(conn.id);
+                              setExpanded((prev) => ({ ...prev, [connKey]: false }));
+                            }}
+                            className={iconBtnClass}
+                          >
+                            <Unplug className="h-3 w-3" />
+                          </button>
+                        </>
                       )}
                       <button
                         type="button"

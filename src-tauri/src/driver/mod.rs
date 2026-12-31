@@ -449,3 +449,22 @@ pub enum TableMaintenanceAction {
     Rename { new_name: String },
     Duplicate { new_name: String, with_data: bool },
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExplainPlanResponse {
+    pub tabular: QueryResultSet,
+    pub json_plan: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessInfo {
+    pub id: u64,
+    pub user: String,
+    pub host: String,
+    pub db: Option<String>,
+    pub command: String,
+    pub time: i64,
+    pub state: Option<String>,
+    pub info: Option<String>,
+}

@@ -173,6 +173,14 @@ pub fn split_sql_statements(input: &str) -> Vec<String> {
     statements
 }
 
+/// Returns the first uppercase SQL keyword after skipping leading comments.
+pub fn leading_keyword_upper(sql: &str) -> Option<String> {
+    extract_tokens_with_depth(sql)
+        .into_iter()
+        .next()
+        .map(|(t, _)| t)
+}
+
 /// Checks whether a single SQL statement begins with a read-only keyword and
 /// does not contain top-level write/DDL keywords inside a CTE or MySQL executable comment.
 /// Used as a defense-in-depth guard when a connection is flagged `read_only`.

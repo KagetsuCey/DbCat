@@ -12,6 +12,30 @@ const SCHEMA_VERSION: i64 = 2;
 const MAX_SETTING_KEY_LEN: usize = 128;
 const MAX_SETTING_VALUE_LEN: usize = 65_536;
 const MAX_HISTORY_LIMIT: usize = 500;
+const MAX_SNIPPET_TITLE_LEN: usize = 200;
+const MAX_SNIPPET_DESC_LEN: usize = 1_000;
+const MAX_SNIPPET_TAGS_LEN: usize = 500;
+const MAX_SNIPPET_SQL_LEN: usize = 200_000;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SqlSnippet {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub sql_text: String,
+    pub tags: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertSnippetRecord {
+    pub id: String,
+    pub title: String,
+    pub description: String,
+    pub sql_text: String,
+    pub tags: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionSummary {
@@ -500,6 +524,106 @@ impl LocalStorage {
         }
         Ok(())
     }
+
+    pub fn list_snippets(&self) -> Result<Vec<SqlSnippet>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, title, description, sql_text, tags, created_at, updated_at
+             FROM sql_snippets
+             ORDER BY updated_at DESC, title ASC",
+        )?;
+        let rows = stmt.query_map([], map_snippet)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn save_snippet(&self, rec: &UpsertSnippetRecord) -> Result<SqlSnippet, AppError> {
+        if rec.title.trim().is_empty() {
+            return Err(AppError::InvalidInput("Snippet title cannot be empty".into()));
+        }
+        if rec.sql_text.trim().is_empty() {
+            return Err(AppError::InvalidInput("Snippet SQL cannot be empty".into()));
+        }
+        if rec.title.len() > MAX_SNIPPET_TITLE_LEN {
+            return Err(AppError::InvalidInput(format!(
+                "Snippet title exceeds {MAX_SNIPPET_TITLE_LEN} bytes"
+            )));
+        }
+        if rec.description.len() > MAX_SNIPPET_DESC_LEN {
+            return Err(AppError::InvalidInput(format!(
+                "Snippet description exceeds {MAX_SNIPPET_DESC_LEN} bytes"
+            )));
+        }
+        if rec.tags.len() > MAX_SNIPPET_TAGS_LEN {
+            return Err(AppError::InvalidInput(format!(
+                "Snippet tags exceed {MAX_SNIPPET_TAGS_LEN} bytes"
+            )));
+        }
+        if rec.sql_text.len() > MAX_SNIPPET_SQL_LEN {
+            return Err(AppError::InvalidInput(format!(
+                "Snippet SQL exceeds {MAX_SNIPPET_SQL_LEN} bytes"
+            )));
+        }
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO sql_snippets (id, title, description, sql_text, tags, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                title = excluded.title,
+                description = excluded.description,
+                sql_text = excluded.sql_text,
+                tags = excluded.tags,
+                updated_at = excluded.updated_at",
+            params![
+                rec.id,
+                rec.title.trim(),
+                rec.description.trim(),
+                rec.sql_text,
+                rec.tags.trim(),
+                now
+            ],
+        )?;
+        let saved = conn.query_row(
+            "SELECT id, title, description, sql_text, tags, created_at, updated_at
+             FROM sql_snippets
+             WHERE id = ?1",
+            params![rec.id],
+            map_snippet,
+        )?;
+        Ok(saved)
+    }
+
+    pub fn delete_snippet(&self, id: &str) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        conn.execute("DELETE FROM sql_snippets WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+}
+
+fn map_snippet(row: &rusqlite::Row<'_>) -> rusqlite::Result<SqlSnippet> {
+    Ok(SqlSnippet {
+        id: row.get(0)?,
+        title: row.get(1)?,
+        description: row.get(2)?,
+        sql_text: row.get(3)?,
+        tags: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+    })
 }
 
 fn map_connection_summary(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionSummary> {
@@ -699,6 +823,51 @@ mod tests {
         assert!(storage.set_setting("valid", &big_val).is_err());
 
         assert!(storage.set_setting("   ", "ok").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sql_snippets_crud_works() {
+        let (dir, db_path) = temp_db_path();
+        let storage = LocalStorage::open(&db_path).unwrap();
+
+        let created = storage
+            .save_snippet(&UpsertSnippetRecord {
+                id: "s1".into(),
+                title: "Top Slow Users".into(),
+                description: "Find recent active users".into(),
+                sql_text: "SELECT * FROM users ORDER BY created_at DESC LIMIT 20;".into(),
+                tags: "users, debug".into(),
+            })
+            .unwrap();
+        assert_eq!(created.title, "Top Slow Users");
+        assert_eq!(storage.list_snippets().unwrap().len(), 1);
+
+        let updated = storage
+            .save_snippet(&UpsertSnippetRecord {
+                id: "s1".into(),
+                title: "Top Active Users".into(),
+                description: "Updated".into(),
+                sql_text: "SELECT id FROM users LIMIT 10;".into(),
+                tags: "users".into(),
+            })
+            .unwrap();
+        assert_eq!(updated.title, "Top Active Users");
+        assert_eq!(updated.created_at, created.created_at);
+
+        assert!(storage
+            .save_snippet(&UpsertSnippetRecord {
+                id: "s2".into(),
+                title: "   ".into(),
+                description: "".into(),
+                sql_text: "SELECT 1;".into(),
+                tags: "".into(),
+            })
+            .is_err());
+
+        storage.delete_snippet("s1").unwrap();
+        assert!(storage.list_snippets().unwrap().is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

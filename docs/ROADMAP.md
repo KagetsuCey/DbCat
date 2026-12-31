@@ -40,9 +40,11 @@
 - [x] Streaming Import/Export wizards (CSV, JSON/NDJSON, Excel `.xlsx`, SQL Dump) with real-time progress events, cancellation, column mapping preview, and full BIGINT/DECIMAL/binary precision.
 - [x] Navicat `.ncx` connection import (pure-Rust AES-128-CBC / Blowfish decryption strictly in backend; zero plaintext secrets over IPC).
 
-### Milestone 3C — Developer Productivity & Diagnostics (Planned)
-- [ ] SQL snippets library UI, `Mod+K` global object search / command palette.
-- [ ] `EXPLAIN` plan viewer and Processlist monitor with session kill.
+### Milestone 3C — Developer Productivity & Diagnostics (Completed)
+- [x] SQL snippets library UI (`sql_snippets` CRUD, tag/title/SQL search, Insert into Query / Open in New Tab).
+- [x] `Mod+K` global object search & command palette (connections, databases, tables/views, snippets, workbench actions).
+- [x] `EXPLAIN` execution plan viewer (tabular + `FORMAT=JSON` views, color-coded access types, full-scan/filesort/temporary warnings).
+- [x] Processlist monitor (`SHOW FULL PROCESSLIST`, Hide Sleep, auto-refresh intervals, Kill Query / Kill Session with read-only guard).
 
 ## Phase 4 — Multi-Database Expansion & Advanced Tools
 - PostgreSQL (schema hierarchy), SQLite, Redis, ClickHouse, MongoDB, SQL Server.

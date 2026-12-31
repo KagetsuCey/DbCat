@@ -909,3 +909,88 @@ export async function importNcxConnections(
     selectedIndices,
   });
 }
+
+// ---------- Milestone 3C: Snippets, EXPLAIN & Processlist ----------
+
+export interface SqlSnippet {
+  id: string;
+  title: string;
+  description: string;
+  sql_text: string;
+  tags: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ExplainPlanResponse {
+  tabular: QueryResultSet;
+  json_plan: string | null;
+  warnings: string[];
+}
+
+export interface ProcessInfo {
+  id: number;
+  user: string;
+  host: string;
+  db: string | null;
+  command: string;
+  time: number;
+  state: string | null;
+  info: string | null;
+}
+
+export async function listSnippets(): Promise<SqlSnippet[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<SqlSnippet[]>("list_snippets");
+}
+
+export async function saveSnippet(input: {
+  id?: string | null;
+  title: string;
+  description?: string;
+  sql_text: string;
+  tags?: string;
+}): Promise<SqlSnippet> {
+  requireTauri();
+  return invoke<SqlSnippet>("save_snippet", {
+    input: {
+      id: input.id ?? null,
+      title: input.title,
+      description: input.description ?? "",
+      sql_text: input.sql_text,
+      tags: input.tags ?? "",
+    },
+  });
+}
+
+export async function deleteSnippet(id: string): Promise<void> {
+  requireTauri();
+  await invoke<void>("delete_snippet", { id });
+}
+
+export async function explainSql(
+  connectionId: string,
+  database: string | null | undefined,
+  sql: string,
+): Promise<ExplainPlanResponse> {
+  requireTauri();
+  return invoke<ExplainPlanResponse>("explain_sql", {
+    connectionId,
+    database: database ?? null,
+    sql,
+  });
+}
+
+export async function listProcesslist(connectionId: string): Promise<ProcessInfo[]> {
+  requireTauri();
+  return invoke<ProcessInfo[]>("list_processlist", { connectionId });
+}
+
+export async function killSession(
+  connectionId: string,
+  processId: number,
+  queryOnly: boolean,
+): Promise<void> {
+  requireTauri();
+  await invoke<void>("kill_session", { connectionId, processId, queryOnly });
+}

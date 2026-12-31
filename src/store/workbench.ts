@@ -5,10 +5,12 @@ import {
   type ConnectionSummary,
   type DatabaseObjects,
   type DestructiveWarning,
+  type ExplainPlanResponse,
   type IndexInfo,
   type QueryExecutionResponse,
   type QueryHistoryItem,
   type RuntimeInfo,
+  type SqlSnippet,
   type TableDesignDraft,
   type TableFilter,
   type TableMaintenanceAction,
@@ -24,6 +26,7 @@ import {
   deleteConnection,
   disconnectConnection,
   executeSql,
+  explainSql,
   formatIpcError,
   getRuntimeInfo,
   getSettings,
@@ -34,6 +37,7 @@ import {
   listDatabaseObjects,
   listDatabases,
   listQueryHistory,
+  listSnippets,
   listTableColumns,
   listTableIndexes,
   setSetting,
@@ -58,8 +62,10 @@ export interface QueryTab {
   sql: string;
   maxRows: number;
   isRunning: boolean;
+  isExplaining?: boolean;
   activeQueryId?: string;
   response?: QueryExecutionResponse;
+  explainPlan?: ExplainPlanResponse;
   error?: string;
   activeResultIndex: number;
 }
@@ -237,6 +243,11 @@ interface WorkbenchState {
   exportModal: ExportModalTarget | null;
   importModal: ImportModalTarget | null;
   ncxModalOpen: boolean;
+  snippets: SqlSnippet[];
+  snippetsModalOpen: boolean;
+  snippetsInitialSql: string | null;
+  commandPaletteOpen: boolean;
+  processlistConnId: string | null;
   queryHistory: QueryHistoryItem[];
   logs: LogEntry[];
   queryCounter: number;
@@ -268,6 +279,14 @@ interface WorkbenchState {
   closeImportModal: () => void;
   openNcxModal: () => void;
   closeNcxModal: () => void;
+  refreshSnippets: () => Promise<void>;
+  openSnippetsModal: (initialSql?: string | null) => void;
+  closeSnippetsModal: () => void;
+  insertSqlIntoActiveQuery: (sql: string) => void;
+  openCommandPalette: () => void;
+  closeCommandPalette: () => void;
+  openProcesslistModal: (connId?: string) => void;
+  closeProcesslistModal: () => void;
   refreshConnections: () => Promise<void>;
   deleteConnectionAction: (id: string) => Promise<void>;
   connectAction: (id: string) => Promise<boolean>;
@@ -317,6 +336,7 @@ interface WorkbenchState {
     sqlOverride?: string,
     confirmDestructive?: boolean,
   ) => Promise<void>;
+  explainQueryInTab: (tabId: string, sqlOverride?: string) => Promise<void>;
   cancelQueryInTab: (tabId: string) => Promise<void>;
 
   refreshQueryHistory: () => Promise<void>;
@@ -354,6 +374,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   exportModal: null,
   importModal: null,
   ncxModalOpen: false,
+  snippets: [],
+  snippetsModalOpen: false,
+  snippetsInitialSql: null,
+  commandPaletteOpen: false,
+  processlistConnId: null,
   queryHistory: [],
   logs: [
     {
@@ -385,15 +410,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       applyThemeAttr(nextTheme);
       applyLocaleAttr(nextLocale);
 
-      const [connections, history] = vaultStatus.is_locked
-        ? [[], []]
-        : await Promise.all([listConnections(), listQueryHistory(null, 100)]);
+      const [connections, history, snippets] = vaultStatus.is_locked
+        ? [[], [], []]
+        : await Promise.all([listConnections(), listQueryHistory(null, 100), listSnippets()]);
 
       set((state) => ({
         runtimeInfo: info,
         vaultStatus,
         connections,
         queryHistory: history,
+        snippets,
         theme: nextTheme,
         locale: nextLocale,
         hydrated: true,
@@ -424,11 +450,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   loadUnlockedData: async () => {
     try {
-      const [connections, history] = await Promise.all([
+      const [connections, history, snippets] = await Promise.all([
         listConnections(),
         listQueryHistory(null, 100),
+        listSnippets(),
       ]);
-      set({ connections, queryHistory: history });
+      set({ connections, queryHistory: history, snippets });
     } catch (err) {
       get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
     }
@@ -499,6 +526,39 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   closeImportModal: () => set({ importModal: null }),
   openNcxModal: () => set({ ncxModalOpen: true }),
   closeNcxModal: () => set({ ncxModalOpen: false }),
+
+  refreshSnippets: async () => {
+    try {
+      const snippets = await listSnippets();
+      set({ snippets });
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+    }
+  },
+
+  openSnippetsModal: (initialSql = null) =>
+    set({ snippetsModalOpen: true, snippetsInitialSql: initialSql }),
+  closeSnippetsModal: () => set({ snippetsModalOpen: false, snippetsInitialSql: null }),
+
+  insertSqlIntoActiveQuery: (sql) => {
+    const active = get().tabs.find((t): t is QueryTab => t.id === get().activeTabId && t.type === "query");
+    if (active) {
+      const sep = active.sql.trim().length > 0 ? "\n\n" : "";
+      get().updateQueryTab(active.id, { sql: `${active.sql}${sep}${sql}` });
+    } else {
+      get().openQueryTab({ initialSql: sql });
+    }
+  },
+
+  openCommandPalette: () => set({ commandPaletteOpen: true }),
+  closeCommandPalette: () => set({ commandPaletteOpen: false }),
+
+  openProcesslistModal: (connId) => {
+    const fallback =
+      connId ?? Object.keys(get().connectedIds)[0] ?? get().connections[0]?.id ?? null;
+    set({ processlistConnId: fallback });
+  },
+  closeProcesslistModal: () => set({ processlistConnId: null }),
 
   refreshConnections: async () => {
     try {
@@ -1072,6 +1132,49 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }));
       get().addLogKey("error", "logs.actionFailed", { error: msg });
       void get().refreshQueryHistory();
+    }
+  },
+
+  explainQueryInTab: async (tabId, sqlOverride) => {
+    const tab = get().tabs.find((t): t is QueryTab => t.id === tabId && t.type === "query");
+    if (!tab || tab.isRunning || tab.isExplaining) return;
+    if (!tab.connectionId) {
+      set((state) => ({
+        tabs: state.tabs.map((t) =>
+          t.id === tabId && t.type === "query"
+            ? { ...t, error: translate(state.locale, "query.noConnectionHint") }
+            : t,
+        ),
+      }));
+      return;
+    }
+    const sqlToRun = (sqlOverride ?? tab.sql).trim();
+    if (!sqlToRun) return;
+
+    set((state) => ({
+      tabs: state.tabs.map((t) =>
+        t.id === tabId && t.type === "query"
+          ? { ...t, isExplaining: true, error: undefined }
+          : t,
+      ),
+    }));
+    try {
+      const plan = await explainSql(tab.connectionId, tab.database || null, sqlToRun);
+      set((state) => ({
+        tabs: state.tabs.map((t) =>
+          t.id === tabId && t.type === "query"
+            ? { ...t, isExplaining: false, explainPlan: plan, activeResultIndex: -2 }
+            : t,
+        ),
+      }));
+    } catch (err) {
+      const msg = formatIpcError(err);
+      set((state) => ({
+        tabs: state.tabs.map((t) =>
+          t.id === tabId && t.type === "query" ? { ...t, isExplaining: false, error: msg } : t,
+        ),
+      }));
+      get().addLogKey("error", "logs.actionFailed", { error: msg });
     }
   },
 

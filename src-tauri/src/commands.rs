@@ -18,15 +18,15 @@ use crate::driver::transfer::{
 };
 use crate::driver::{
     ColumnInfo, ConnectionConfig, ConnectionOptions, DatabaseObjects, DbType, DestructiveWarning,
-    IndexInfo, MutationResult, PingResult, ProxyConfig, QueryExecutionResponse, SshConfig,
-    TableDesignDraft, TableFilter, TableMaintenanceAction, TableMutation, TablePageResponse,
-    TableSort, TlsMode,
+    ExplainPlanResponse, IndexInfo, MutationResult, PingResult, ProcessInfo, ProxyConfig,
+    QueryExecutionResponse, SshConfig, TableDesignDraft, TableFilter, TableMaintenanceAction,
+    TableMutation, TablePageResponse, TableSort, TlsMode,
 };
 use crate::error::AppError;
 use crate::navicat::{self, NcxConnectionPreview};
 use crate::storage::{
-    ConnectionSummary, NewQueryHistoryRecord, PasswordUpdate, QueryHistoryItem,
-    UpsertConnectionRecord,
+    ConnectionSummary, NewQueryHistoryRecord, PasswordUpdate, QueryHistoryItem, SqlSnippet,
+    UpsertConnectionRecord, UpsertSnippetRecord,
 };
 use crate::AppState;
 
@@ -1137,4 +1137,82 @@ pub async fn import_ncx_connections(
     }
 
     Ok(saved)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveSnippetInput {
+    pub id: Option<String>,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    pub sql_text: String,
+    #[serde(default)]
+    pub tags: String,
+}
+
+#[tauri::command]
+pub fn list_snippets(state: State<'_, AppState>) -> Result<Vec<SqlSnippet>, AppError> {
+    ensure_unlocked(&state)?;
+    state.storage.list_snippets()
+}
+
+#[tauri::command]
+pub fn save_snippet(
+    state: State<'_, AppState>,
+    input: SaveSnippetInput,
+) -> Result<SqlSnippet, AppError> {
+    ensure_unlocked(&state)?;
+    let id = input
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    state.storage.save_snippet(&UpsertSnippetRecord {
+        id,
+        title: input.title,
+        description: input.description,
+        sql_text: input.sql_text,
+        tags: input.tags,
+    })
+}
+
+#[tauri::command]
+pub fn delete_snippet(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
+    state.storage.delete_snippet(&id)
+}
+
+#[tauri::command]
+pub async fn explain_sql(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: Option<String>,
+    sql: String,
+) -> Result<ExplainPlanResponse, AppError> {
+    if sql.len() > MAX_SQL_LENGTH {
+        return Err(AppError::InvalidInput(
+            "SQL payload exceeds maximum allowed size".into(),
+        ));
+    }
+    let active = ensure_active_pool(&state, &connection_id).await?;
+    mysql::explain_query(&active.pool, active.read_only, database.as_deref(), &sql).await
+}
+
+#[tauri::command]
+pub async fn list_processlist(
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> Result<Vec<ProcessInfo>, AppError> {
+    let active = ensure_active_pool(&state, &connection_id).await?;
+    mysql::list_processlist(&active.pool).await
+}
+
+#[tauri::command]
+pub async fn kill_session(
+    state: State<'_, AppState>,
+    connection_id: String,
+    process_id: u64,
+    query_only: bool,
+) -> Result<(), AppError> {
+    let active = ensure_active_pool(&state, &connection_id).await?;
+    mysql::kill_session(&active.pool, active.read_only, process_id, query_only).await
 }

@@ -8,12 +8,14 @@ use mysql_async::{
 };
 
 use crate::driver::ddl;
-use crate::driver::sql_split::{is_read_only_statement, quote_mysql_ident};
+use crate::driver::sql_split::{
+    is_read_only_statement, leading_keyword_upper, quote_mysql_ident, split_sql_statements,
+};
 use crate::driver::{
-    CellValue, ColumnDesign, ColumnInfo, ColumnMeta, ConnectionConfig, DatabaseObjects, FilterOp,
-    ForeignKeyDesign, IndexDesign, IndexInfo, PingResult, QueryResultSet, RoutineInfo,
-    SortDirection, TableDesignDraft, TableFilter, TableInfo, TableMaintenanceAction,
-    TablePageResponse, TableSort, TlsMode,
+    CellValue, ColumnDesign, ColumnInfo, ColumnMeta, ConnectionConfig, DatabaseObjects,
+    ExplainPlanResponse, FilterOp, ForeignKeyDesign, IndexDesign, IndexInfo, PingResult,
+    ProcessInfo, QueryResultSet, RoutineInfo, SortDirection, TableDesignDraft, TableFilter,
+    TableInfo, TableMaintenanceAction, TablePageResponse, TableSort, TlsMode,
 };
 use crate::error::AppError;
 
@@ -789,6 +791,217 @@ where
     }
 
     Ok(results)
+}
+
+fn cell_as_opt_string(cell: &CellValue) -> Option<String> {
+    match cell {
+        CellValue::Null => None,
+        CellValue::Bool(b) => Some(b.to_string()),
+        CellValue::Int(s)
+        | CellValue::Decimal(s)
+        | CellValue::Text(s)
+        | CellValue::Json(s)
+        | CellValue::DateTime(s)
+        | CellValue::Bytes(s) => Some(s.clone()),
+        CellValue::Float(f) => Some(f.to_string()),
+    }
+}
+
+pub async fn explain_query(
+    pool: &Pool,
+    read_only: bool,
+    database: Option<&str>,
+    sql: &str,
+) -> Result<ExplainPlanResponse, AppError> {
+    let stmts = split_sql_statements(sql);
+    if stmts.len() != 1 {
+        return Err(AppError::InvalidInput(
+            "EXPLAIN requires exactly one SQL statement".into(),
+        ));
+    }
+    let stmt = stmts[0].trim();
+    if read_only && !is_read_only_statement(stmt) {
+        return Err(AppError::InvalidInput(
+            "Read-only connection cannot explain non-read statements".into(),
+        ));
+    }
+    let first_word = leading_keyword_upper(stmt).unwrap_or_default();
+    if first_word == "EXPLAIN" || first_word == "DESCRIBE" || first_word == "DESC" {
+        return Err(AppError::InvalidInput(
+            "Remove the leading EXPLAIN keyword before running execution plan".into(),
+        ));
+    }
+
+    let mut conn = pool
+        .get_conn()
+        .await
+        .map_err(|e| AppError::Driver(format!("Connection error: {e}")))?;
+
+    if read_only {
+        let _ = conn.query_drop("SET SESSION TRANSACTION READ ONLY").await;
+    }
+    if let Some(db) = database.filter(|s| !s.trim().is_empty()) {
+        let use_sql = format!("USE {}", quote_mysql_ident(db.trim())?);
+        conn.query_drop(use_sql)
+            .await
+            .map_err(|e| AppError::Driver(format!("Failed to select database '{db}': {e}")))?;
+    }
+
+    // MySQL 9+ may default `explain_format` to TREE; request TRADITIONAL explicitly
+    // and fall back to bare `EXPLAIN` if a server rejects `FORMAT=TRADITIONAL`.
+    let tabular = match run_single_query(
+        &mut conn,
+        &format!("EXPLAIN FORMAT=TRADITIONAL {stmt}"),
+        0,
+        200,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => run_single_query(&mut conn, &format!("EXPLAIN {stmt}"), 0, 200).await?,
+    };
+
+    let json_plan: Option<String> = match conn
+        .query_first::<mysql_async::Row, _>(format!("EXPLAIN FORMAT=JSON {stmt}"))
+        .await
+    {
+        Ok(Some(row)) => row.get::<Option<String>, _>(0).flatten().or_else(|| {
+            row.get::<Option<Vec<u8>>, _>(0)
+                .flatten()
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+        }),
+        _ => None,
+    };
+
+    let col_idx = |name: &str| {
+        tabular
+            .columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(name))
+    };
+    let table_i = col_idx("table");
+    let type_i = col_idx("type");
+    let extra_i = col_idx("Extra");
+
+    let mut warnings = Vec::new();
+    for row in &tabular.rows {
+        let tbl = table_i
+            .and_then(|i| row.get(i))
+            .and_then(cell_as_opt_string)
+            .unwrap_or_else(|| "?".into());
+        if let Some(t) = type_i
+            .and_then(|i| row.get(i))
+            .and_then(cell_as_opt_string)
+        {
+            if t.eq_ignore_ascii_case("ALL") {
+                warnings.push(format!("Full table scan (type=ALL) on `{tbl}`"));
+            }
+        }
+        if let Some(extra) = extra_i
+            .and_then(|i| row.get(i))
+            .and_then(cell_as_opt_string)
+        {
+            if extra.contains("Using filesort") {
+                warnings.push(format!("Using filesort on `{tbl}`"));
+            }
+            if extra.contains("Using temporary") {
+                warnings.push(format!("Using temporary table on `{tbl}`"));
+            }
+        }
+    }
+
+    Ok(ExplainPlanResponse {
+        tabular,
+        json_plan,
+        warnings,
+    })
+}
+
+pub async fn list_processlist(pool: &Pool) -> Result<Vec<ProcessInfo>, AppError> {
+    let mut conn = pool
+        .get_conn()
+        .await
+        .map_err(|e| AppError::Driver(format!("Connection error: {e}")))?;
+
+    let result = run_single_query(&mut conn, "SHOW FULL PROCESSLIST", 0, 1000).await?;
+    let col_idx = |name: &str| {
+        result
+            .columns
+            .iter()
+            .position(|c| c.name.eq_ignore_ascii_case(name))
+    };
+    let id_i = col_idx("Id").unwrap_or(0);
+    let user_i = col_idx("User").unwrap_or(1);
+    let host_i = col_idx("Host").unwrap_or(2);
+    let db_i = col_idx("db").unwrap_or(3);
+    let cmd_i = col_idx("Command").unwrap_or(4);
+    let time_i = col_idx("Time").unwrap_or(5);
+    let state_i = col_idx("State").unwrap_or(6);
+    let info_i = col_idx("Info").unwrap_or(7);
+
+    let mut list = Vec::with_capacity(result.rows.len());
+    for row in &result.rows {
+        let id = row
+            .get(id_i)
+            .and_then(cell_as_opt_string)
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(0);
+        let time = row
+            .get(time_i)
+            .and_then(cell_as_opt_string)
+            .and_then(|s| s.parse::<i64>().ok())
+            .unwrap_or(0);
+        list.push(ProcessInfo {
+            id,
+            user: row
+                .get(user_i)
+                .and_then(cell_as_opt_string)
+                .unwrap_or_default(),
+            host: row
+                .get(host_i)
+                .and_then(cell_as_opt_string)
+                .unwrap_or_default(),
+            db: row.get(db_i).and_then(cell_as_opt_string),
+            command: row
+                .get(cmd_i)
+                .and_then(cell_as_opt_string)
+                .unwrap_or_default(),
+            time,
+            state: row.get(state_i).and_then(cell_as_opt_string),
+            info: row.get(info_i).and_then(cell_as_opt_string),
+        });
+    }
+
+    Ok(list)
+}
+
+pub async fn kill_session(
+    pool: &Pool,
+    read_only: bool,
+    process_id: u64,
+    query_only: bool,
+) -> Result<(), AppError> {
+    if read_only {
+        return Err(AppError::InvalidInput(
+            "Cannot kill sessions on a read-only connection".into(),
+        ));
+    }
+    if process_id == 0 {
+        return Err(AppError::InvalidInput("Invalid process ID".into()));
+    }
+    let mut conn = pool
+        .get_conn()
+        .await
+        .map_err(|e| AppError::Driver(format!("Connection error: {e}")))?;
+    let sql = if query_only {
+        format!("KILL QUERY {process_id}")
+    } else {
+        format!("KILL CONNECTION {process_id}")
+    };
+    conn.query_drop(sql)
+        .await
+        .map_err(|e| AppError::Driver(format!("Failed to kill session {process_id}: {e}")))?;
+    Ok(())
 }
 
 async fn collect_query_result<P: mysql_async::prelude::Protocol>(
@@ -1926,6 +2139,36 @@ mod tests {
                     return Err("verify sql count mismatch".into());
                 }
                 println!("[E2E {db_type:?}] Transfer sql dump round-trip OK");
+
+                // Milestone 3C: EXPLAIN plan & SHOW FULL PROCESSLIST
+                let plan = explain_query(
+                    &pool,
+                    true,
+                    Some(&test_db),
+                    "SELECT * FROM `xfer_src` ORDER BY `label`",
+                )
+                .await
+                .map_err(|e| format!("explain_query: {e}"))?;
+                if plan.tabular.rows.is_empty() {
+                    return Err("explain_query returned empty tabular plan".into());
+                }
+                if plan.json_plan.is_none() {
+                    return Err("explain_query returned no json_plan".into());
+                }
+                println!(
+                    "[E2E {db_type:?}] EXPLAIN OK: {} row(s), row0={:?}, warnings={:?}",
+                    plan.tabular.rows.len(),
+                    plan.tabular.rows.first(),
+                    plan.warnings
+                );
+
+                let procs = list_processlist(&pool)
+                    .await
+                    .map_err(|e| format!("list_processlist: {e}"))?;
+                if procs.is_empty() {
+                    return Err("list_processlist returned empty list".into());
+                }
+                println!("[E2E {db_type:?}] Processlist OK: {} session(s)", procs.len());
 
                 let _ = std::fs::remove_dir_all(&tmp_dir);
             }

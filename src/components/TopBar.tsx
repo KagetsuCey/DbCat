@@ -1,4 +1,6 @@
 import {
+  Activity,
+  BookMarked,
   Database,
   FilePlus2,
   Languages,
@@ -6,6 +8,7 @@ import {
   PanelBottom,
   PanelLeft,
   Plus,
+  Search,
   Shield,
   Sun,
 } from "lucide-react";
@@ -24,6 +27,10 @@ export function TopBar() {
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
   const openNewConnectionModal = useWorkbenchStore((s) => s.openNewConnectionModal);
   const openSecurityModal = useWorkbenchStore((s) => s.openSecurityModal);
+  const openCommandPalette = useWorkbenchStore((s) => s.openCommandPalette);
+  const openSnippetsModal = useWorkbenchStore((s) => s.openSnippetsModal);
+  const openProcesslistModal = useWorkbenchStore((s) => s.openProcesslistModal);
+  const connections = useWorkbenchStore((s) => s.connections);
   const vaultStatus = useWorkbenchStore((s) => s.vaultStatus);
   const isMasterVault = vaultStatus?.mode === "master_password";
 
@@ -90,6 +97,42 @@ export function TopBar() {
       </div>
 
       <div className="flex items-center gap-1">
+        <button
+          type="button"
+          onClick={openCommandPalette}
+          title={t("topBar.search", { shortcut: formatShortcut("Mod+K") })}
+          className="flex h-8 cursor-pointer items-center gap-1.5 rounded border px-2 text-xs transition-colors"
+          style={{
+            borderColor: "var(--border-subtle)",
+            backgroundColor: "var(--bg-canvas)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <Search className="h-3.5 w-3.5" />
+          <kbd className="font-mono text-[10px] opacity-80">{formatShortcut("Mod+K")}</kbd>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => openSnippetsModal(null)}
+          title={t("topBar.snippets")}
+          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          <BookMarked className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          disabled={connections.length === 0}
+          onClick={() => openProcesslistModal()}
+          title={t("topBar.processlist")}
+          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors disabled:opacity-40"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          <Activity className="h-4 w-4" />
+        </button>
+
         <button
           type="button"
           onClick={toggleSidebar}
