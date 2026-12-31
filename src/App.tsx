@@ -1,0 +1,53 @@
+import { useEffect } from "react";
+import { BottomPanel } from "@/components/BottomPanel";
+import { Sidebar } from "@/components/Sidebar";
+import { StatusBar } from "@/components/StatusBar";
+import { TabWorkspace } from "@/components/TabWorkspace";
+import { TopBar } from "@/components/TopBar";
+import { isModPressed } from "@/lib/platform";
+import { useWorkbenchStore } from "@/store/workbench";
+
+export function App() {
+  const hydrate = useWorkbenchStore((s) => s.hydrate);
+  const sidebarCollapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
+  const bottomPanelOpen = useWorkbenchStore((s) => s.bottomPanelOpen);
+
+  useEffect(() => {
+    void hydrate();
+  }, [hydrate]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (!isModPressed(event)) return;
+      const key = event.key.toLowerCase();
+      if (key === "t") {
+        event.preventDefault();
+        useWorkbenchStore.getState().openQueryTab();
+      } else if (key === "b") {
+        event.preventDefault();
+        useWorkbenchStore.getState().toggleSidebar();
+      } else if (key === "j") {
+        event.preventDefault();
+        useWorkbenchStore.getState().toggleBottomPanel();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  return (
+    <div className="flex h-screen w-screen flex-col overflow-hidden select-none">
+      <TopBar />
+      <main className="flex min-h-0 flex-1 overflow-hidden">
+        {!sidebarCollapsed && <Sidebar />}
+        <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+          <TabWorkspace />
+          {bottomPanelOpen && <BottomPanel />}
+        </div>
+      </main>
+      <StatusBar />
+    </div>
+  );
+}
+export default App;

@@ -1,0 +1,27 @@
+# IDE & Editor
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Frontend
+node_modules/
+dist/
+*.local
+
+# Rust & Tauri build / generated artifacts
+src-tauri/target/
+src-tauri/gen/schemas/
+
+# Portable runtime data & local secrets
+.dbcat-data/
+data/
+.env
+.env.*
+!.env.example
+*.log

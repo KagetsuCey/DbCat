@@ -1,0 +1,147 @@
+import {
+  Database,
+  FilePlus2,
+  Languages,
+  Moon,
+  PanelBottom,
+  PanelLeft,
+  Plus,
+  Sun,
+} from "lucide-react";
+import { useI18n } from "@/i18n";
+import { formatShortcut } from "@/lib/platform";
+import { useWorkbenchStore } from "@/store/workbench";
+
+export function TopBar() {
+  const { locale, toggleLocale, t } = useI18n();
+  const theme = useWorkbenchStore((s) => s.theme);
+  const toggleTheme = useWorkbenchStore((s) => s.toggleTheme);
+  const sidebarCollapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
+  const toggleSidebar = useWorkbenchStore((s) => s.toggleSidebar);
+  const bottomPanelOpen = useWorkbenchStore((s) => s.bottomPanelOpen);
+  const toggleBottomPanel = useWorkbenchStore((s) => s.toggleBottomPanel);
+  const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
+  const addLogKey = useWorkbenchStore((s) => s.addLogKey);
+
+  const handleNewConnection = () => {
+    addLogKey("info", "logs.newConnectionComingSoon");
+    if (!bottomPanelOpen) toggleBottomPanel();
+  };
+
+  return (
+    <header
+      className="flex h-12 shrink-0 items-center justify-between border-b px-3.5"
+      style={{
+        backgroundColor: "var(--bg-surface)",
+        borderColor: "var(--border-subtle)",
+      }}
+    >
+      <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 pr-2">
+          <div
+            className="flex h-7 w-7 items-center justify-center rounded-md"
+            style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
+          >
+            <Database className="h-4 w-4" />
+          </div>
+          <span className="text-[15px] font-semibold tracking-tight">DbCat</span>
+          <span
+            className="rounded px-1.5 py-0.5 text-[11px] font-medium uppercase tracking-wider"
+            style={{
+              backgroundColor: "var(--bg-elevated)",
+              color: "var(--text-muted)",
+              border: "1px solid var(--border-subtle)",
+            }}
+          >
+            {t("topBar.portableBadge")}
+          </span>
+        </div>
+
+        <button
+          type="button"
+          onClick={handleNewConnection}
+          className="flex cursor-pointer items-center gap-1.5 rounded px-3 py-1.5 text-[13px] font-medium transition-colors hover:opacity-90"
+          style={{
+            backgroundColor: "var(--accent)",
+            color: "#0b1220",
+          }}
+        >
+          <Plus className="h-4 w-4" />
+          {t("topBar.newConnection")}
+        </button>
+
+        <button
+          type="button"
+          onClick={openQueryTab}
+          title={t("topBar.newQuery") + ` (${formatShortcut("Mod+T")})`}
+          className="flex cursor-pointer items-center gap-1.5 rounded border px-3 py-1.5 text-[13px] font-medium transition-colors"
+          style={{
+            borderColor: "var(--border-subtle)",
+            backgroundColor: "var(--bg-elevated)",
+            color: "var(--text-primary)",
+          }}
+        >
+          <FilePlus2 className="h-4 w-4" />
+          {t("topBar.newQuery")}
+        </button>
+      </div>
+
+      <div className="flex items-center gap-1">
+        <button
+          type="button"
+          onClick={toggleSidebar}
+          title={t("topBar.toggleSidebar", { shortcut: formatShortcut("Mod+B") })}
+          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors"
+          style={{
+            color: sidebarCollapsed ? "var(--text-muted)" : "var(--text-primary)",
+            backgroundColor: sidebarCollapsed ? "transparent" : "var(--bg-elevated)",
+          }}
+        >
+          <PanelLeft className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={toggleBottomPanel}
+          title={t("topBar.toggleOutput", { shortcut: formatShortcut("Mod+J") })}
+          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors"
+          style={{
+            color: bottomPanelOpen ? "var(--text-primary)" : "var(--text-muted)",
+            backgroundColor: bottomPanelOpen ? "var(--bg-elevated)" : "transparent",
+          }}
+        >
+          <PanelBottom className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            void toggleLocale();
+          }}
+          title={t("topBar.switchLanguage")}
+          className="flex h-8 cursor-pointer items-center gap-1.5 rounded px-2.5 text-xs font-medium transition-colors"
+          style={{
+            color: "var(--text-secondary)",
+          }}
+        >
+          <Languages className="h-4 w-4" />
+          <span>{locale === "zh-CN" ? "中文" : "EN"}</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            void toggleTheme();
+          }}
+          title={theme === "dark" ? t("topBar.switchToLight") : t("topBar.switchToDark")}
+          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors"
+          style={{
+            color: "var(--text-secondary)",
+          }}
+        >
+          {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+        </button>
+      </div>
+    </header>
+  );
+}
