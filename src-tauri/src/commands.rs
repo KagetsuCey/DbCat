@@ -5,12 +5,15 @@ use serde::{Deserialize, Serialize};
 use tauri::State;
 use uuid::Uuid;
 
+use crate::driver::ddl;
 use crate::driver::manager::ActivePool;
+use crate::driver::mutate;
 use crate::driver::mysql;
 use crate::driver::sql_split::split_sql_statements;
 use crate::driver::{
     ColumnInfo, ConnectionConfig, ConnectionOptions, DatabaseObjects, DbType, IndexInfo,
-    PingResult, QueryExecutionResponse, TablePageResponse, TlsMode,
+    MutationResult, PingResult, QueryExecutionResponse, TableDesignDraft, TableFilter,
+    TableMaintenanceAction, TableMutation, TablePageResponse, TableSort, TlsMode,
 };
 use crate::error::AppError;
 use crate::storage::{
@@ -370,6 +373,7 @@ pub async fn get_table_ddl(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn browse_table(
     state: State<'_, AppState>,
     connection_id: String,
@@ -377,9 +381,95 @@ pub async fn browse_table(
     table: String,
     page: u32,
     page_size: u32,
+    filters: Option<Vec<TableFilter>>,
+    sort: Option<TableSort>,
 ) -> Result<TablePageResponse, AppError> {
     let active = ensure_active_pool(&state, &connection_id).await?;
-    mysql::browse_table(&active.pool, &database, &table, page, page_size).await
+    mysql::browse_table(
+        &active.pool,
+        &database,
+        &table,
+        page,
+        page_size,
+        filters.as_deref().unwrap_or(&[]),
+        sort.as_ref(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn preview_table_mutations(
+    database: String,
+    table: String,
+    mutations: Vec<TableMutation>,
+) -> Result<Vec<String>, AppError> {
+    mutate::preview_mutations_sql(&database, &table, &mutations)
+}
+
+#[tauri::command]
+pub async fn apply_table_mutations(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    table: String,
+    mutations: Vec<TableMutation>,
+) -> Result<MutationResult, AppError> {
+    let active = ensure_active_pool(&state, &connection_id).await?;
+    mutate::apply_mutations(&active.pool, active.read_only, &database, &table, &mutations).await
+}
+
+#[tauri::command]
+pub async fn get_table_design(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    table: String,
+) -> Result<TableDesignDraft, AppError> {
+    let active = ensure_active_pool(&state, &connection_id).await?;
+    mysql::get_table_design(&active.pool, &database, &table).await
+}
+
+#[tauri::command]
+pub fn preview_table_design_ddl(
+    database: String,
+    original: Option<TableDesignDraft>,
+    draft: TableDesignDraft,
+) -> Result<Vec<String>, AppError> {
+    match original.as_ref() {
+        Some(orig) => ddl::generate_alter_table_sql(&database, orig, &draft),
+        None => Ok(vec![ddl::generate_create_table_sql(&database, &draft)?]),
+    }
+}
+
+#[tauri::command]
+pub async fn apply_table_design(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    original: Option<TableDesignDraft>,
+    draft: TableDesignDraft,
+) -> Result<Vec<String>, AppError> {
+    let active = ensure_active_pool(&state, &connection_id).await?;
+    mysql::apply_table_design(
+        &active.pool,
+        active.read_only,
+        &database,
+        original.as_ref(),
+        &draft,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn table_maintenance(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    table: String,
+    action: TableMaintenanceAction,
+) -> Result<String, AppError> {
+    let active = ensure_active_pool(&state, &connection_id).await?;
+    mysql::table_maintenance(&active.pool, active.read_only, &database, &table, &action).await
 }
 
 #[tauri::command]

@@ -7,7 +7,7 @@
 - [x] Bundled SQLite metadata store (`data/dbcat.db`) with atomic schema migrations.
 - [x] Desktop workbench shell (TopBar, resizable Sidebar, Tab Workspace, resizable Bottom Panel, StatusBar, Dark/Light themes, OS-aware shortcuts).
 - [x] Zero-dependency bilingual UI (`zh-CN` / `en-US`) persisted in `dbcat.db`.
-- [x] Cross-platform CI matrix (Windows, macOS, Linux), non-polluting `start-dev.bat`, strict CSP, and local Docker test stack.
+- [x] Cross-platform CI matrix (Windows, macOS, Linux), toolchain-agnostic non-polluting `start-dev.bat`, strict CSP, and local Docker test stack.
 
 ## Phase 1 — MVP: MySQL / MariaDB Core Loop (Completed)
 - [x] Connection CRUD, real-time Test Connection, TLS modes, timeout, environment color tags, read-only guard (verified against MariaDB 12.3.4 & MySQL 9.7.4).
@@ -18,13 +18,15 @@
 - [x] Query cancellation (`KILL QUERY`) and persistent query history drawer.
 - [ ] Optional follow-up: connection folders/grouping UI and triggers listing.
 
-## Phase 2 — Inline Editing & Table Designer (Next)
-- Editable data grid with dirty-cell highlighting, undo, visual filter builder, column sorting, SQL preview, and transactional batch commit.
-- Visual table designer (columns, types, PK, auto-increment, defaults, comments, indexes, foreign keys) with `CREATE / ALTER TABLE` DDL preview.
-- Context menu actions (Truncate, Drop, Duplicate, Rename).
-- SQL formatter & enhanced schema completion across databases.
+## Phase 2 — Inline Editing & Table Designer (Completed)
+- [x] Editable data grid with dirty-cell highlighting, `+ Add Row` (preserves server defaults/`AUTO_INCREMENT`), delete staging, `NULL` toggle, discard, SQL preview modal, and atomic transactional batch commit/rollback.
+- [x] Visual multi-condition Filter Bar (with escaped `LIKE` wildcards) and clickable column sorting (`ASC` / `DESC`).
+- [x] Visual Table Designer (Columns / Indexes / Foreign Keys / live SQL Preview) with hardened `CREATE / ALTER TABLE` DDL validation and diff generation.
+- [x] Sidebar right-click context menus (New Table, Open Data, Design Table, Show DDL, Duplicate, Rename, Truncate, Drop Table/View) with confirmation dialogs.
+- [x] Lazy-loaded SQL formatter (`sql-formatter`, `Mod+Shift+F`) and code-split `CodeMirror 6` / `TableDesigner` chunks.
+- [x] Live E2E verified against MariaDB 12.3.4 & MySQL 9.7.4.
 
-## Phase 3 — Productivity & Security Essentials
+## Phase 3 — Productivity & Security Essentials (Next)
 - SSH tunneling (password / private key, pure Rust) and SSL/TLS custom CA certificate configuration.
 - Destructive-SQL confirmation (`DELETE`/`UPDATE` without `WHERE`, `DROP`/`TRUNCATE`).
 - Streaming Import/Export wizards (CSV, JSON, Excel, SQL Dump).

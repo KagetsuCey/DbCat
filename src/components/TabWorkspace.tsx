@@ -1,8 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
   Code2,
   Database,
   FileCode2,
+  Filter,
   FolderOpen,
   Loader2,
   Lock,
@@ -10,13 +11,28 @@ import {
   Plus,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   Square,
   Table2,
+  Trash2,
+  Wrench,
   X,
 } from "lucide-react";
 import { DataGrid } from "@/components/DataGrid";
-import { SqlEditor } from "@/components/SqlEditor";
 import { useI18n } from "@/i18n";
+
+const SqlEditor = lazy(() =>
+  import("@/components/SqlEditor").then((m) => ({ default: m.SqlEditor })),
+);
+const TableDesigner = lazy(() =>
+  import("@/components/TableDesigner").then((m) => ({ default: m.TableDesigner })),
+);
+import {
+  type FilterOp,
+  type TableFilter,
+  applyTableMutations,
+  previewTableMutations,
+} from "@/lib/ipc";
 import { formatShortcut } from "@/lib/platform";
 import {
   type QueryTab,
@@ -26,6 +42,19 @@ import {
   tableCacheKey,
   useWorkbenchStore,
 } from "@/store/workbench";
+
+const FILTER_OPS: { value: FilterOp; label: string; needsValue: boolean }[] = [
+  { value: "eq", label: "=", needsValue: true },
+  { value: "neq", label: "!=", needsValue: true },
+  { value: "gt", label: ">", needsValue: true },
+  { value: "gte", label: ">=", needsValue: true },
+  { value: "lt", label: "<", needsValue: true },
+  { value: "lte", label: "<=", needsValue: true },
+  { value: "contains", label: "LIKE %x%", needsValue: true },
+  { value: "starts_with", label: "LIKE x%", needsValue: true },
+  { value: "is_null", label: "IS NULL", needsValue: false },
+  { value: "is_not_null", label: "IS NOT NULL", needsValue: false },
+];
 
 function WelcomeView() {
   const { t } = useI18n();
@@ -185,6 +214,7 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
   const runQueryInTab = useWorkbenchStore((s) => s.runQueryInTab);
   const cancelQueryInTab = useWorkbenchStore((s) => s.cancelQueryInTab);
   const loadDatabases = useWorkbenchStore((s) => s.loadDatabases);
+  const loadDatabaseObjects = useWorkbenchStore((s) => s.loadDatabaseObjects);
 
   const [selection, setSelection] = useState("");
   const [editorRatio, setEditorRatio] = useState(0.46);
@@ -198,10 +228,16 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
     };
   }, []);
 
+  // Auto-load table names for autocomplete when a database is selected.
+  useEffect(() => {
+    if (tab.connectionId && tab.database && !objectsByDb[dbCacheKey(tab.connectionId, tab.database)]) {
+      void loadDatabaseObjects(tab.connectionId, tab.database);
+    }
+  }, [tab.connectionId, tab.database, objectsByDb, loadDatabaseObjects]);
+
   const selectedConn = connections.find((c) => c.id === tab.connectionId);
   const dbs = tab.connectionId ? (databasesByConn[tab.connectionId] ?? []) : [];
 
-  // Build CodeMirror SQL completion schema from cached metadata
   const completionSchema = useMemo(() => {
     if (!tab.connectionId || !tab.database) return undefined;
     const objs = objectsByDb[dbCacheKey(tab.connectionId, tab.database)];
@@ -213,6 +249,20 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
     }
     return map;
   }, [tab.connectionId, tab.database, objectsByDb, columnsByTable]);
+
+  const handleFormatSql = async () => {
+    try {
+      const { format } = await import("sql-formatter");
+      const formatted = format(tab.sql, {
+        language: selectedConn?.db_type === "mariadb" ? "mariadb" : "mysql",
+        keywordCase: "upper",
+        tabWidth: 2,
+      });
+      updateQueryTab(tab.id, { sql: formatted });
+    } catch {
+      // ignore unparseable partial SQL
+    }
+  };
 
   const startSplitResize = (event: React.MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -243,7 +293,7 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
     <div className="flex h-full min-h-0 flex-col">
       {/* Toolbar */}
       <div
-        className="flex h-10 shrink-0 flex-wrap items-center gap-2 border-b px-3 text-xs"
+        className="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b px-3 py-1 text-xs"
         style={{
           backgroundColor: "var(--bg-surface)",
           borderColor: "var(--border-subtle)",
@@ -282,15 +332,29 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
               void runQueryInTab(tab.id, selection);
             }}
             className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs font-medium"
-            style={{
-              borderColor: "var(--accent)",
-              color: "var(--accent)",
-            }}
+            style={{ borderColor: "var(--accent)", color: "var(--accent)" }}
           >
             <Play className="h-3 w-3" />
             {t("query.runSelection")}
           </button>
         )}
+
+        <button
+          type="button"
+          onClick={() => {
+            void handleFormatSql();
+          }}
+          title={`${t("query.format")} (${formatShortcut("Mod+Shift+F")})`}
+          className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
+          style={{
+            borderColor: "var(--border-subtle)",
+            backgroundColor: "var(--bg-elevated)",
+            color: "var(--text-primary)",
+          }}
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+          {t("query.format")}
+        </button>
 
         <span className="h-4 w-px" style={{ backgroundColor: "var(--border-strong)" }} />
 
@@ -368,18 +432,32 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
       {/* Resizable Editor / Results split */}
       <div ref={splitContainerRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
         <div style={{ height: `${editorRatio * 100}%` }} className="min-h-0 shrink-0">
-          <SqlEditor
-            value={tab.sql}
-            onChange={(next) => updateQueryTab(tab.id, { sql: next })}
-            onRun={(selectedText) => {
-              void runQueryInTab(tab.id, selectedText);
-            }}
-            theme={theme}
-            dialect={selectedConn?.db_type === "mariadb" ? "mariadb" : "mysql"}
-            schema={completionSchema}
-            defaultSchema={tab.database}
-            onSelectionChange={setSelection}
-          />
+          <Suspense
+            fallback={
+              <div
+                className="flex h-full items-center justify-center gap-2 text-xs"
+                style={{ color: "var(--text-muted)" }}
+              >
+                <Loader2 className="h-4 w-4 animate-spin" />
+              </div>
+            }
+          >
+            <SqlEditor
+              value={tab.sql}
+              onChange={(next) => updateQueryTab(tab.id, { sql: next })}
+              onRun={(selectedText) => {
+                void runQueryInTab(tab.id, selectedText);
+              }}
+              onFormat={() => {
+                void handleFormatSql();
+              }}
+              theme={theme}
+              dialect={selectedConn?.db_type === "mariadb" ? "mariadb" : "mysql"}
+              schema={completionSchema}
+              defaultSchema={tab.database}
+              onSelectionChange={setSelection}
+            />
+          </Suspense>
         </div>
 
         <div
@@ -395,7 +473,10 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
 
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
           {tab.isRunning ? (
-            <div className="flex h-full items-center justify-center gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
+            <div
+              className="flex h-full items-center justify-center gap-2 text-xs"
+              style={{ color: "var(--text-secondary)" }}
+            >
               <Loader2 className="h-4 w-4 animate-spin" />
               <span>{t("table.loading")}</span>
             </div>
@@ -411,7 +492,10 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
               {tab.error}
             </div>
           ) : !tab.response ? (
-            <div className="flex h-full items-center justify-center text-xs" style={{ color: "var(--text-muted)" }}>
+            <div
+              className="flex h-full items-center justify-center text-xs"
+              style={{ color: "var(--text-muted)" }}
+            >
               {t("query.emptyHint")}
             </div>
           ) : (
@@ -430,7 +514,8 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
                     onClick={() => updateQueryTab(tab.id, { activeResultIndex: idx })}
                     className="cursor-pointer rounded px-2.5 py-1 text-xs font-medium"
                     style={{
-                      backgroundColor: tab.activeResultIndex === idx ? "var(--bg-canvas)" : "transparent",
+                      backgroundColor:
+                        tab.activeResultIndex === idx ? "var(--bg-canvas)" : "transparent",
                       color:
                         tab.activeResultIndex === idx
                           ? "var(--text-primary)"
@@ -467,7 +552,9 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
                         #{idx + 1}: {t("grid.rows", { count: r.rows.length })} ·{" "}
                         {t("query.affectedRows", { rows: r.affected_rows })} ·{" "}
                         {t("grid.duration", { ms: r.duration_ms })}
-                        {r.last_insert_id ? ` · ${t("query.lastInsertId", { id: r.last_insert_id })}` : ""}
+                        {r.last_insert_id
+                          ? ` · ${t("query.lastInsertId", { id: r.last_insert_id })}`
+                          : ""}
                       </div>
                     ))}
                   </div>
@@ -487,15 +574,32 @@ function TableTabView({ tab }: { tab: TableTab }) {
   const { t } = useI18n();
   const connections = useWorkbenchStore((s) => s.connections);
   const loadTablePage = useWorkbenchStore((s) => s.loadTablePage);
+  const setTableFilters = useWorkbenchStore((s) => s.setTableFilters);
+  const toggleTableSort = useWorkbenchStore((s) => s.toggleTableSort);
   const openDdlTab = useWorkbenchStore((s) => s.openDdlTab);
+  const openDesignTableTab = useWorkbenchStore((s) => s.openDesignTableTab);
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
+  const addLogKey = useWorkbenchStore((s) => s.addLogKey);
+
+  const [filterBarOpen, setFilterBarOpen] = useState(false);
+  const [draftFilters, setDraftFilters] = useState<TableFilter[]>(tab.filters);
+
+  useEffect(() => {
+    setDraftFilters(tab.filters);
+  }, [tab.filters]);
 
   const conn = connections.find((c) => c.id === tab.connectionId);
+  const cols = tab.pageData?.result.columns ?? [];
+
+  const addFilterRow = () => {
+    const firstCol = cols[0]?.name ?? "";
+    setDraftFilters((prev) => [...prev, { column: firstCol, op: "eq", value: "" }]);
+  };
 
   return (
     <div className="flex h-full min-h-0 flex-col">
       <div
-        className="flex h-10 shrink-0 items-center justify-between gap-2 border-b px-3 text-xs"
+        className="flex min-h-10 shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-1 text-xs"
         style={{
           backgroundColor: "var(--bg-surface)",
           borderColor: "var(--border-subtle)",
@@ -511,7 +615,35 @@ function TableTabView({ tab }: { tab: TableTab }) {
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              setFilterBarOpen((v) => {
+                const next = !v;
+                if (next && draftFilters.length === 0 && cols.length > 0) {
+                  setDraftFilters([{ column: cols[0].name, op: "eq", value: "" }]);
+                }
+                return next;
+              });
+            }}
+            className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
+            style={{
+              borderColor:
+                filterBarOpen || tab.filters.length > 0 ? "var(--accent)" : "var(--border-subtle)",
+              backgroundColor:
+                filterBarOpen || tab.filters.length > 0
+                  ? "var(--accent-soft)"
+                  : "var(--bg-elevated)",
+              color:
+                filterBarOpen || tab.filters.length > 0 ? "var(--accent)" : "var(--text-primary)",
+            }}
+          >
+            <Filter className="h-3.5 w-3.5" />
+            {t("table.filter")}
+            {tab.filters.length > 0 ? ` (${tab.filters.length})` : ""}
+          </button>
+
           <button
             type="button"
             onClick={() => {
@@ -526,6 +658,22 @@ function TableTabView({ tab }: { tab: TableTab }) {
             <RefreshCw className={`h-3.5 w-3.5 ${tab.isLoading ? "animate-spin" : ""}`} />
             {t("table.refresh")}
           </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              void openDesignTableTab(tab.connectionId, tab.database, tab.table);
+            }}
+            className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
+            style={{
+              borderColor: "var(--border-subtle)",
+              backgroundColor: "var(--bg-elevated)",
+            }}
+          >
+            <Wrench className="h-3.5 w-3.5" />
+            {t("table.design")}
+          </button>
+
           <button
             type="button"
             onClick={() => {
@@ -540,6 +688,7 @@ function TableTabView({ tab }: { tab: TableTab }) {
             <FileCode2 className="h-3.5 w-3.5" />
             {t("table.showDdl")}
           </button>
+
           <button
             type="button"
             onClick={() => {
@@ -563,9 +712,148 @@ function TableTabView({ tab }: { tab: TableTab }) {
         </div>
       </div>
 
+      {/* Filter Bar */}
+      {filterBarOpen && (
+        <div
+          className="space-y-2 border-b px-3 py-2 text-xs"
+          style={{
+            backgroundColor: "var(--bg-elevated)",
+            borderColor: "var(--border-subtle)",
+          }}
+        >
+          {draftFilters.map((f, idx) => {
+            const opMeta = FILTER_OPS.find((o) => o.value === f.op) ?? FILTER_OPS[0];
+            return (
+              <div key={idx} className="flex flex-wrap items-center gap-2">
+                <select
+                  value={f.column}
+                  onChange={(e) =>
+                    setDraftFilters((prev) =>
+                      prev.map((item, i) => (i === idx ? { ...item, column: e.target.value } : item)),
+                    )
+                  }
+                  className="rounded border px-2 py-1 font-mono text-xs outline-none"
+                  style={{
+                    backgroundColor: "var(--bg-canvas)",
+                    borderColor: "var(--border-strong)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {cols.map((c) => (
+                    <option key={c.name} value={c.name}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={f.op}
+                  onChange={(e) =>
+                    setDraftFilters((prev) =>
+                      prev.map((item, i) =>
+                        i === idx ? { ...item, op: e.target.value as FilterOp } : item,
+                      ),
+                    )
+                  }
+                  className="rounded border px-2 py-1 font-mono text-xs outline-none"
+                  style={{
+                    backgroundColor: "var(--bg-canvas)",
+                    borderColor: "var(--border-strong)",
+                    color: "var(--text-primary)",
+                  }}
+                >
+                  {FILTER_OPS.map((op) => (
+                    <option key={op.value} value={op.value}>
+                      {op.label}
+                    </option>
+                  ))}
+                </select>
+
+                {opMeta.needsValue && (
+                  <input
+                    type="text"
+                    value={f.value ?? ""}
+                    placeholder={t("table.filterPlaceholder")}
+                    onChange={(e) =>
+                      setDraftFilters((prev) =>
+                        prev.map((item, i) =>
+                          i === idx ? { ...item, value: e.target.value } : item,
+                        ),
+                      )
+                    }
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") {
+                        void setTableFilters(tab.id, draftFilters);
+                      }
+                    }}
+                    className="min-w-44 flex-1 rounded border px-2.5 py-1 font-mono text-xs outline-none focus:border-sky-400"
+                    style={{
+                      backgroundColor: "var(--bg-canvas)",
+                      borderColor: "var(--border-strong)",
+                      color: "var(--text-primary)",
+                    }}
+                  />
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setDraftFilters((prev) => prev.filter((_, i) => i !== idx))}
+                  className="cursor-pointer opacity-70 hover:opacity-100"
+                  style={{ color: "var(--danger)" }}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            );
+          })}
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={addFilterRow}
+              className="flex cursor-pointer items-center gap-1 rounded border px-2 py-1 text-[11px]"
+              style={{
+                borderColor: "var(--border-strong)",
+                backgroundColor: "var(--bg-surface)",
+              }}
+            >
+              <Plus className="h-3 w-3" />
+              {t("table.addFilter")}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                void setTableFilters(tab.id, draftFilters);
+              }}
+              className="cursor-pointer rounded px-2.5 py-1 text-[11px] font-medium"
+              style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+            >
+              {t("table.applyFilter")}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setDraftFilters([]);
+                void setTableFilters(tab.id, []);
+              }}
+              className="cursor-pointer rounded border px-2 py-1 text-[11px]"
+              style={{
+                borderColor: "var(--border-subtle)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              {t("table.clearFilter")}
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="min-h-0 flex-1 overflow-hidden">
         {tab.isLoading && !tab.pageData ? (
-          <div className="flex h-full items-center justify-center gap-2 text-xs" style={{ color: "var(--text-secondary)" }}>
+          <div
+            className="flex h-full items-center justify-center gap-2 text-xs"
+            style={{ color: "var(--text-secondary)" }}
+          >
             <Loader2 className="h-4 w-4 animate-spin" />
             <span>{t("table.loading")}</span>
           </div>
@@ -583,6 +871,31 @@ function TableTabView({ tab }: { tab: TableTab }) {
         ) : tab.pageData ? (
           <DataGrid
             result={tab.pageData.result}
+            sort={tab.sort}
+            onSort={(col) => {
+              void toggleTableSort(tab.id, col);
+            }}
+            editable
+            readOnlyConnection={Boolean(conn?.read_only)}
+            primaryKeyColumns={tab.pageData.primary_key_columns}
+            onPreviewMutations={(mutations) =>
+              previewTableMutations(tab.database, tab.table, mutations)
+            }
+            onCommitMutations={async (mutations) => {
+              const res = await applyTableMutations(
+                tab.connectionId,
+                tab.database,
+                tab.table,
+                mutations,
+              );
+              addLogKey("info", "logs.mutationsCommitted", {
+                inserted: res.inserted,
+                updated: res.updated,
+                deleted: res.deleted,
+                ms: res.duration_ms,
+              });
+              await loadTablePage(tab.id);
+            }}
             pagination={{
               page: tab.pageData.page,
               pageSize: tab.pageData.page_size,
@@ -614,6 +927,11 @@ export function TabWorkspace() {
   const getTabTitle = (tab: WorkbenchTab) => {
     if (tab.type === "welcome") return t("tabs.welcome");
     if (tab.type === "table") return tab.table;
+    if (tab.type === "designer") {
+      return tab.mode === "create"
+        ? t("designer.newTableTitle")
+        : `${tab.tableName ?? tab.draft.name}`;
+    }
     return tab.titleOverride ?? t("tabs.queryTitle", { n: tab.queryIndex });
   };
 
@@ -649,6 +967,8 @@ export function TabWorkspace() {
                 <Code2 className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               ) : tab.type === "table" ? (
                 <Table2 className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+              ) : tab.type === "designer" ? (
+                <Wrench className="h-4 w-4 shrink-0" style={{ color: "var(--warning)" }} />
               ) : (
                 <Database className="h-4 w-4 shrink-0" style={{ color: "var(--text-muted)" }} />
               )}
@@ -677,6 +997,19 @@ export function TabWorkspace() {
           <QueryTabView key={activeTab.id} tab={activeTab} />
         ) : activeTab?.type === "table" ? (
           <TableTabView key={activeTab.id} tab={activeTab} />
+        ) : activeTab?.type === "designer" ? (
+          <Suspense
+            fallback={
+              <div
+                className="flex h-full items-center justify-center gap-2 text-xs"
+                style={{ color: "var(--text-muted)" }}
+              >
+                <Loader2 className="h-4 w-4 animate-spin" />
+              </div>
+            }
+          >
+            <TableDesigner key={activeTab.id} tab={activeTab} />
+          </Suspense>
         ) : null}
       </div>
     </section>

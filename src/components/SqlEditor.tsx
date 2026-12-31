@@ -18,6 +18,7 @@ interface SqlEditorProps {
   value: string;
   onChange: (nextValue: string) => void;
   onRun: (selectedText?: string) => void;
+  onFormat?: () => void;
   theme: ThemeMode;
   dialect: "mysql" | "mariadb";
   schema?: Record<string, string[]>;
@@ -72,6 +73,7 @@ export function SqlEditor({
   value,
   onChange,
   onRun,
+  onFormat,
   theme,
   dialect,
   schema,
@@ -85,9 +87,11 @@ export function SqlEditor({
 
   const onChangeRef = useRef(onChange);
   const onRunRef = useRef(onRun);
+  const onFormatRef = useRef(onFormat);
   const onSelectionRef = useRef(onSelectionChange);
   onChangeRef.current = onChange;
   onRunRef.current = onRun;
+  onFormatRef.current = onFormat;
   onSelectionRef.current = onSelectionChange;
 
   const buildThemeExtension = (mode: ThemeMode) =>
@@ -118,6 +122,16 @@ export function SqlEditor({
           const selected = sel.empty ? undefined : view.state.sliceDoc(sel.from, sel.to).trim();
           onRunRef.current(selected || undefined);
           return true;
+        },
+      },
+      {
+        key: "Mod-Shift-f",
+        run: () => {
+          if (onFormatRef.current) {
+            onFormatRef.current();
+            return true;
+          }
+          return false;
         },
       },
     ]);

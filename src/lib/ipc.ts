@@ -45,7 +45,6 @@ export interface SaveConnectionInput {
   host: string;
   port: number;
   username: string;
-  /** `undefined` / `null` keeps existing password on edit; `""` clears it; non-empty encrypts and saves. */
   password?: string | null;
   database_name?: string | null;
   color_tag?: string | null;
@@ -146,6 +145,31 @@ export interface QueryExecutionResponse {
   executed_statements: number;
 }
 
+export type FilterOp =
+  | "eq"
+  | "neq"
+  | "gt"
+  | "gte"
+  | "lt"
+  | "lte"
+  | "contains"
+  | "starts_with"
+  | "is_null"
+  | "is_not_null";
+
+export interface TableFilter {
+  column: string;
+  op: FilterOp;
+  value?: string | null;
+}
+
+export type SortDirection = "asc" | "desc";
+
+export interface TableSort {
+  column: string;
+  direction: SortDirection;
+}
+
 export interface TablePageResponse {
   database: string;
   table: string;
@@ -153,8 +177,74 @@ export interface TablePageResponse {
   page_size: number;
   has_more: boolean;
   total_rows: string | null;
+  primary_key_columns: string[];
   result: QueryResultSet;
 }
+
+export interface ColumnValueInput {
+  column: string;
+  value?: string | null;
+  is_null: boolean;
+}
+
+export type TableMutation =
+  | { kind: "insert"; values: ColumnValueInput[] }
+  | { kind: "update"; pk: ColumnValueInput[]; changes: ColumnValueInput[] }
+  | { kind: "delete"; pk: ColumnValueInput[] };
+
+export interface MutationResult {
+  inserted: number;
+  updated: number;
+  deleted: number;
+  duration_ms: number;
+}
+
+export interface ColumnDesign {
+  original_name?: string | null;
+  name: string;
+  column_type: string;
+  nullable: boolean;
+  primary_key: boolean;
+  auto_increment: boolean;
+  default_value?: string | null;
+  comment: string;
+}
+
+export interface IndexDesign {
+  original_name?: string | null;
+  name: string;
+  columns: string[];
+  unique: boolean;
+  index_type: string;
+}
+
+export interface ForeignKeyDesign {
+  original_name?: string | null;
+  name: string;
+  columns: string[];
+  ref_table: string;
+  ref_columns: string[];
+  on_delete: string;
+  on_update: string;
+}
+
+export interface TableDesignDraft {
+  name: string;
+  engine: string;
+  charset: string;
+  collation: string;
+  comment: string;
+  columns: ColumnDesign[];
+  indexes: IndexDesign[];
+  foreign_keys: ForeignKeyDesign[];
+}
+
+export type TableMaintenanceAction =
+  | { kind: "truncate" }
+  | { kind: "drop_table" }
+  | { kind: "drop_view" }
+  | { kind: "rename"; new_name: string }
+  | { kind: "duplicate"; new_name: string; with_data: boolean };
 
 export interface QueryHistoryItem {
   id: string;
@@ -176,7 +266,7 @@ export interface IpcError {
 export function formatIpcError(err: unknown): string {
   if (typeof err === "string") return err;
   if (err && typeof err === "object") {
-    const rec = err as { message?: unknown; code?: unknown };
+    const rec = err as { message?: unknown };
     if (typeof rec.message === "string" && rec.message.length > 0) {
       return rec.message;
     }
@@ -295,12 +385,10 @@ export async function disconnectConnection(id: string): Promise<void> {
   await invoke<void>("disconnect_connection", { id });
 }
 
-export async function listDatabases(connectionId: string): Promise<VecString> {
+export async function listDatabases(connectionId: string): Promise<string[]> {
   requireTauri();
   return invoke<string[]>("list_databases", { connectionId });
 }
-
-type VecString = string[];
 
 export async function listDatabaseObjects(
   connectionId: string,
@@ -343,6 +431,8 @@ export async function browseTable(
   table: string,
   page: number,
   pageSize: number,
+  filters?: TableFilter[],
+  sort?: TableSort | null,
 ): Promise<TablePageResponse> {
   requireTauri();
   return invoke<TablePageResponse>("browse_table", {
@@ -351,7 +441,71 @@ export async function browseTable(
     table,
     page,
     pageSize,
+    filters: filters && filters.length > 0 ? filters : null,
+    sort: sort ?? null,
   });
+}
+
+export async function previewTableMutations(
+  database: string,
+  table: string,
+  mutations: TableMutation[],
+): Promise<string[]> {
+  requireTauri();
+  return invoke<string[]>("preview_table_mutations", { database, table, mutations });
+}
+
+export async function applyTableMutations(
+  connectionId: string,
+  database: string,
+  table: string,
+  mutations: TableMutation[],
+): Promise<MutationResult> {
+  requireTauri();
+  return invoke<MutationResult>("apply_table_mutations", {
+    connectionId,
+    database,
+    table,
+    mutations,
+  });
+}
+
+export async function getTableDesign(
+  connectionId: string,
+  database: string,
+  table: string,
+): Promise<TableDesignDraft> {
+  requireTauri();
+  return invoke<TableDesignDraft>("get_table_design", { connectionId, database, table });
+}
+
+export async function previewTableDesignDdl(
+  database: string,
+  original: TableDesignDraft | null,
+  draft: TableDesignDraft,
+): Promise<string[]> {
+  requireTauri();
+  return invoke<string[]>("preview_table_design_ddl", { database, original, draft });
+}
+
+export async function applyTableDesign(
+  connectionId: string,
+  database: string,
+  original: TableDesignDraft | null,
+  draft: TableDesignDraft,
+): Promise<string[]> {
+  requireTauri();
+  return invoke<string[]>("apply_table_design", { connectionId, database, original, draft });
+}
+
+export async function tableMaintenance(
+  connectionId: string,
+  database: string,
+  table: string,
+  action: TableMaintenanceAction,
+): Promise<string> {
+  requireTauri();
+  return invoke<string>("table_maintenance", { connectionId, database, table, action });
 }
 
 export async function executeSql(params: {

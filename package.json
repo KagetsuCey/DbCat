@@ -24,6 +24,7 @@
     "lucide-react": "^1.98.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "sql-formatter": "^15.10.1",
     "zustand": "^5.1.1"
   },
   "devDependencies": {

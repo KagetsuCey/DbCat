@@ -6,11 +6,11 @@ DbCat is a lightweight, cross-platform, **portable-first** desktop database tool
 
 - **Desktop Runtime**: Tauri v2 with strict local CSP (`src-tauri/tauri.conf.json`).
 - **Backend Language**: Rust (edition 2021), `tokio` async runtime, bundled SQLite via `rusqlite`.
-- **Database Driver (Phase 1)**: `mysql_async 0.37` with `default-rustls-ring` + `client_ed25519` (pure Rust TLS — zero OpenSSL dependency).
+- **Database Driver (Phase 1 & 2)**: `mysql_async 0.37` with `default-rustls-ring` + `client_ed25519` (pure Rust TLS — zero OpenSSL dependency).
 - **Frontend**: React 19, TypeScript 7, Vite 8, Tailwind CSS v4, Zustand, `lucide-react`.
-- **Editor & Grid**:
-  - **CodeMirror 6** (`@codemirror/lang-sql`) for lightweight SQL editing, dark/light themes, and schema-aware completion.
-  - **TanStack Virtual** (`@tanstack/react-virtual`) for constant-DOM virtualized data grids with column resizing, cell inspection, and TSV/CSV/JSON copy.
+- **Editor, Grid & Lazy Chunking**:
+  - **CodeMirror 6** (`@codemirror/lang-sql`), **TableDesigner**, and **`sql-formatter`** are lazy-loaded via dynamic imports / `React.lazy` so initial startup stays fast and lean.
+  - **TanStack Virtual** (`@tanstack/react-virtual`) for constant-DOM virtualized data grids with sorting, inline editing, column resizing, cell inspection, and TSV/CSV/JSON copy.
 - **Localization**: Zero-dependency, type-safe bilingual i18n (`zh-CN` / `en-US`) persisted in `data/dbcat.db`.
 
 ## 2. Portable-First (Zero Host & Registry Pollution)
@@ -39,9 +39,9 @@ DbCat/
 
 `src-tauri/tauri.conf.json` intentionally declares `"windows": []`. The `main` window is constructed programmatically inside Rust `setup()` using `WebviewWindowBuilder::data_directory(paths.webview_dir.clone())`, redirecting all WebView2 profile/cache/localStorage files inside `data/webview/`.
 
-### Windows Distribution & Dev Launcher
+### Windows Distribution & Toolchain-Agnostic Launcher
 
-Release bundling defaults to portable distribution (`"bundle": { "active": false, "targets": [] }`) rather than MSI/NSIS installers that write uninstall keys to the Windows Registry. On Windows, `start-dev.bat` wraps `vfox` `RUSTFLAGS` / `RUSTDOCFLAGS` inside `setlocal` / `endlocal` so no environment variables leak to the host.
+Release bundling defaults to portable distribution (`"bundle": { "active": false, "targets": [] }`) rather than MSI/NSIS installers that write uninstall keys to the Windows Registry. On Windows, `start-dev.bat` works across `rustup`, standalone installers, Scoop, and `vfox` (only injecting process-local `RUSTFLAGS` / `RUSTDOCFLAGS` if `rustc`'s active sysroot is missing `lib/rustlib/<host>/lib`, strictly inside `setlocal` / `endlocal`).
 
 ### Read-Only Install Directory Note (macOS / Linux)
 
@@ -61,9 +61,11 @@ When deployed inside a read-only mount (e.g., an unmounted macOS DMG or Linux `/
 
 ## 4. Database Driver & Dialect Layer (`src-tauri/src/driver/`)
 
-- **`mod.rs`**: Shared DTOs (`DbType`, `TlsMode`, `ConnectionOptions`, `DatabaseObjects`, `ColumnInfo`, `IndexInfo`, `CellValue`, `QueryResultSet`, `TablePageResponse`).
+- **`mod.rs`**: Shared DTOs (`DbType`, `TlsMode`, `ConnectionOptions`, `DatabaseObjects`, `ColumnInfo`, `IndexInfo`, `CellValue`, `QueryResultSet`, `TableFilter`, `TableSort`, `TableMutation`, `TableDesignDraft`, `TableMaintenanceAction`).
 - **`sql_split.rs`**: Quote/comment-aware SQL statement splitter, read-only keyword allowlist guard, and `quote_mysql_ident` identifier escaping.
-- **`mysql.rs`**: Async MySQL / MariaDB operations over `mysql_async::Pool` (ping with timeout, metadata queries via parameterized `information_schema`, `SHOW CREATE TABLE`, paginated browsing, multi-statement streaming with `max_rows` truncation).
+- **`mysql.rs`**: Async MySQL / MariaDB operations over `mysql_async::Pool` (ping with timeout, metadata queries via parameterized `information_schema`, `SHOW CREATE TABLE`, filtered/sorted paginated browsing with `ESCAPE '\\'` LIKE escaping, `get_table_design`, `apply_table_design`, `table_maintenance`, multi-statement streaming with `max_rows` truncation).
+- **`mutate.rs`**: Parameterized transactional batch editor (`INSERT` / `UPDATE` / `DELETE` with atomic commit/rollback) and human-readable SQL preview.
+- **`ddl.rs`**: Strict-validated `CREATE TABLE` and diff-based `ALTER TABLE` generator (safe `engine`/`charset`/`collation` identifiers, balanced/comment-free `column_type`, safe allowlisted `DEFAULT` keywords and finite numeric literals, foreign-key drop-before-alter ordering).
 - **`manager.rs`**: Per-connection isolated pools and running query tracking for `KILL QUERY <thread_id>` cancellation.
 
 ### Precision & Wire-Protocol Safety
@@ -71,7 +73,7 @@ When deployed inside a read-only mount (e.g., an unmounted macOS DMG or Linux `/
 - `BIGINT`, `BIGINT UNSIGNED`, and `DECIMAL` values are serialized as strings (`CellValue::Int(String)`, `CellValue::Decimal(String)`) to avoid IEEE-754 precision loss in JavaScript numbers.
 - Text-protocol `FLOAT` / `DOUBLE` byte payloads are parsed into `CellValue::Float(f64)` (non-finite values safely fall back to `Text`).
 - Binary string columns (`character_set == 63` with `BINARY_FLAG`) display accurately as `VARBINARY` / `BINARY` and render hex previews (`0x...`) truncated at 4 KB.
-- Connections flagged `read_only = true` block non-read statements before execution and set `SET SESSION TRANSACTION READ ONLY`.
+- Connections flagged `read_only = true` block writes, mutations, schema edits, and maintenance DDL, and set `SET SESSION TRANSACTION READ ONLY`.
 
 ### IPC Error Contract
 
@@ -83,11 +85,11 @@ Every Tauri command returns `Result<T, AppError>`, serialized as:
 
 ### Cross-Platform Shortcuts
 
-UI shortcuts use a `Mod` abstraction mapped to `⌘` on macOS and `Ctrl` on Windows/Linux (`Mod+T`, `Mod+B`, `Mod+J`, `Mod+Enter`).
+UI shortcuts use a `Mod` abstraction mapped to `⌘` on macOS and `Ctrl` on Windows/Linux (`Mod+T`, `Mod+B`, `Mod+J`, `Mod+Enter`, `Mod+Shift+F`).
 
 ## 5. Live E2E Verification (No Committed Credentials)
 
-An env-driven `#[ignore]` integration test (`driver::mysql::tests::live_e2e_suite`) verifies plain/TLS ping, metadata, DDL, pagination, precision-safe decoding, read-only guard, and `KILL QUERY` against live servers and always drops its temporary database afterward.
+An env-driven `#[ignore]` integration test (`driver::mysql::tests::live_e2e_suite`) verifies plain/TLS ping, metadata, DDL, filtered/sorted pagination, precision-safe decoding, read-only guard, `KILL QUERY`, transactional mutations & rollback, Table Designer create/alter, and table maintenance against live servers, always dropping its temporary database afterward.
 
 Pass target credentials strictly via per-command environment variables (never store them in the repo):
 

@@ -1,4 +1,6 @@
+pub mod ddl;
 pub mod manager;
+pub mod mutate;
 pub mod mysql;
 pub mod sql_split;
 
@@ -176,6 +178,42 @@ pub struct QueryExecutionResponse {
     pub executed_statements: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FilterOp {
+    Eq,
+    Neq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    Contains,
+    StartsWith,
+    IsNull,
+    IsNotNull,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableFilter {
+    pub column: String,
+    pub op: FilterOp,
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SortDirection {
+    Asc,
+    Desc,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TableSort {
+    pub column: String,
+    pub direction: SortDirection,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TablePageResponse {
     pub database: String,
@@ -184,5 +222,126 @@ pub struct TablePageResponse {
     pub page_size: u32,
     pub has_more: bool,
     pub total_rows: Option<String>,
+    pub primary_key_columns: Vec<String>,
     pub result: QueryResultSet,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ColumnValueInput {
+    pub column: String,
+    #[serde(default)]
+    pub value: Option<String>,
+    #[serde(default)]
+    pub is_null: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum TableMutation {
+    Insert {
+        values: Vec<ColumnValueInput>,
+    },
+    Update {
+        pk: Vec<ColumnValueInput>,
+        changes: Vec<ColumnValueInput>,
+    },
+    Delete {
+        pk: Vec<ColumnValueInput>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MutationResult {
+    pub inserted: usize,
+    pub updated: usize,
+    pub deleted: usize,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColumnDesign {
+    #[serde(default)]
+    pub original_name: Option<String>,
+    pub name: String,
+    pub column_type: String,
+    pub nullable: bool,
+    pub primary_key: bool,
+    pub auto_increment: bool,
+    #[serde(default)]
+    pub default_value: Option<String>,
+    #[serde(default)]
+    pub comment: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexDesign {
+    #[serde(default)]
+    pub original_name: Option<String>,
+    pub name: String,
+    pub columns: Vec<String>,
+    pub unique: bool,
+    #[serde(default = "default_index_type")]
+    pub index_type: String,
+}
+
+fn default_index_type() -> String {
+    "BTREE".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForeignKeyDesign {
+    #[serde(default)]
+    pub original_name: Option<String>,
+    pub name: String,
+    pub columns: Vec<String>,
+    pub ref_table: String,
+    pub ref_columns: Vec<String>,
+    #[serde(default = "default_fk_rule")]
+    pub on_delete: String,
+    #[serde(default = "default_fk_rule")]
+    pub on_update: String,
+}
+
+fn default_fk_rule() -> String {
+    "RESTRICT".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableDesignDraft {
+    pub name: String,
+    #[serde(default = "default_engine")]
+    pub engine: String,
+    #[serde(default = "default_charset")]
+    pub charset: String,
+    #[serde(default = "default_collation")]
+    pub collation: String,
+    #[serde(default)]
+    pub comment: String,
+    pub columns: Vec<ColumnDesign>,
+    #[serde(default)]
+    pub indexes: Vec<IndexDesign>,
+    #[serde(default)]
+    pub foreign_keys: Vec<ForeignKeyDesign>,
+}
+
+fn default_engine() -> String {
+    "InnoDB".to_string()
+}
+
+fn default_charset() -> String {
+    "utf8mb4".to_string()
+}
+
+fn default_collation() -> String {
+    "utf8mb4_unicode_ci".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TableMaintenanceAction {
+    Truncate,
+    DropTable,
+    DropView,
+    Rename { new_name: String },
+    Duplicate { new_name: String, with_data: bool },
 }

@@ -3,12 +3,17 @@ use std::time::{Duration, Instant};
 
 use mysql_async::consts::{ColumnFlags, ColumnType};
 use mysql_async::prelude::*;
-use mysql_async::{Column, Opts, OptsBuilder, Pool, PoolConstraints, PoolOpts, SslOpts, Value};
+use mysql_async::{
+    Column, Opts, OptsBuilder, Params, Pool, PoolConstraints, PoolOpts, SslOpts, Value,
+};
 
+use crate::driver::ddl;
 use crate::driver::sql_split::{is_read_only_statement, quote_mysql_ident};
 use crate::driver::{
-    CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, DatabaseObjects, IndexInfo, PingResult,
-    QueryResultSet, RoutineInfo, TableInfo, TablePageResponse, TlsMode,
+    CellValue, ColumnDesign, ColumnInfo, ColumnMeta, ConnectionConfig, DatabaseObjects, FilterOp,
+    ForeignKeyDesign, IndexDesign, IndexInfo, PingResult, QueryResultSet, RoutineInfo,
+    SortDirection, TableDesignDraft, TableFilter, TableInfo, TableMaintenanceAction,
+    TablePageResponse, TableSort, TlsMode,
 };
 use crate::error::AppError;
 
@@ -279,12 +284,94 @@ pub async fn get_table_ddl(
     )))
 }
 
+fn escape_like_pattern(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        if matches!(ch, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn build_filter_clause(filters: &[TableFilter]) -> Result<(String, Vec<Value>), AppError> {
+    if filters.is_empty() {
+        return Ok((String::new(), Vec::new()));
+    }
+    let mut parts = Vec::with_capacity(filters.len());
+    let mut params = Vec::new();
+    for f in filters {
+        if f.column.trim().is_empty() {
+            continue;
+        }
+        let col = quote_mysql_ident(f.column.trim())?;
+        match f.op {
+            FilterOp::IsNull => parts.push(format!("{col} IS NULL")),
+            FilterOp::IsNotNull => parts.push(format!("{col} IS NOT NULL")),
+            FilterOp::Eq => {
+                parts.push(format!("{col} = ?"));
+                params.push(Value::Bytes(
+                    f.value.as_deref().unwrap_or("").as_bytes().to_vec(),
+                ));
+            }
+            FilterOp::Neq => {
+                parts.push(format!("{col} != ?"));
+                params.push(Value::Bytes(
+                    f.value.as_deref().unwrap_or("").as_bytes().to_vec(),
+                ));
+            }
+            FilterOp::Gt => {
+                parts.push(format!("{col} > ?"));
+                params.push(Value::Bytes(
+                    f.value.as_deref().unwrap_or("").as_bytes().to_vec(),
+                ));
+            }
+            FilterOp::Gte => {
+                parts.push(format!("{col} >= ?"));
+                params.push(Value::Bytes(
+                    f.value.as_deref().unwrap_or("").as_bytes().to_vec(),
+                ));
+            }
+            FilterOp::Lt => {
+                parts.push(format!("{col} < ?"));
+                params.push(Value::Bytes(
+                    f.value.as_deref().unwrap_or("").as_bytes().to_vec(),
+                ));
+            }
+            FilterOp::Lte => {
+                parts.push(format!("{col} <= ?"));
+                params.push(Value::Bytes(
+                    f.value.as_deref().unwrap_or("").as_bytes().to_vec(),
+                ));
+            }
+            FilterOp::Contains => {
+                let escaped = escape_like_pattern(f.value.as_deref().unwrap_or(""));
+                parts.push(format!("{col} LIKE ? ESCAPE '\\\\'"));
+                params.push(Value::Bytes(format!("%{escaped}%").into_bytes()));
+            }
+            FilterOp::StartsWith => {
+                let escaped = escape_like_pattern(f.value.as_deref().unwrap_or(""));
+                parts.push(format!("{col} LIKE ? ESCAPE '\\\\'"));
+                params.push(Value::Bytes(format!("{escaped}%").into_bytes()));
+            }
+        }
+    }
+    if parts.is_empty() {
+        Ok((String::new(), Vec::new()))
+    } else {
+        Ok((format!(" WHERE {}", parts.join(" AND ")), params))
+    }
+}
+
 pub async fn browse_table(
     pool: &Pool,
     database: &str,
     table: &str,
     page: u32,
     page_size: u32,
+    filters: &[TableFilter],
+    sort: Option<&TableSort>,
 ) -> Result<TablePageResponse, AppError> {
     let safe_page = page.max(1);
     let safe_size = page_size.clamp(1, MAX_PAGE_SIZE);
@@ -297,14 +384,35 @@ pub async fn browse_table(
         quote_mysql_ident(table)?
     );
 
+    let (where_sql, where_params) = build_filter_clause(filters)?;
+    let order_sql = if let Some(s) = sort {
+        if !s.column.trim().is_empty() {
+            let dir = match s.direction {
+                SortDirection::Asc => "ASC",
+                SortDirection::Desc => "DESC",
+            };
+            format!(" ORDER BY {} {dir}", quote_mysql_ident(s.column.trim())?)
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
     let mut conn = pool
         .get_conn()
         .await
         .map_err(|e| AppError::Driver(format!("Connection error: {e}")))?;
 
     let started = Instant::now();
-    let sql = format!("SELECT * FROM {qualified} LIMIT {fetch_limit} OFFSET {offset}");
-    let mut result = run_single_query(&mut conn, &sql, 0, fetch_limit as usize).await?;
+    let sql = format!(
+        "SELECT * FROM {qualified}{where_sql}{order_sql} LIMIT {fetch_limit} OFFSET {offset}"
+    );
+    let mut result = if where_params.is_empty() {
+        run_single_query(&mut conn, &sql, 0, fetch_limit as usize).await?
+    } else {
+        run_single_exec(&mut conn, &sql, where_params.clone(), 0, fetch_limit as usize).await?
+    };
     let has_more = result.rows.len() > safe_size as usize;
     if has_more {
         result.rows.truncate(safe_size as usize);
@@ -312,14 +420,32 @@ pub async fn browse_table(
     }
     result.duration_ms = started.elapsed().as_millis() as u64;
 
-    // Best-effort exact count; if table is huge or view fails, omit without blocking browse.
-    let count_sql = format!("SELECT COUNT(*) FROM {qualified}");
-    let total_rows: Option<String> = conn
-        .query_first::<u64, _>(count_sql)
+    // Best-effort exact count matching active filters.
+    let count_sql = format!("SELECT COUNT(*) FROM {qualified}{where_sql}");
+    let total_rows: Option<String> = if where_params.is_empty() {
+        conn.query_first::<u64, _>(count_sql)
+            .await
+            .ok()
+            .flatten()
+            .map(|n| n.to_string())
+    } else {
+        conn.exec_first::<u64, _, _>(count_sql, Params::Positional(where_params))
+            .await
+            .ok()
+            .flatten()
+            .map(|n| n.to_string())
+    };
+
+    let primary_key_columns: Vec<String> = conn
+        .exec(
+            "SELECT COLUMN_NAME
+             FROM information_schema.STATISTICS
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND INDEX_NAME = 'PRIMARY'
+             ORDER BY SEQ_IN_INDEX ASC",
+            (database, table),
+        )
         .await
-        .ok()
-        .flatten()
-        .map(|n| n.to_string());
+        .unwrap_or_default();
 
     Ok(TablePageResponse {
         database: database.to_string(),
@@ -328,8 +454,235 @@ pub async fn browse_table(
         page_size: safe_size,
         has_more,
         total_rows,
+        primary_key_columns,
         result,
     })
+}
+
+type RawFkRow = (
+    String,
+    String,
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+);
+
+pub async fn get_table_design(
+    pool: &Pool,
+    database: &str,
+    table: &str,
+) -> Result<TableDesignDraft, AppError> {
+    let mut conn = pool
+        .get_conn()
+        .await
+        .map_err(|e| AppError::Driver(format!("Connection error: {e}")))?;
+
+    let meta: Option<(Option<String>, Option<String>, Option<String>)> = conn
+        .exec_first(
+            "SELECT ENGINE, TABLE_COLLATION, TABLE_COMMENT
+             FROM information_schema.TABLES
+             WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ?",
+            (database, table),
+        )
+        .await
+        .map_err(|e| AppError::Driver(format!("Failed to read table metadata: {e}")))?;
+
+    let (engine, collation, comment) = meta
+        .ok_or_else(|| AppError::NotFound(format!("Table not found: {database}.{table}")))?;
+    let engine = engine.unwrap_or_else(|| "InnoDB".into());
+    let collation = collation.unwrap_or_else(|| "utf8mb4_unicode_ci".into());
+    let charset = collation
+        .split('_')
+        .next()
+        .unwrap_or("utf8mb4")
+        .to_string();
+    let comment = comment.unwrap_or_default();
+
+    let raw_cols = list_table_columns(pool, database, table).await?;
+    let columns = raw_cols
+        .into_iter()
+        .map(|c| ColumnDesign {
+            original_name: Some(c.name.clone()),
+            name: c.name,
+            column_type: c.column_type,
+            nullable: c.nullable,
+            primary_key: c.column_key == "PRI",
+            auto_increment: c.extra.to_ascii_lowercase().contains("auto_increment"),
+            default_value: c.default_value,
+            comment: c.comment,
+        })
+        .collect();
+
+    let raw_idxs = list_table_indexes(pool, database, table).await?;
+    let indexes = raw_idxs
+        .into_iter()
+        .filter(|i| i.name != "PRIMARY")
+        .map(|i| IndexDesign {
+            original_name: Some(i.name.clone()),
+            name: i.name,
+            columns: i.columns,
+            unique: !i.non_unique,
+            index_type: i.index_type,
+        })
+        .collect();
+
+    let fk_rows: Vec<RawFkRow> = conn
+        .exec(
+            "SELECT k.CONSTRAINT_NAME, k.COLUMN_NAME, k.REFERENCED_TABLE_NAME,
+                    k.REFERENCED_COLUMN_NAME, r.DELETE_RULE, r.UPDATE_RULE
+             FROM information_schema.KEY_COLUMN_USAGE k
+             JOIN information_schema.REFERENTIAL_CONSTRAINTS r
+               ON r.CONSTRAINT_SCHEMA = k.TABLE_SCHEMA
+              AND r.TABLE_NAME = k.TABLE_NAME
+              AND r.CONSTRAINT_NAME = k.CONSTRAINT_NAME
+             WHERE k.TABLE_SCHEMA = ? AND k.TABLE_NAME = ?
+               AND k.REFERENCED_TABLE_NAME IS NOT NULL
+             ORDER BY k.CONSTRAINT_NAME ASC, k.ORDINAL_POSITION ASC",
+            (database, table),
+        )
+        .await
+        .unwrap_or_default();
+
+    let mut fk_map: BTreeMap<String, ForeignKeyDesign> = BTreeMap::new();
+    for (name, col, ref_table, ref_col, delete_rule, update_rule) in fk_rows {
+        fk_map
+            .entry(name.clone())
+            .and_modify(|fk| {
+                fk.columns.push(col.clone());
+                fk.ref_columns.push(ref_col.clone());
+            })
+            .or_insert_with(|| ForeignKeyDesign {
+                original_name: Some(name.clone()),
+                name,
+                columns: vec![col],
+                ref_table,
+                ref_columns: vec![ref_col],
+                on_delete: delete_rule.unwrap_or_else(|| "RESTRICT".into()),
+                on_update: update_rule.unwrap_or_else(|| "RESTRICT".into()),
+            });
+    }
+
+    Ok(TableDesignDraft {
+        name: table.to_string(),
+        engine,
+        charset,
+        collation,
+        comment,
+        columns,
+        indexes,
+        foreign_keys: fk_map.into_values().collect(),
+    })
+}
+
+pub async fn apply_table_design(
+    pool: &Pool,
+    read_only: bool,
+    database: &str,
+    original: Option<&TableDesignDraft>,
+    draft: &TableDesignDraft,
+) -> Result<Vec<String>, AppError> {
+    if read_only {
+        return Err(AppError::Driver(
+            "Blocked by Read-Only mode: cannot modify table schema".into(),
+        ));
+    }
+
+    let statements = match original {
+        Some(orig) => ddl::generate_alter_table_sql(database, orig, draft)?,
+        None => vec![ddl::generate_create_table_sql(database, draft)?],
+    };
+
+    if statements.is_empty() {
+        return Ok(statements);
+    }
+
+    let mut conn = pool
+        .get_conn()
+        .await
+        .map_err(|e| AppError::Driver(format!("Connection error: {e}")))?;
+
+    for stmt in &statements {
+        conn.query_drop(stmt)
+            .await
+            .map_err(|e| AppError::Driver(format!("DDL failed: {e}")))?;
+    }
+
+    Ok(statements)
+}
+
+pub async fn table_maintenance(
+    pool: &Pool,
+    read_only: bool,
+    database: &str,
+    table: &str,
+    action: &TableMaintenanceAction,
+) -> Result<String, AppError> {
+    if read_only {
+        return Err(AppError::Driver(
+            "Blocked by Read-Only mode: cannot run maintenance DDL".into(),
+        ));
+    }
+
+    let qdb = quote_mysql_ident(database)?;
+    let qtbl = quote_mysql_ident(table)?;
+    let qualified = format!("{qdb}.{qtbl}");
+
+    let mut conn = pool
+        .get_conn()
+        .await
+        .map_err(|e| AppError::Driver(format!("Connection error: {e}")))?;
+
+    match action {
+        TableMaintenanceAction::Truncate => {
+            let sql = format!("TRUNCATE TABLE {qualified};");
+            conn.query_drop(&sql)
+                .await
+                .map_err(|e| AppError::Driver(format!("Truncate failed: {e}")))?;
+            Ok(sql)
+        }
+        TableMaintenanceAction::DropTable => {
+            let sql = format!("DROP TABLE {qualified};");
+            conn.query_drop(&sql)
+                .await
+                .map_err(|e| AppError::Driver(format!("Drop table failed: {e}")))?;
+            Ok(sql)
+        }
+        TableMaintenanceAction::DropView => {
+            let sql = format!("DROP VIEW {qualified};");
+            conn.query_drop(&sql)
+                .await
+                .map_err(|e| AppError::Driver(format!("Drop view failed: {e}")))?;
+            Ok(sql)
+        }
+        TableMaintenanceAction::Rename { new_name } => {
+            let target = format!("{qdb}.{}", quote_mysql_ident(new_name.trim())?);
+            let sql = format!("RENAME TABLE {qualified} TO {target};");
+            conn.query_drop(&sql)
+                .await
+                .map_err(|e| AppError::Driver(format!("Rename failed: {e}")))?;
+            Ok(sql)
+        }
+        TableMaintenanceAction::Duplicate {
+            new_name,
+            with_data,
+        } => {
+            let target = format!("{qdb}.{}", quote_mysql_ident(new_name.trim())?);
+            let create_sql = format!("CREATE TABLE {target} LIKE {qualified};");
+            conn.query_drop(&create_sql)
+                .await
+                .map_err(|e| AppError::Driver(format!("Duplicate structure failed: {e}")))?;
+            if *with_data {
+                let copy_sql = format!("INSERT INTO {target} SELECT * FROM {qualified};");
+                conn.query_drop(&copy_sql)
+                    .await
+                    .map_err(|e| AppError::Driver(format!("Duplicate data failed: {e}")))?;
+                Ok(format!("{create_sql}\n{copy_sql}"))
+            } else {
+                Ok(create_sql)
+            }
+        }
+    }
 }
 
 pub async fn execute_statements<F>(
@@ -386,18 +739,12 @@ where
     Ok(results)
 }
 
-async fn run_single_query(
-    conn: &mut mysql_async::Conn,
-    sql: &str,
+async fn collect_query_result<P: mysql_async::prelude::Protocol>(
+    mut query_result: mysql_async::QueryResult<'_, '_, P>,
     statement_index: usize,
     max_rows: usize,
+    started: Instant,
 ) -> Result<QueryResultSet, AppError> {
-    let started = Instant::now();
-    let mut query_result = conn
-        .query_iter(sql)
-        .await
-        .map_err(|e| AppError::Driver(format!("Query failed: {e}")))?;
-
     let columns_meta: Vec<ColumnMeta> = query_result
         .columns_ref()
         .iter()
@@ -421,7 +768,6 @@ async fn run_single_query(
         {
             if rows.len() >= max_rows {
                 truncated = true;
-                // Drain remaining packets cleanly so connection stays reusable in pool.
                 while query_result
                     .next()
                     .await
@@ -453,6 +799,35 @@ async fn run_single_query(
         duration_ms: started.elapsed().as_millis() as u64,
         truncated,
     })
+}
+
+async fn run_single_query(
+    conn: &mut mysql_async::Conn,
+    sql: &str,
+    statement_index: usize,
+    max_rows: usize,
+) -> Result<QueryResultSet, AppError> {
+    let started = Instant::now();
+    let query_result = conn
+        .query_iter(sql)
+        .await
+        .map_err(|e| AppError::Driver(format!("Query failed: {e}")))?;
+    collect_query_result(query_result, statement_index, max_rows, started).await
+}
+
+async fn run_single_exec(
+    conn: &mut mysql_async::Conn,
+    sql: &str,
+    params: Vec<Value>,
+    statement_index: usize,
+    max_rows: usize,
+) -> Result<QueryResultSet, AppError> {
+    let started = Instant::now();
+    let query_result = conn
+        .exec_iter(sql, Params::Positional(params))
+        .await
+        .map_err(|e| AppError::Driver(format!("Query failed: {e}")))?;
+    collect_query_result(query_result, statement_index, max_rows, started).await
 }
 
 fn format_column_type(col: &Column) -> String {
@@ -678,6 +1053,8 @@ mod tests {
         let bin_col = mock_col(ColumnType::MYSQL_TYPE_STRING, ColumnFlags::BINARY_FLAG, 63);
         assert_eq!(format_column_type(&bin_col), "BINARY");
 
+        assert_eq!(escape_like_pattern("100%_a\\b"), "100\\%\\_a\\\\b");
+
         assert_eq!(value_to_cell(Value::NULL, &int_col), CellValue::Null);
     }
 
@@ -846,9 +1223,12 @@ mod tests {
             }
 
             // Pagination + precision-safe decoding
-            let page1 = browse_table(&pool, &test_db, "sample_items", 1, 2)
+            let page1 = browse_table(&pool, &test_db, "sample_items", 1, 2, &[], None)
                 .await
                 .map_err(|e| format!("browse page 1: {e}"))?;
+            if page1.primary_key_columns != vec!["id".to_string()] {
+                return Err(format!("unexpected pk cols: {:?}", page1.primary_key_columns));
+            }
             if page1.result.rows.len() != 2 || !page1.has_more {
                 return Err(format!(
                     "page1 unexpected: len={}, has_more={}",
@@ -900,7 +1280,7 @@ mod tests {
                 return Err(format!("expected NULL label on row 1, got {:?}", r1[4]));
             }
 
-            let page3 = browse_table(&pool, &test_db, "sample_items", 3, 2)
+            let page3 = browse_table(&pool, &test_db, "sample_items", 3, 2, &[], None)
                 .await
                 .map_err(|e| format!("browse page 3: {e}"))?;
             if page3.result.rows.len() != 1 || page3.has_more {
@@ -1021,6 +1401,275 @@ mod tests {
             if elapsed >= Duration::from_secs(5) {
                 return Err(format!("SLEEP(10) was not cancelled promptly: {:?}", elapsed));
             }
+
+            // === Phase 2 E2E: Filter + Sort + Transactional Mutations + Table Designer + Maintenance ===
+            use crate::driver::mutate::apply_mutations;
+            use crate::driver::{ColumnValueInput, TableMutation};
+
+            let filtered = browse_table(
+                &pool,
+                &test_db,
+                "sample_items",
+                1,
+                10,
+                &[TableFilter {
+                    column: "label".into(),
+                    op: FilterOp::StartsWith,
+                    value: Some("row-".into()),
+                }],
+                Some(&TableSort {
+                    column: "id".into(),
+                    direction: SortDirection::Desc,
+                }),
+            )
+            .await
+            .map_err(|e| format!("filtered browse: {e}"))?;
+            if filtered.result.rows.len() != 3 || filtered.total_rows.as_deref() != Some("3") {
+                return Err(format!(
+                    "filtered unexpected: rows={}, total={:?}",
+                    filtered.result.rows.len(),
+                    filtered.total_rows
+                ));
+            }
+            if filtered.result.rows[0][0] != CellValue::Int("9007199254740997".into()) {
+                return Err(format!("sort DESC mismatch: {:?}", filtered.result.rows[0][0]));
+            }
+
+            let mut_res = apply_mutations(
+                &pool,
+                false,
+                &test_db,
+                "sample_items",
+                &[
+                    TableMutation::Insert {
+                        values: vec![
+                            ColumnValueInput {
+                                column: "id".into(),
+                                value: Some("9007199254740999".into()),
+                                is_null: false,
+                            },
+                            ColumnValueInput {
+                                column: "big_u".into(),
+                                value: Some("10".into()),
+                                is_null: false,
+                            },
+                            ColumnValueInput {
+                                column: "amount".into(),
+                                value: Some("1.230000".into()),
+                                is_null: false,
+                            },
+                            ColumnValueInput {
+                                column: "label".into(),
+                                value: Some("inserted".into()),
+                                is_null: false,
+                            },
+                        ],
+                    },
+                    TableMutation::Update {
+                        pk: vec![ColumnValueInput {
+                            column: "id".into(),
+                            value: Some("9007199254740999".into()),
+                            is_null: false,
+                        }],
+                        changes: vec![ColumnValueInput {
+                            column: "label".into(),
+                            value: Some("updated".into()),
+                            is_null: false,
+                        }],
+                    },
+                    TableMutation::Delete {
+                        pk: vec![ColumnValueInput {
+                            column: "id".into(),
+                            value: Some("9007199254740999".into()),
+                            is_null: false,
+                        }],
+                    },
+                ],
+            )
+            .await
+            .map_err(|e| format!("apply_mutations: {e}"))?;
+            if mut_res.inserted != 1 || mut_res.updated != 1 || mut_res.deleted != 1 {
+                return Err(format!("unexpected mutation counts: {:?}", mut_res));
+            }
+
+            // Rollback verification: valid insert followed by duplicate PK must roll back the valid row.
+            let rb_err = apply_mutations(
+                &pool,
+                false,
+                &test_db,
+                "sample_items",
+                &[
+                    TableMutation::Insert {
+                        values: vec![
+                            ColumnValueInput {
+                                column: "id".into(),
+                                value: Some("9007199254741000".into()),
+                                is_null: false,
+                            },
+                            ColumnValueInput {
+                                column: "big_u".into(),
+                                value: Some("1".into()),
+                                is_null: false,
+                            },
+                            ColumnValueInput {
+                                column: "amount".into(),
+                                value: Some("0".into()),
+                                is_null: false,
+                            },
+                        ],
+                    },
+                    TableMutation::Insert {
+                        values: vec![
+                            ColumnValueInput {
+                                column: "id".into(),
+                                value: Some("9007199254740993".into()),
+                                is_null: false,
+                            },
+                            ColumnValueInput {
+                                column: "big_u".into(),
+                                value: Some("1".into()),
+                                is_null: false,
+                            },
+                            ColumnValueInput {
+                                column: "amount".into(),
+                                value: Some("0".into()),
+                                is_null: false,
+                            },
+                        ],
+                    },
+                ],
+            )
+            .await;
+            if rb_err.is_ok() {
+                return Err("expected duplicate PK error for rollback check".into());
+            }
+            let after_rb = browse_table(&pool, &test_db, "sample_items", 1, 10, &[], None)
+                .await
+                .map_err(|e| format!("browse after rollback: {e}"))?;
+            if after_rb.total_rows.as_deref() != Some("5") {
+                return Err(format!(
+                    "rollback failed! expected 5 rows, got {:?}",
+                    after_rb.total_rows
+                ));
+            }
+
+            // Table Designer: create -> inspect -> alter
+            let draft = TableDesignDraft {
+                name: "orders".into(),
+                engine: "InnoDB".into(),
+                charset: "utf8mb4".into(),
+                collation: "utf8mb4_unicode_ci".into(),
+                comment: "Phase 2 test table".into(),
+                columns: vec![
+                    ColumnDesign {
+                        original_name: None,
+                        name: "id".into(),
+                        column_type: "BIGINT".into(),
+                        nullable: false,
+                        primary_key: true,
+                        auto_increment: true,
+                        default_value: None,
+                        comment: String::new(),
+                    },
+                    ColumnDesign {
+                        original_name: None,
+                        name: "item_id".into(),
+                        column_type: "BIGINT".into(),
+                        nullable: false,
+                        primary_key: false,
+                        auto_increment: false,
+                        default_value: None,
+                        comment: String::new(),
+                    },
+                ],
+                indexes: vec![IndexDesign {
+                    original_name: None,
+                    name: "idx_item_id".into(),
+                    columns: vec!["item_id".into()],
+                    unique: false,
+                    index_type: "BTREE".into(),
+                }],
+                foreign_keys: vec![ForeignKeyDesign {
+                    original_name: None,
+                    name: "fk_orders_item".into(),
+                    columns: vec!["item_id".into()],
+                    ref_table: "sample_items".into(),
+                    ref_columns: vec!["id".into()],
+                    on_delete: "CASCADE".into(),
+                    on_update: "RESTRICT".into(),
+                }],
+            };
+            apply_table_design(&pool, false, &test_db, None, &draft)
+                .await
+                .map_err(|e| format!("create orders: {e}"))?;
+
+            let loaded = get_table_design(&pool, &test_db, "orders")
+                .await
+                .map_err(|e| format!("get_table_design: {e}"))?;
+            if loaded.foreign_keys.len() != 1 || loaded.columns.len() != 2 {
+                return Err(format!("unexpected loaded design: {:?}", loaded));
+            }
+
+            let mut altered = loaded.clone();
+            altered.columns.push(ColumnDesign {
+                original_name: None,
+                name: "note".into(),
+                column_type: "VARCHAR(128)".into(),
+                nullable: true,
+                primary_key: false,
+                auto_increment: false,
+                default_value: None,
+                comment: "order note".into(),
+            });
+            apply_table_design(&pool, false, &test_db, Some(&loaded), &altered)
+                .await
+                .map_err(|e| format!("alter orders: {e}"))?;
+
+            // Maintenance: duplicate, rename, truncate, drop
+            table_maintenance(
+                &pool,
+                false,
+                &test_db,
+                "sample_items",
+                &TableMaintenanceAction::Duplicate {
+                    new_name: "sample_copy".into(),
+                    with_data: true,
+                },
+            )
+            .await
+            .map_err(|e| format!("duplicate: {e}"))?;
+
+            table_maintenance(
+                &pool,
+                false,
+                &test_db,
+                "sample_copy",
+                &TableMaintenanceAction::Rename {
+                    new_name: "sample_renamed".into(),
+                },
+            )
+            .await
+            .map_err(|e| format!("rename: {e}"))?;
+
+            table_maintenance(
+                &pool,
+                false,
+                &test_db,
+                "sample_renamed",
+                &TableMaintenanceAction::Truncate,
+            )
+            .await
+            .map_err(|e| format!("truncate: {e}"))?;
+
+            table_maintenance(
+                &pool,
+                false,
+                &test_db,
+                "sample_renamed",
+                &TableMaintenanceAction::DropTable,
+            )
+            .await
+            .map_err(|e| format!("drop: {e}"))?;
 
             Ok(())
         }

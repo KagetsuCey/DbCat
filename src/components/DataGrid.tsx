@@ -1,8 +1,29 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
-import { Check, ChevronLeft, ChevronRight, Copy, X } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  Check,
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Eye,
+  Loader2,
+  Plus,
+  RotateCcw,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useI18n } from "@/i18n";
-import type { CellValue, ColumnMeta, QueryResultSet } from "@/lib/ipc";
+import {
+  type CellValue,
+  type ColumnMeta,
+  type ColumnValueInput,
+  type QueryResultSet,
+  type TableMutation,
+  type TableSort,
+  formatIpcError,
+} from "@/lib/ipc";
 
 interface PaginationProps {
   page: number;
@@ -16,6 +37,18 @@ interface PaginationProps {
 interface DataGridProps {
   result: QueryResultSet;
   pagination?: PaginationProps;
+  sort?: TableSort | null;
+  onSort?: (column: string) => void;
+  editable?: boolean;
+  readOnlyConnection?: boolean;
+  primaryKeyColumns?: string[];
+  onPreviewMutations?: (mutations: TableMutation[]) => Promise<string[]>;
+  onCommitMutations?: (mutations: TableMutation[]) => Promise<void>;
+}
+
+interface CellDraft {
+  value: string;
+  isNull: boolean;
 }
 
 const DEFAULT_COL_WIDTH = 160;
@@ -38,6 +71,11 @@ function formatCellText(cell: CellValue): string {
     case "bytes":
       return cell.value;
   }
+}
+
+function cellToDraft(cell: CellValue): CellDraft {
+  if (cell.type === "null") return { value: "", isNull: true };
+  return { value: formatCellText(cell), isNull: false };
 }
 
 function formatCellCsv(cell: CellValue): string {
@@ -64,22 +102,52 @@ function isNumericCell(cell: CellValue): boolean {
   return cell.type === "int" || cell.type === "decimal" || cell.type === "float";
 }
 
-export function DataGrid({ result, pagination }: DataGridProps) {
+export function DataGrid({
+  result,
+  pagination,
+  sort,
+  onSort,
+  editable = false,
+  readOnlyConnection = false,
+  primaryKeyColumns = [],
+  onPreviewMutations,
+  onCommitMutations,
+}: DataGridProps) {
   const { t } = useI18n();
   const scrollRef = useRef<HTMLDivElement | null>(null);
   const cleanupResizeRef = useRef<(() => void) | null>(null);
 
   const [colWidths, setColWidths] = useState<number[]>([]);
-  const [selectedCell, setSelectedCell] = useState<{
+  const [selectedCell, setSelectedCell] = useState<{ rowIdx: number; colIdx: number } | null>(null);
+  const [copiedFormat, setCopiedFormat] = useState<string | null>(null);
+
+  // Editing state (existing rows indexed by rowIdx, inserted rows appended after)
+  const [editingCell, setEditingCell] = useState<{
+    isNew: boolean;
     rowIdx: number;
     colIdx: number;
+    draft: CellDraft;
   } | null>(null);
-  const [copiedFormat, setCopiedFormat] = useState<string | null>(null);
+  const [dirtyEdits, setDirtyEdits] = useState<Record<number, Record<number, CellDraft>>>({});
+  const [pendingDeletes, setPendingDeletes] = useState<Record<number, boolean>>({});
+  const [pendingInserts, setPendingInserts] = useState<Record<number, CellDraft>[]>([]);
+  const [isCommitting, setIsCommitting] = useState(false);
+  const [commitError, setCommitError] = useState<string | null>(null);
+  const [previewSqls, setPreviewSqls] = useState<string[] | null>(null);
+
+  const canEdit =
+    editable && !readOnlyConnection && primaryKeyColumns.length > 0 && Boolean(onCommitMutations);
 
   useEffect(() => {
     setColWidths(result.columns.map((c) => Math.max(120, Math.min(280, c.name.length * 10 + 70))));
     setSelectedCell(null);
-  }, [result.columns]);
+    setEditingCell(null);
+    setDirtyEdits({});
+    setPendingDeletes({});
+    setPendingInserts([]);
+    setCommitError(null);
+    setPreviewSqls(null);
+  }, [result]);
 
   useEffect(() => {
     return () => {
@@ -93,8 +161,9 @@ export function DataGrid({ result, pagination }: DataGridProps) {
     return ROW_NUM_WIDTH + sum;
   }, [colWidths]);
 
+  const totalRowCount = result.rows.length + pendingInserts.length;
   const rowVirtualizer = useVirtualizer({
-    count: result.rows.length,
+    count: totalRowCount,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_HEIGHT,
     overscan: 12,
@@ -120,10 +189,146 @@ export function DataGrid({ result, pagination }: DataGridProps) {
       window.removeEventListener("mouseup", cleanup);
       cleanupResizeRef.current = null;
     };
-
     cleanupResizeRef.current = cleanup;
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", cleanup);
+  };
+
+  const buildMutations = (): TableMutation[] => {
+    const mutations: TableMutation[] = [];
+    const pkIndices = primaryKeyColumns
+      .map((name) => result.columns.findIndex((c) => c.name === name))
+      .filter((i) => i >= 0);
+
+    const buildPkValues = (rowIdx: number): ColumnValueInput[] =>
+      pkIndices.map((ci) => {
+        const cell = result.rows[rowIdx][ci];
+        return {
+          column: result.columns[ci].name,
+          value: cell.type === "null" ? null : formatCellText(cell),
+          is_null: cell.type === "null",
+        };
+      });
+
+    for (const rowIdxStr of Object.keys(pendingDeletes)) {
+      const rowIdx = Number(rowIdxStr);
+      if (pendingDeletes[rowIdx]) {
+        mutations.push({ kind: "delete", pk: buildPkValues(rowIdx) });
+      }
+    }
+
+    for (const [rowIdxStr, colsMap] of Object.entries(dirtyEdits)) {
+      const rowIdx = Number(rowIdxStr);
+      if (pendingDeletes[rowIdx]) continue;
+      const changes: ColumnValueInput[] = Object.entries(colsMap).map(([ciStr, d]) => ({
+        column: result.columns[Number(ciStr)].name,
+        value: d.isNull ? null : d.value,
+        is_null: d.isNull,
+      }));
+      if (changes.length > 0) {
+        mutations.push({ kind: "update", pk: buildPkValues(rowIdx), changes });
+      }
+    }
+
+    for (const draftRow of pendingInserts) {
+      const values: ColumnValueInput[] = Object.entries(draftRow).map(([ciStr, d]) => ({
+        column: result.columns[Number(ciStr)].name,
+        value: d.isNull ? null : d.value,
+        is_null: d.isNull,
+      }));
+      if (values.length > 0) {
+        mutations.push({ kind: "insert", values });
+      }
+    }
+
+    return mutations;
+  };
+
+  const insertCount = pendingInserts.length;
+  const deleteCount = Object.values(pendingDeletes).filter(Boolean).length;
+  const updateCount = Object.keys(dirtyEdits).filter((k) => !pendingDeletes[Number(k)]).length;
+  const hasPending = insertCount + updateCount + deleteCount > 0;
+
+  const commitInlineEdit = () => {
+    if (!editingCell) return;
+    const { isNew, rowIdx, colIdx, draft } = editingCell;
+    if (isNew) {
+      setPendingInserts((prev) =>
+        prev.map((row, idx) => (idx === rowIdx ? { ...row, [colIdx]: draft } : row)),
+      );
+    } else {
+      const orig = cellToDraft(result.rows[rowIdx][colIdx]);
+      const same = orig.isNull === draft.isNull && (orig.isNull || orig.value === draft.value);
+      setDirtyEdits((prev) => {
+        const next = { ...prev };
+        const rowMap = { ...(next[rowIdx] ?? {}) };
+        if (same) {
+          delete rowMap[colIdx];
+        } else {
+          rowMap[colIdx] = draft;
+        }
+        if (Object.keys(rowMap).length === 0) {
+          delete next[rowIdx];
+        } else {
+          next[rowIdx] = rowMap;
+        }
+        return next;
+      });
+    }
+    setEditingCell(null);
+  };
+
+  const handleAddRow = () => {
+    // Keep untouched columns omitted so AUTO_INCREMENT / DEFAULT expressions apply server-side.
+    setPendingInserts((prev) => [...prev, {}]);
+    setTimeout(() => {
+      rowVirtualizer.scrollToIndex(result.rows.length + pendingInserts.length);
+    }, 20);
+  };
+
+  const handleDeleteSelectedRow = () => {
+    if (!selectedCell) return;
+    if (selectedCell.rowIdx >= result.rows.length) {
+      const newIdx = selectedCell.rowIdx - result.rows.length;
+      setPendingInserts((prev) => prev.filter((_, i) => i !== newIdx));
+      setSelectedCell(null);
+    } else {
+      const idx = selectedCell.rowIdx;
+      setPendingDeletes((prev) => ({ ...prev, [idx]: !prev[idx] }));
+    }
+  };
+
+  const handleDiscard = () => {
+    setDirtyEdits({});
+    setPendingDeletes({});
+    setPendingInserts([]);
+    setEditingCell(null);
+    setCommitError(null);
+  };
+
+  const handlePreview = async () => {
+    if (!onPreviewMutations) return;
+    setCommitError(null);
+    try {
+      const sqls = await onPreviewMutations(buildMutations());
+      setPreviewSqls(sqls);
+    } catch (err) {
+      setCommitError(formatIpcError(err));
+    }
+  };
+
+  const handleCommit = async () => {
+    if (!onCommitMutations) return;
+    setCommitError(null);
+    setIsCommitting(true);
+    try {
+      await onCommitMutations(buildMutations());
+      handleDiscard();
+    } catch (err) {
+      setCommitError(formatIpcError(err));
+    } finally {
+      setIsCommitting(false);
+    }
   };
 
   const flashCopied = (label: string) => {
@@ -138,7 +343,9 @@ export function DataGrid({ result, pagination }: DataGridProps) {
     if (format === "tsv") {
       const header = result.columns.map((c) => c.name).join("\t");
       const body = result.rows.map((row) =>
-        row.map((cell) => (cell.type === "null" ? "" : formatCellText(cell).replaceAll("\t", " "))).join("\t"),
+        row
+          .map((cell) => (cell.type === "null" ? "" : formatCellText(cell).replaceAll("\t", " ")))
+          .join("\t"),
       );
       text = [header, ...body].join("\n");
     } else if (format === "csv") {
@@ -164,14 +371,18 @@ export function DataGrid({ result, pagination }: DataGridProps) {
       await navigator.clipboard.writeText(text);
       flashCopied(format);
     } catch {
-      // ignore clipboard errors in restricted environments
+      // ignore clipboard errors
     }
   };
 
   const inspectedColumn: ColumnMeta | undefined =
-    selectedCell ? result.columns[selectedCell.colIdx] : undefined;
+    selectedCell && selectedCell.rowIdx < result.rows.length
+      ? result.columns[selectedCell.colIdx]
+      : undefined;
   const inspectedCell: CellValue | undefined =
-    selectedCell ? result.rows[selectedCell.rowIdx]?.[selectedCell.colIdx] : undefined;
+    selectedCell && selectedCell.rowIdx < result.rows.length
+      ? result.rows[selectedCell.rowIdx]?.[selectedCell.colIdx]
+      : undefined;
 
   if (result.columns.length === 0) {
     return (
@@ -197,21 +408,21 @@ export function DataGrid({ result, pagination }: DataGridProps) {
     <div className="flex h-full min-h-0 flex-col">
       {/* Grid toolbar */}
       <div
-        className="flex h-9 shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 text-xs"
+        className="flex min-h-9 shrink-0 flex-wrap items-center justify-between gap-2 border-b px-3 py-1 text-xs"
         style={{
           backgroundColor: "var(--bg-surface)",
           borderColor: "var(--border-subtle)",
           color: "var(--text-secondary)",
         }}
       >
-        <div className="flex items-center gap-3 font-mono">
+        <div className="flex items-center gap-2.5 font-mono">
           <span>{t("grid.rows", { count: result.rows.length })}</span>
           <span style={{ color: "var(--text-muted)" }}>
             {t("grid.duration", { ms: result.duration_ms })}
           </span>
           {result.truncated && (
             <span
-              className="rounded px-1.5 py-0.5 text-[11px] font-medium"
+              className="rounded px-1.5 py-0.5 font-sans text-[11px] font-medium"
               style={{
                 backgroundColor: "rgba(245, 158, 11, 0.16)",
                 color: "var(--warning)",
@@ -220,9 +431,53 @@ export function DataGrid({ result, pagination }: DataGridProps) {
               {t("grid.truncated")}
             </span>
           )}
+          {editable && !canEdit && (
+            <span
+              className="rounded px-1.5 py-0.5 font-sans text-[11px]"
+              style={{
+                backgroundColor: "var(--bg-elevated)",
+                color: "var(--text-muted)",
+              }}
+            >
+              {readOnlyConnection ? t("grid.readOnlyHint") : t("grid.noPkHint")}
+            </span>
+          )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {canEdit && (
+            <>
+              <button
+                type="button"
+                onClick={handleAddRow}
+                className="flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[11px]"
+                style={{
+                  borderColor: "var(--border-subtle)",
+                  backgroundColor: "var(--bg-elevated)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <Plus className="h-3 w-3" />
+                {t("grid.addRow")}
+              </button>
+              <button
+                type="button"
+                disabled={!selectedCell}
+                onClick={handleDeleteSelectedRow}
+                className="flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[11px] disabled:opacity-40"
+                style={{
+                  borderColor: "var(--border-subtle)",
+                  backgroundColor: "var(--bg-elevated)",
+                  color: "var(--danger)",
+                }}
+              >
+                <Trash2 className="h-3 w-3" />
+                {t("grid.deleteRow")}
+              </button>
+              <span className="h-4 w-px" style={{ backgroundColor: "var(--border-strong)" }} />
+            </>
+          )}
+
           {(["tsv", "csv", "json"] as const).map((fmt) => (
             <button
               key={fmt}
@@ -254,6 +509,85 @@ export function DataGrid({ result, pagination }: DataGridProps) {
         </div>
       </div>
 
+      {/* Pending changes bar */}
+      {hasPending && (
+        <div
+          className="flex flex-wrap items-center justify-between gap-2 border-b px-3 py-1.5 text-xs"
+          style={{
+            backgroundColor: "rgba(245, 158, 11, 0.1)",
+            borderColor: "var(--warning)",
+          }}
+        >
+          <span className="font-medium" style={{ color: "var(--warning)" }}>
+            {t("grid.pendingChanges", {
+              inserts: insertCount,
+              updates: updateCount,
+              deletes: deleteCount,
+            })}
+          </span>
+          <div className="flex items-center gap-1.5">
+            {onPreviewMutations && (
+              <button
+                type="button"
+                onClick={() => {
+                  void handlePreview();
+                }}
+                className="flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[11px]"
+                style={{
+                  borderColor: "var(--border-strong)",
+                  backgroundColor: "var(--bg-surface)",
+                  color: "var(--text-primary)",
+                }}
+              >
+                <Eye className="h-3 w-3" />
+                {t("grid.previewSql")}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={handleDiscard}
+              className="flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[11px]"
+              style={{
+                borderColor: "var(--border-strong)",
+                backgroundColor: "var(--bg-surface)",
+                color: "var(--text-secondary)",
+              }}
+            >
+              <RotateCcw className="h-3 w-3" />
+              {t("grid.discard")}
+            </button>
+            <button
+              type="button"
+              disabled={isCommitting}
+              onClick={() => {
+                void handleCommit();
+              }}
+              className="flex cursor-pointer items-center gap-1 rounded px-2.5 py-0.5 text-[11px] font-medium disabled:opacity-50"
+              style={{
+                backgroundColor: "var(--success)",
+                color: "#052e16",
+              }}
+            >
+              {isCommitting && <Loader2 className="h-3 w-3 animate-spin" />}
+              {isCommitting ? t("grid.committing") : t("grid.commit")}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {commitError && (
+        <div
+          className="border-b px-3 py-1.5 font-mono text-xs break-all"
+          style={{
+            borderColor: "var(--danger)",
+            backgroundColor: "rgba(239, 68, 68, 0.1)",
+            color: "var(--danger)",
+          }}
+        >
+          {commitError}
+        </div>
+      )}
+
       {/* Main grid + optional Cell Inspector */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <div
@@ -282,22 +616,37 @@ export function DataGrid({ result, pagination }: DataGridProps) {
               </div>
               {result.columns.map((col, idx) => {
                 const width = colWidths[idx] ?? DEFAULT_COL_WIDTH;
+                const isSorted = sort?.column === col.name;
                 return (
                   <div
                     key={`${col.name}-${idx}`}
-                    className="relative flex shrink-0 flex-col justify-center border-r px-2.5 py-1.5"
+                    onClick={() => onSort?.(col.name)}
+                    className={`relative flex shrink-0 flex-col justify-center border-r px-2.5 py-1.5 ${
+                      onSort ? "cursor-pointer hover:bg-white/5" : ""
+                    }`}
                     style={{
                       width,
                       borderColor: "var(--border-subtle)",
                     }}
                   >
-                    <span
-                      className="truncate font-semibold"
-                      style={{ color: "var(--text-primary)" }}
-                      title={col.name}
-                    >
-                      {col.name}
-                    </span>
+                    <div className="flex items-center gap-1">
+                      <span
+                        className="truncate font-semibold"
+                        style={{ color: "var(--text-primary)" }}
+                        title={col.name}
+                      >
+                        {col.name}
+                      </span>
+                      {isSorted &&
+                        (sort.direction === "asc" ? (
+                          <ArrowUp className="h-3 w-3 shrink-0" style={{ color: "var(--accent)" }} />
+                        ) : (
+                          <ArrowDown
+                            className="h-3 w-3 shrink-0"
+                            style={{ color: "var(--accent)" }}
+                          />
+                        ))}
+                    </div>
                     <span
                       className="truncate text-[10px] font-normal"
                       style={{ color: "var(--text-muted)" }}
@@ -306,6 +655,7 @@ export function DataGrid({ result, pagination }: DataGridProps) {
                     </span>
                     <div
                       onMouseDown={(e) => startColumnResize(idx, e)}
+                      onClick={(e) => e.stopPropagation()}
                       className="absolute top-0 right-0 h-full w-1.5 cursor-col-resize hover:bg-sky-400/50"
                     />
                   </div>
@@ -314,8 +664,11 @@ export function DataGrid({ result, pagination }: DataGridProps) {
             </div>
 
             {/* Virtual rows */}
-            {result.rows.length === 0 ? (
-              <div className="p-6 text-center font-sans text-xs" style={{ color: "var(--text-muted)" }}>
+            {totalRowCount === 0 ? (
+              <div
+                className="p-6 text-center font-sans text-xs"
+                style={{ color: "var(--text-muted)" }}
+              >
                 {t("grid.noRows")}
               </div>
             ) : (
@@ -324,7 +677,9 @@ export function DataGrid({ result, pagination }: DataGridProps) {
                 style={{ height: rowVirtualizer.getTotalSize(), width: "100%" }}
               >
                 {rowVirtualizer.getVirtualItems().map((vRow) => {
-                  const row = result.rows[vRow.index];
+                  const isNewRow = vRow.index >= result.rows.length;
+                  const newRowIdx = vRow.index - result.rows.length;
+                  const isDeleted = !isNewRow && Boolean(pendingDeletes[vRow.index]);
                   const isEven = vRow.index % 2 === 0;
                   return (
                     <div
@@ -335,7 +690,14 @@ export function DataGrid({ result, pagination }: DataGridProps) {
                         height: ROW_HEIGHT,
                         transform: `translateY(${vRow.start}px)`,
                         borderColor: "var(--border-subtle)",
-                        backgroundColor: isEven ? "transparent" : "rgba(128, 128, 148, 0.04)",
+                        backgroundColor: isDeleted
+                          ? "rgba(239, 68, 68, 0.14)"
+                          : isNewRow
+                            ? "rgba(34, 197, 94, 0.1)"
+                            : isEven
+                              ? "transparent"
+                              : "rgba(128, 128, 148, 0.04)",
+                        textDecoration: isDeleted ? "line-through" : "none",
                       }}
                     >
                       <div
@@ -343,39 +705,159 @@ export function DataGrid({ result, pagination }: DataGridProps) {
                         style={{
                           width: ROW_NUM_WIDTH,
                           borderColor: "var(--border-subtle)",
-                          color: "var(--text-muted)",
+                          color: isNewRow ? "var(--success)" : "var(--text-muted)",
                         }}
                       >
-                        {(pagination ? (pagination.page - 1) * pagination.pageSize : 0) +
-                          vRow.index +
-                          1}
+                        {isNewRow
+                          ? "+"
+                          : (pagination ? (pagination.page - 1) * pagination.pageSize : 0) +
+                            vRow.index +
+                            1}
                       </div>
                       {result.columns.map((_, colIdx) => {
-                        const cell = row[colIdx] ?? { type: "null" as const };
+                        const width = colWidths[colIdx] ?? DEFAULT_COL_WIDTH;
                         const isSelected =
                           selectedCell?.rowIdx === vRow.index && selectedCell?.colIdx === colIdx;
-                        const width = colWidths[colIdx] ?? DEFAULT_COL_WIDTH;
+                        const isEditing =
+                          editingCell !== null &&
+                          editingCell.isNew === isNewRow &&
+                          editingCell.rowIdx === (isNewRow ? newRowIdx : vRow.index) &&
+                          editingCell.colIdx === colIdx;
+
+                        let displayText = "";
+                        let isNull = false;
+                        let isDefaultPlaceholder = false;
+                        let isDirty = false;
+                        let alignRight = false;
+
+                        if (isNewRow) {
+                          const d = pendingInserts[newRowIdx]?.[colIdx];
+                          if (!d) {
+                            isDefaultPlaceholder = true;
+                            displayText = t("grid.defaultPlaceholder");
+                          } else {
+                            isNull = d.isNull;
+                            displayText = isNull ? "NULL" : d.value;
+                          }
+                        } else {
+                          const dirty = dirtyEdits[vRow.index]?.[colIdx];
+                          const origCell = result.rows[vRow.index][colIdx] ?? {
+                            type: "null" as const,
+                          };
+                          if (dirty) {
+                            isDirty = true;
+                            isNull = dirty.isNull;
+                            displayText = isNull ? "NULL" : dirty.value;
+                          } else {
+                            isNull = origCell.type === "null";
+                            displayText = formatCellText(origCell);
+                            alignRight = isNumericCell(origCell);
+                          }
+                        }
+
+                        if (isEditing && editingCell) {
+                          return (
+                            <div
+                              key={colIdx}
+                              className="flex shrink-0 items-center gap-1 border-r px-1"
+                              style={{
+                                width,
+                                borderColor: "var(--accent)",
+                                backgroundColor: "var(--bg-surface)",
+                              }}
+                            >
+                              <input
+                                type="text"
+                                autoFocus
+                                disabled={editingCell.draft.isNull}
+                                value={editingCell.draft.value}
+                                onChange={(e) =>
+                                  setEditingCell({
+                                    ...editingCell,
+                                    draft: { value: e.target.value, isNull: false },
+                                  })
+                                }
+                                onKeyDown={(e) => {
+                                  if (e.key === "Enter") {
+                                    e.preventDefault();
+                                    commitInlineEdit();
+                                  } else if (e.key === "Escape") {
+                                    e.preventDefault();
+                                    setEditingCell(null);
+                                  }
+                                }}
+                                onBlur={commitInlineEdit}
+                                className="min-w-0 flex-1 bg-transparent text-xs outline-none disabled:opacity-40"
+                                style={{ color: "var(--text-primary)" }}
+                              />
+                              <button
+                                type="button"
+                                onMouseDown={(e) => {
+                                  e.preventDefault();
+                                  setEditingCell({
+                                    ...editingCell,
+                                    draft: {
+                                      value: editingCell.draft.value,
+                                      isNull: !editingCell.draft.isNull,
+                                    },
+                                  });
+                                }}
+                                className="shrink-0 cursor-pointer rounded px-1 text-[10px]"
+                                style={{
+                                  backgroundColor: editingCell.draft.isNull
+                                    ? "var(--accent)"
+                                    : "var(--bg-elevated)",
+                                  color: editingCell.draft.isNull ? "#0b1220" : "var(--text-muted)",
+                                }}
+                              >
+                                {t("grid.setNull")}
+                              </button>
+                            </div>
+                          );
+                        }
+
                         return (
                           <div
                             key={colIdx}
                             onClick={() => setSelectedCell({ rowIdx: vRow.index, colIdx })}
+                            onDoubleClick={() => {
+                              if (!canEdit || isDeleted) return;
+                              const draft = isNewRow
+                                ? (pendingInserts[newRowIdx]?.[colIdx] ?? {
+                                    value: "",
+                                    isNull: false,
+                                  })
+                                : (dirtyEdits[vRow.index]?.[colIdx] ??
+                                  cellToDraft(
+                                    result.rows[vRow.index][colIdx] ?? { type: "null" as const },
+                                  ));
+                              setEditingCell({
+                                isNew: isNewRow,
+                                rowIdx: isNewRow ? newRowIdx : vRow.index,
+                                colIdx,
+                                draft: { ...draft },
+                              });
+                            }}
                             className={`flex shrink-0 cursor-pointer items-center truncate border-r px-2.5 ${
-                              isNumericCell(cell) ? "justify-end" : "justify-start"
+                              alignRight ? "justify-end" : "justify-start"
                             }`}
                             style={{
                               width,
                               borderColor: "var(--border-subtle)",
-                              backgroundColor: isSelected ? "var(--accent-soft)" : undefined,
-                              color:
-                                cell.type === "null"
-                                  ? "var(--text-muted)"
-                                  : isNumericCell(cell)
-                                    ? "var(--accent)"
-                                    : "var(--text-primary)",
-                              fontStyle: cell.type === "null" ? "italic" : "normal",
+                              backgroundColor: isDirty
+                                ? "rgba(245, 158, 11, 0.18)"
+                                : isSelected
+                                  ? "var(--accent-soft)"
+                                  : undefined,
+                              color: isNull || isDefaultPlaceholder
+                                ? "var(--text-muted)"
+                                : alignRight
+                                  ? "var(--accent)"
+                                  : "var(--text-primary)",
+                              fontStyle: isNull || isDefaultPlaceholder ? "italic" : "normal",
                             }}
                           >
-                            <span className="truncate">{formatCellText(cell)}</span>
+                            <span className="truncate">{displayText}</span>
                           </div>
                         );
                       })}
@@ -513,6 +995,57 @@ export function DataGrid({ result, pagination }: DataGridProps) {
               {t("table.next")}
               <ChevronRight className="h-3.5 w-3.5" />
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Preview SQL Modal */}
+      {previewSqls && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setPreviewSqls(null);
+          }}
+        >
+          <div
+            className="flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border shadow-2xl"
+            style={{
+              backgroundColor: "var(--bg-surface)",
+              borderColor: "var(--border-strong)",
+            }}
+          >
+            <div
+              className="flex items-center justify-between border-b px-4 py-3"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <h3 className="text-sm font-semibold">{t("grid.previewTitle")}</h3>
+              <button
+                type="button"
+                onClick={() => setPreviewSqls(null)}
+                className="flex h-6 w-6 cursor-pointer items-center justify-center rounded opacity-70 hover:opacity-100"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <pre className="flex-1 overflow-auto p-4 font-mono text-xs leading-6 whitespace-pre-wrap select-text">
+              {previewSqls.join("\n")}
+            </pre>
+            <div
+              className="flex justify-end border-t px-4 py-2.5"
+              style={{
+                borderColor: "var(--border-subtle)",
+                backgroundColor: "var(--bg-elevated)",
+              }}
+            >
+              <button
+                type="button"
+                onClick={() => setPreviewSqls(null)}
+                className="cursor-pointer rounded border px-3 py-1 text-xs"
+                style={{ borderColor: "var(--border-strong)" }}
+              >
+                {t("grid.closePreview")}
+              </button>
+            </div>
           </div>
         </div>
       )}

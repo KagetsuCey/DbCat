@@ -8,7 +8,12 @@ import {
   type QueryExecutionResponse,
   type QueryHistoryItem,
   type RuntimeInfo,
+  type TableDesignDraft,
+  type TableFilter,
+  type TableMaintenanceAction,
   type TablePageResponse,
+  type TableSort,
+  applyTableDesign,
   browseTable,
   cancelQuery,
   clearQueryHistory,
@@ -20,6 +25,7 @@ import {
   getRuntimeInfo,
   getSettings,
   getTableDdl,
+  getTableDesign,
   listConnections,
   listDatabaseObjects,
   listDatabases,
@@ -27,6 +33,7 @@ import {
   listTableColumns,
   listTableIndexes,
   setSetting,
+  tableMaintenance,
 } from "@/lib/ipc";
 
 export type ThemeMode = "dark" | "light";
@@ -61,12 +68,29 @@ export interface TableTab {
   table: string;
   page: number;
   pageSize: number;
+  filters: TableFilter[];
+  sort: TableSort | null;
   isLoading: boolean;
   pageData?: TablePageResponse;
   error?: string;
 }
 
-export type WorkbenchTab = WelcomeTab | QueryTab | TableTab;
+export interface DesignerTab {
+  id: string;
+  type: "designer";
+  mode: "create" | "alter";
+  connectionId: string;
+  database: string;
+  tableName?: string;
+  original: TableDesignDraft | null;
+  draft: TableDesignDraft;
+  isLoading: boolean;
+  isSaving: boolean;
+  error?: string;
+  savedNotice?: boolean;
+}
+
+export type WorkbenchTab = WelcomeTab | QueryTab | TableTab | DesignerTab;
 
 export interface LogEntry {
   id: string;
@@ -111,6 +135,30 @@ function applyLocaleAttr(locale: Locale) {
   if (typeof document !== "undefined") {
     document.documentElement.lang = locale;
   }
+}
+
+function createEmptyTableDraft(): TableDesignDraft {
+  return {
+    name: "new_table",
+    engine: "InnoDB",
+    charset: "utf8mb4",
+    collation: "utf8mb4_unicode_ci",
+    comment: "",
+    columns: [
+      {
+        original_name: null,
+        name: "id",
+        column_type: "BIGINT",
+        nullable: false,
+        primary_key: true,
+        auto_increment: true,
+        default_value: null,
+        comment: "",
+      },
+    ],
+    indexes: [],
+    foreign_keys: [],
+  };
 }
 
 const initialLocale = detectDefaultLocale();
@@ -170,7 +218,26 @@ interface WorkbenchState {
     titleOverride?: string;
   }) => void;
   openTableTab: (connectionId: string, database: string, table: string) => Promise<void>;
-  loadTablePage: (tabId: string, page?: number, pageSize?: number) => Promise<void>;
+  loadTablePage: (
+    tabId: string,
+    page?: number,
+    pageSize?: number,
+    filtersOverride?: TableFilter[],
+    sortOverride?: TableSort | null,
+  ) => Promise<void>;
+  setTableFilters: (tabId: string, filters: TableFilter[]) => Promise<void>;
+  toggleTableSort: (tabId: string, column: string) => Promise<void>;
+  openCreateTableTab: (connectionId: string, database: string) => void;
+  openDesignTableTab: (connectionId: string, database: string, table: string) => Promise<void>;
+  updateDesignerDraft: (tabId: string, draft: TableDesignDraft) => void;
+  saveDesignerTab: (tabId: string) => Promise<void>;
+  runTableMaintenanceAction: (
+    connectionId: string,
+    database: string,
+    table: string,
+    action: TableMaintenanceAction,
+  ) => Promise<boolean>;
+
   openDdlTab: (connectionId: string, database: string, table: string) => Promise<void>;
   closeTab: (id: string) => void;
   setActiveTab: (id: string) => void;
@@ -495,25 +562,37 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       table,
       page: 1,
       pageSize: 200,
+      filters: [],
+      sort: null,
       isLoading: true,
     };
     set((state) => ({
       tabs: [...state.tabs, newTab],
       activeTabId: id,
     }));
-    await get().loadTablePage(id, 1, 200);
+    await get().loadTablePage(id, 1, 200, [], null);
   },
 
-  loadTablePage: async (tabId, page, pageSize) => {
+  loadTablePage: async (tabId, page, pageSize, filtersOverride, sortOverride) => {
     const current = get().tabs.find((t): t is TableTab => t.id === tabId && t.type === "table");
     if (!current) return;
     const nextPage = page ?? current.page;
     const nextSize = pageSize ?? current.pageSize;
+    const nextFilters = filtersOverride !== undefined ? filtersOverride : current.filters;
+    const nextSort = sortOverride !== undefined ? sortOverride : current.sort;
 
     set((state) => ({
       tabs: state.tabs.map((t) =>
         t.id === tabId && t.type === "table"
-          ? { ...t, page: nextPage, pageSize: nextSize, isLoading: true, error: undefined }
+          ? {
+              ...t,
+              page: nextPage,
+              pageSize: nextSize,
+              filters: nextFilters,
+              sort: nextSort,
+              isLoading: true,
+              error: undefined,
+            }
           : t,
       ),
     }));
@@ -525,6 +604,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         current.table,
         nextPage,
         nextSize,
+        nextFilters,
+        nextSort,
       );
       set((state) => ({
         tabs: state.tabs.map((t) =>
@@ -541,6 +622,217 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         ),
       }));
       get().addLogKey("error", "logs.actionFailed", { error: msg });
+    }
+  },
+
+  setTableFilters: async (tabId, filters) => {
+    await get().loadTablePage(tabId, 1, undefined, filters, undefined);
+  },
+
+  toggleTableSort: async (tabId, column) => {
+    const current = get().tabs.find((t): t is TableTab => t.id === tabId && t.type === "table");
+    if (!current) return;
+    let nextSort: TableSort | null;
+    if (!current.sort || current.sort.column !== column) {
+      nextSort = { column, direction: "asc" };
+    } else if (current.sort.direction === "asc") {
+      nextSort = { column, direction: "desc" };
+    } else {
+      nextSort = null;
+    }
+    await get().loadTablePage(tabId, 1, undefined, undefined, nextSort);
+  },
+
+  openCreateTableTab: (connectionId, database) => {
+    const id = `designer-create-${connectionId}-${database}-${Date.now()}`;
+    const draft = createEmptyTableDraft();
+    const newTab: DesignerTab = {
+      id,
+      type: "designer",
+      mode: "create",
+      connectionId,
+      database,
+      original: null,
+      draft,
+      isLoading: false,
+      isSaving: false,
+    };
+    set((state) => ({
+      tabs: [...state.tabs, newTab],
+      activeTabId: id,
+    }));
+  },
+
+  openDesignTableTab: async (connectionId, database, table) => {
+    const existing = get().tabs.find(
+      (t): t is DesignerTab =>
+        t.type === "designer" &&
+        t.mode === "alter" &&
+        t.connectionId === connectionId &&
+        t.database === database &&
+        t.tableName === table,
+    );
+    if (existing) {
+      set({ activeTabId: existing.id });
+      return;
+    }
+
+    const id = `designer-alter-${connectionId}-${database}-${table}`;
+    const placeholder = createEmptyTableDraft();
+    placeholder.name = table;
+    const newTab: DesignerTab = {
+      id,
+      type: "designer",
+      mode: "alter",
+      connectionId,
+      database,
+      tableName: table,
+      original: null,
+      draft: placeholder,
+      isLoading: true,
+      isSaving: false,
+    };
+    set((state) => ({
+      tabs: [...state.tabs, newTab],
+      activeTabId: id,
+    }));
+
+    try {
+      const design = await getTableDesign(connectionId, database, table);
+      set((state) => ({
+        tabs: state.tabs.map((t) =>
+          t.id === id && t.type === "designer"
+            ? {
+                ...t,
+                original: structuredClone(design),
+                draft: structuredClone(design),
+                isLoading: false,
+              }
+            : t,
+        ),
+      }));
+    } catch (err) {
+      const msg = formatIpcError(err);
+      set((state) => ({
+        tabs: state.tabs.map((t) =>
+          t.id === id && t.type === "designer" ? { ...t, isLoading: false, error: msg } : t,
+        ),
+      }));
+      get().addLogKey("error", "logs.actionFailed", { error: msg });
+    }
+  },
+
+  updateDesignerDraft: (tabId, draft) => {
+    set((state) => ({
+      tabs: state.tabs.map((t) =>
+        t.id === tabId && t.type === "designer"
+          ? { ...t, draft, error: undefined, savedNotice: false }
+          : t,
+      ),
+    }));
+  },
+
+  saveDesignerTab: async (tabId) => {
+    const tab = get().tabs.find((t): t is DesignerTab => t.id === tabId && t.type === "designer");
+    if (!tab || tab.isSaving) return;
+
+    set((state) => ({
+      tabs: state.tabs.map((t) =>
+        t.id === tabId && t.type === "designer"
+          ? { ...t, isSaving: true, error: undefined, savedNotice: false }
+          : t,
+      ),
+    }));
+
+    try {
+      const executed = await applyTableDesign(
+        tab.connectionId,
+        tab.database,
+        tab.original,
+        tab.draft,
+      );
+      await get().loadDatabaseObjects(tab.connectionId, tab.database);
+      const nextName = tab.draft.name.trim();
+      const refreshed = await getTableDesign(tab.connectionId, tab.database, nextName);
+      set((state) => ({
+        tabs: state.tabs.map((t) =>
+          t.id === tabId && t.type === "designer"
+            ? {
+                ...t,
+                mode: "alter",
+                tableName: nextName,
+                original: structuredClone(refreshed),
+                draft: structuredClone(refreshed),
+                isSaving: false,
+                savedNotice: true,
+              }
+            : t,
+        ),
+      }));
+      void get().loadTableSchema(tab.connectionId, tab.database, nextName);
+      get().addLogKey("info", "logs.schemaUpdated", {
+        table: nextName,
+        count: executed.length,
+      });
+    } catch (err) {
+      const msg = formatIpcError(err);
+      set((state) => ({
+        tabs: state.tabs.map((t) =>
+          t.id === tabId && t.type === "designer" ? { ...t, isSaving: false, error: msg } : t,
+        ),
+      }));
+      get().addLogKey("error", "logs.actionFailed", { error: msg });
+    }
+  },
+
+  runTableMaintenanceAction: async (connectionId, database, table, action) => {
+    try {
+      await tableMaintenance(connectionId, database, table, action);
+      await get().loadDatabaseObjects(connectionId, database);
+
+      if (action.kind === "drop_table" || action.kind === "drop_view" || action.kind === "rename") {
+        set((state) => {
+          const nextTabs = state.tabs.filter(
+            (t) =>
+              !(
+                (t.type === "table" &&
+                  t.connectionId === connectionId &&
+                  t.database === database &&
+                  t.table === table) ||
+                (t.type === "designer" &&
+                  t.mode === "alter" &&
+                  t.connectionId === connectionId &&
+                  t.database === database &&
+                  t.tableName === table)
+              ),
+          );
+          const finalTabs: WorkbenchTab[] =
+            nextTabs.length > 0 ? nextTabs : [{ id: "welcome", type: "welcome" }];
+          const activeStillExists = finalTabs.some((t) => t.id === state.activeTabId);
+          return {
+            tabs: finalTabs,
+            activeTabId: activeStillExists ? state.activeTabId : finalTabs[0].id,
+          };
+        });
+      } else if (action.kind === "truncate") {
+        const openTab = get().tabs.find(
+          (t): t is TableTab =>
+            t.type === "table" &&
+            t.connectionId === connectionId &&
+            t.database === database &&
+            t.table === table,
+        );
+        if (openTab) {
+          void get().loadTablePage(openTab.id, 1);
+        }
+      }
+
+      get().addLogKey("info", "logs.maintenanceDone", { table });
+      return true;
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+      set({ bottomPanelOpen: true, bottomPanelTab: "logs" });
+      return false;
     }
   },
 

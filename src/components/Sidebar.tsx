@@ -18,8 +18,16 @@ import {
   Trash2,
   Unplug,
 } from "lucide-react";
+import { ActionDialog, ContextMenu, type ContextMenuItem } from "@/components/ContextMenu";
 import { useI18n } from "@/i18n";
 import { dbCacheKey, tableCacheKey, useWorkbenchStore } from "@/store/workbench";
+
+type PendingDialog =
+  | { kind: "rename"; connId: string; db: string; table: string }
+  | { kind: "duplicate"; connId: string; db: string; table: string }
+  | { kind: "truncate"; connId: string; db: string; table: string }
+  | { kind: "drop_table"; connId: string; db: string; table: string }
+  | { kind: "drop_view"; connId: string; db: string; table: string };
 
 export function Sidebar() {
   const { t } = useI18n();
@@ -43,11 +51,18 @@ export function Sidebar() {
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
   const openTableTab = useWorkbenchStore((s) => s.openTableTab);
   const openDdlTab = useWorkbenchStore((s) => s.openDdlTab);
+  const openCreateTableTab = useWorkbenchStore((s) => s.openCreateTableTab);
+  const openDesignTableTab = useWorkbenchStore((s) => s.openDesignTableTab);
+  const runTableMaintenanceAction = useWorkbenchStore((s) => s.runTableMaintenanceAction);
 
   const [filter, setFilter] = useState("");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [loadingNodes, setLoadingNodes] = useState<Record<string, boolean>>({});
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(
+    null,
+  );
+  const [pendingDialog, setPendingDialog] = useState<PendingDialog | null>(null);
   const cleanupResizeRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -140,6 +155,115 @@ export function Sidebar() {
         await loadTableSchema(connId, db, table);
       });
     }
+  };
+
+  const openDbContextMenu = (e: React.MouseEvent, connId: string, db: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const dbNodeKey = `db:${dbCacheKey(connId, db)}`;
+    setCtxMenu({
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        {
+          label: t("sidebar.ctxNewTable"),
+          onClick: () => openCreateTableTab(connId, db),
+        },
+        {
+          label: t("sidebar.actionNewQuery"),
+          onClick: () => openQueryTab({ connectionId: connId, database: db }),
+        },
+        {
+          label: t("sidebar.actionRefresh"),
+          dividerBefore: true,
+          onClick: () => {
+            void withLoading(dbNodeKey, async () => {
+              await loadDatabaseObjects(connId, db);
+            });
+          },
+        },
+      ],
+    });
+  };
+
+  const openTableContextMenu = (
+    e: React.MouseEvent,
+    connId: string,
+    db: string,
+    table: string,
+    isView: boolean,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const items: ContextMenuItem[] = [
+      {
+        label: t("sidebar.ctxOpenData"),
+        onClick: () => {
+          void openTableTab(connId, db, table);
+        },
+      },
+      ...(!isView
+        ? [
+            {
+              label: t("sidebar.ctxDesignTable"),
+              onClick: () => {
+                void openDesignTableTab(connId, db, table);
+              },
+            },
+          ]
+        : []),
+      {
+        label: t("sidebar.actionShowDdl"),
+        onClick: () => {
+          void openDdlTab(connId, db, table);
+        },
+      },
+      {
+        label: t("sidebar.actionNewQuery"),
+        onClick: () => {
+          const escaped = table.replaceAll("`", "``");
+          openQueryTab({
+            connectionId: connId,
+            database: db,
+            initialSql: `SELECT * FROM \`${escaped}\` LIMIT 100;\n`,
+          });
+        },
+      },
+    ];
+
+    if (!isView) {
+      items.push(
+        {
+          label: t("sidebar.ctxDuplicate"),
+          dividerBefore: true,
+          onClick: () => setPendingDialog({ kind: "duplicate", connId, db, table }),
+        },
+        {
+          label: t("sidebar.ctxRename"),
+          onClick: () => setPendingDialog({ kind: "rename", connId, db, table }),
+        },
+        {
+          label: t("sidebar.ctxTruncate"),
+          danger: true,
+          dividerBefore: true,
+          onClick: () => setPendingDialog({ kind: "truncate", connId, db, table }),
+        },
+        {
+          label: t("sidebar.ctxDropTable"),
+          danger: true,
+          onClick: () => setPendingDialog({ kind: "drop_table", connId, db, table }),
+        },
+      );
+    } else {
+      items.push({
+        label: t("sidebar.ctxDropView"),
+        danger: true,
+        dividerBefore: true,
+        onClick: () => setPendingDialog({ kind: "drop_view", connId, db, table }),
+      });
+    }
+
+    setCtxMenu({ x: e.clientX, y: e.clientY, items });
   };
 
   const iconBtnClass =
@@ -338,7 +462,10 @@ export function Sidebar() {
 
                   {/* Databases */}
                   {isConnOpen && (
-                    <ul className="ml-4 space-y-0.5 border-l pl-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                    <ul
+                      className="ml-4 space-y-0.5 border-l pl-1.5"
+                      style={{ borderColor: "var(--border-subtle)" }}
+                    >
                       {dbs.map((db) => {
                         const dKey = dbCacheKey(conn.id, db);
                         const dbNodeKey = `db:${dKey}`;
@@ -359,6 +486,7 @@ export function Sidebar() {
                               onClick={() => {
                                 void handleToggleDb(conn.id, db);
                               }}
+                              onContextMenu={(e) => openDbContextMenu(e, conn.id, db)}
                             >
                               {isDbLoading ? (
                                 <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
@@ -377,6 +505,14 @@ export function Sidebar() {
                                 className="ml-auto hidden items-center gap-0.5 group-hover:flex"
                                 onClick={(e) => e.stopPropagation()}
                               >
+                                <button
+                                  type="button"
+                                  title={t("sidebar.ctxNewTable")}
+                                  onClick={() => openCreateTableTab(conn.id, db)}
+                                  className={iconBtnClass}
+                                >
+                                  <Plus className="h-3 w-3" />
+                                </button>
                                 <button
                                   type="button"
                                   title={t("sidebar.actionNewQuery")}
@@ -403,12 +539,16 @@ export function Sidebar() {
                             </div>
 
                             {isDbOpen && objs && (
-                              <div className="ml-3.5 space-y-0.5 border-l pl-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                              <div
+                                className="ml-3.5 space-y-0.5 border-l pl-1.5"
+                                style={{ borderColor: "var(--border-subtle)" }}
+                              >
                                 {/* Tables Folder */}
                                 <div
                                   className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
                                   style={{ color: "var(--text-secondary)" }}
                                   onClick={() => toggleNode(tablesFolderKey)}
+                                  onContextMenu={(e) => openDbContextMenu(e, conn.id, db)}
                                 >
                                   {isTablesOpen ? (
                                     <ChevronDown className="h-3 w-3 opacity-60" />
@@ -417,14 +557,20 @@ export function Sidebar() {
                                   )}
                                   <Folder className="h-3.5 w-3.5 opacity-70" />
                                   <span>{t("sidebar.tables")}</span>
-                                  <span className="ml-auto font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                  <span
+                                    className="ml-auto font-mono text-[10px]"
+                                    style={{ color: "var(--text-muted)" }}
+                                  >
                                     {objs.tables.length}
                                   </span>
                                 </div>
                                 {isTablesOpen && (
                                   <ul className="ml-3 space-y-0.5">
                                     {objs.tables.length === 0 ? (
-                                      <li className="px-2 py-0.5 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                                      <li
+                                        className="px-2 py-0.5 text-[11px]"
+                                        style={{ color: "var(--text-muted)" }}
+                                      >
                                         {t("sidebar.none")}
                                       </li>
                                     ) : (
@@ -442,6 +588,9 @@ export function Sidebar() {
                                               onClick={() => {
                                                 void openTableTab(conn.id, db, tbl.name);
                                               }}
+                                              onContextMenu={(e) =>
+                                                openTableContextMenu(e, conn.id, db, tbl.name, false)
+                                              }
                                             >
                                               <button
                                                 type="button"
@@ -477,17 +626,29 @@ export function Sidebar() {
                                               <div className="ml-5 space-y-0.5 py-0.5 font-mono text-[11px]">
                                                 {cols && cols.length > 0 && (
                                                   <>
-                                                    <div className="flex items-center gap-1 px-1 pt-0.5 font-sans text-[10px] uppercase" style={{ color: "var(--text-muted)" }}>
+                                                    <div
+                                                      className="flex items-center gap-1 px-1 pt-0.5 font-sans text-[10px] uppercase"
+                                                      style={{ color: "var(--text-muted)" }}
+                                                    >
                                                       <Columns3 className="h-3 w-3" />
                                                       {t("sidebar.columns")}
                                                     </div>
                                                     {cols.map((col) => (
-                                                      <div key={col.name} className="flex items-center gap-1.5 px-1.5 py-0.5">
+                                                      <div
+                                                        key={col.name}
+                                                        className="flex items-center gap-1.5 px-1.5 py-0.5"
+                                                      >
                                                         {col.column_key === "PRI" && (
-                                                          <KeyRound className="h-3 w-3 shrink-0" style={{ color: "var(--warning)" }} />
+                                                          <KeyRound
+                                                            className="h-3 w-3 shrink-0"
+                                                            style={{ color: "var(--warning)" }}
+                                                          />
                                                         )}
                                                         <span className="truncate">{col.name}</span>
-                                                        <span className="ml-auto shrink-0 text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                                        <span
+                                                          className="ml-auto shrink-0 text-[10px]"
+                                                          style={{ color: "var(--text-muted)" }}
+                                                        >
                                                           {col.data_type}
                                                         </span>
                                                       </div>
@@ -496,13 +657,22 @@ export function Sidebar() {
                                                 )}
                                                 {idxs && idxs.length > 0 && (
                                                   <>
-                                                    <div className="flex items-center gap-1 px-1 pt-1 font-sans text-[10px] uppercase" style={{ color: "var(--text-muted)" }}>
+                                                    <div
+                                                      className="flex items-center gap-1 px-1 pt-1 font-sans text-[10px] uppercase"
+                                                      style={{ color: "var(--text-muted)" }}
+                                                    >
                                                       {t("sidebar.indexes")}
                                                     </div>
                                                     {idxs.map((idx) => (
-                                                      <div key={idx.name} className="flex items-center gap-1.5 px-1.5 py-0.5">
+                                                      <div
+                                                        key={idx.name}
+                                                        className="flex items-center gap-1.5 px-1.5 py-0.5"
+                                                      >
                                                         <span className="truncate">{idx.name}</span>
-                                                        <span className="ml-auto shrink-0 text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                                        <span
+                                                          className="ml-auto shrink-0 text-[10px]"
+                                                          style={{ color: "var(--text-muted)" }}
+                                                        >
                                                           {idx.non_unique ? "IDX" : "UNQ"}
                                                         </span>
                                                       </div>
@@ -533,7 +703,10 @@ export function Sidebar() {
                                       )}
                                       <Eye className="h-3.5 w-3.5 opacity-70" />
                                       <span>{t("sidebar.views")}</span>
-                                      <span className="ml-auto font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                      <span
+                                        className="ml-auto font-mono text-[10px]"
+                                        style={{ color: "var(--text-muted)" }}
+                                      >
                                         {objs.views.length}
                                       </span>
                                     </div>
@@ -546,6 +719,9 @@ export function Sidebar() {
                                             onClick={() => {
                                               void openTableTab(conn.id, db, v.name);
                                             }}
+                                            onContextMenu={(e) =>
+                                              openTableContextMenu(e, conn.id, db, v.name, true)
+                                            }
                                           >
                                             <Eye className="h-3 w-3 shrink-0 opacity-70" />
                                             <span className="truncate">{v.name}</span>
@@ -571,7 +747,10 @@ export function Sidebar() {
                                       )}
                                       <FileCode2 className="h-3.5 w-3.5 opacity-70" />
                                       <span>{t("sidebar.routines")}</span>
-                                      <span className="ml-auto font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                      <span
+                                        className="ml-auto font-mono text-[10px]"
+                                        style={{ color: "var(--text-muted)" }}
+                                      >
                                         {objs.routines.length}
                                       </span>
                                     </div>
@@ -583,7 +762,10 @@ export function Sidebar() {
                                             className="flex items-center gap-1.5 px-1.5 py-0.5 font-mono text-xs"
                                           >
                                             <span className="truncate">{r.name}</span>
-                                            <span className="ml-auto text-[10px]" style={{ color: "var(--text-muted)" }}>
+                                            <span
+                                              className="ml-auto text-[10px]"
+                                              style={{ color: "var(--text-muted)" }}
+                                            >
                                               {r.routine_type}
                                             </span>
                                           </li>
@@ -613,6 +795,107 @@ export function Sidebar() {
         onMouseDown={startResize}
         className="absolute top-0 right-0 h-full w-1 cursor-col-resize transition-colors hover:bg-sky-400/50"
       />
+
+      {ctxMenu && (
+        <ContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          items={ctxMenu.items}
+          onClose={() => setCtxMenu(null)}
+        />
+      )}
+
+      {pendingDialog?.kind === "rename" && (
+        <ActionDialog
+          title={t("dialog.renameTitle")}
+          inputLabel={t("dialog.renameLabel")}
+          initialValue={pendingDialog.table}
+          onCancel={() => setPendingDialog(null)}
+          onConfirm={async (newName) => {
+            await runTableMaintenanceAction(
+              pendingDialog.connId,
+              pendingDialog.db,
+              pendingDialog.table,
+              { kind: "rename", new_name: newName },
+            );
+            setPendingDialog(null);
+          }}
+        />
+      )}
+
+      {pendingDialog?.kind === "duplicate" && (
+        <ActionDialog
+          title={t("dialog.duplicateTitle")}
+          inputLabel={t("dialog.duplicateLabel")}
+          initialValue={`${pendingDialog.table}_copy`}
+          checkboxLabel={t("dialog.duplicateWithData")}
+          initialChecked
+          onCancel={() => setPendingDialog(null)}
+          onConfirm={async (newName, withData) => {
+            await runTableMaintenanceAction(
+              pendingDialog.connId,
+              pendingDialog.db,
+              pendingDialog.table,
+              { kind: "duplicate", new_name: newName, with_data: withData },
+            );
+            setPendingDialog(null);
+          }}
+        />
+      )}
+
+      {pendingDialog?.kind === "truncate" && (
+        <ActionDialog
+          title={t("dialog.truncateTitle")}
+          description={t("dialog.truncateDesc", { table: pendingDialog.table })}
+          danger
+          onCancel={() => setPendingDialog(null)}
+          onConfirm={async () => {
+            await runTableMaintenanceAction(
+              pendingDialog.connId,
+              pendingDialog.db,
+              pendingDialog.table,
+              { kind: "truncate" },
+            );
+            setPendingDialog(null);
+          }}
+        />
+      )}
+
+      {pendingDialog?.kind === "drop_table" && (
+        <ActionDialog
+          title={t("dialog.dropTableTitle")}
+          description={t("dialog.dropTableDesc", { table: pendingDialog.table })}
+          danger
+          onCancel={() => setPendingDialog(null)}
+          onConfirm={async () => {
+            await runTableMaintenanceAction(
+              pendingDialog.connId,
+              pendingDialog.db,
+              pendingDialog.table,
+              { kind: "drop_table" },
+            );
+            setPendingDialog(null);
+          }}
+        />
+      )}
+
+      {pendingDialog?.kind === "drop_view" && (
+        <ActionDialog
+          title={t("dialog.dropViewTitle")}
+          description={t("dialog.dropViewDesc", { table: pendingDialog.table })}
+          danger
+          onCancel={() => setPendingDialog(null)}
+          onConfirm={async () => {
+            await runTableMaintenanceAction(
+              pendingDialog.connId,
+              pendingDialog.db,
+              pendingDialog.table,
+              { kind: "drop_view" },
+            );
+            setPendingDialog(null);
+          }}
+        />
+      )}
     </aside>
   );
 }
