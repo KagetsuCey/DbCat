@@ -151,8 +151,8 @@ fn map_conn_type(raw: &str) -> (Option<String>, bool, u16) {
         "PGSQL" | "POSTGRESQL" => (Some("postgres".into()), true, 5432),
         "ORA" | "ORACLE" => (None, false, 1521),
         "SQLITE" => (Some("sqlite".into()), true, 0),
-        "MSSQL" | "SQLSERVER" => (None, false, 1433),
-        "MONGODB" => (None, false, 27017),
+        "MSSQL" | "SQLSERVER" => (Some("mssql".into()), true, 1433),
+        "MONGODB" | "MONGO" => (Some("mongodb".into()), true, 27017),
         "REDIS" => (Some("redis".into()), true, 6379),
         "CLICKHOUSE" => (Some("clickhouse".into()), true, 8123),
         _ => (None, false, 3306),
@@ -523,6 +523,24 @@ mod tests {
         assert!(parsed[5].preview.supported);
         assert_eq!(parsed[5].preview.db_type.as_deref(), Some("redis"));
         assert_eq!(parsed[5].preview.port, 6379);
+    }
+
+    #[test]
+    fn maps_clickhouse_mssql_and_mongodb_ncx_types() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Connections Ver="1.2">
+  <Connection ConnectionName="CH" ConnType="CLICKHOUSE" Host="127.0.0.1" Port="8123" UserName="admin" />
+  <Connection ConnectionName="MS" ConnType="MSSQL" Host="127.0.0.1" Port="1433" UserName="sa" />
+  <Connection ConnectionName="MG" ConnType="MONGODB" Host="127.0.0.1" Port="27017" UserName="admin" />
+</Connections>"#;
+        let parsed = parse_ncx_str(xml).unwrap();
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].preview.db_type.as_deref(), Some("clickhouse"));
+        assert!(parsed[0].preview.supported);
+        assert_eq!(parsed[1].preview.db_type.as_deref(), Some("mssql"));
+        assert!(parsed[1].preview.supported);
+        assert_eq!(parsed[2].preview.db_type.as_deref(), Some("mongodb"));
+        assert!(parsed[2].preview.supported);
     }
 
     #[test]

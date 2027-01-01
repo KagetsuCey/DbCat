@@ -38,7 +38,7 @@ import { ActionDialog, ContextMenu, type ContextMenuItem } from "@/components/Co
 import { DbCatLogo } from "@/components/DbCatLogo";
 import { DbEngineIcon, DbEnginePill } from "@/components/DbEngineIcon";
 import { useI18n } from "@/i18n";
-import { formatIpcError, redisFlushDb } from "@/lib/ipc";
+import { formatIpcError, mongoCreateCollection, redisFlushDb } from "@/lib/ipc";
 import { dbCacheKey, tableCacheKey, useWorkbenchStore } from "@/store/workbench";
 
 type PendingDialog =
@@ -51,6 +51,7 @@ type PendingDialog =
   | { kind: "drop_db"; connId: string; db: string }
   | { kind: "create_schema"; connId: string; db: string }
   | { kind: "drop_schema"; connId: string; db: string; schema: string }
+  | { kind: "mongo_create_coll"; connId: string; db: string }
   | { kind: "redis_flush"; connId: string; db: number }
   | { kind: "rename"; connId: string; db: string; schema?: string; table: string }
   | { kind: "duplicate"; connId: string; db: string; schema?: string; table: string }
@@ -61,12 +62,16 @@ type PendingDialog =
 const PROTECTED_MYSQL_DBS = new Set(["information_schema", "performance_schema", "mysql", "sys"]);
 const PROTECTED_PG_DBS = new Set(["postgres", "template0", "template1"]);
 const PROTECTED_CH_DBS = new Set(["system", "information_schema", "default"]);
+const PROTECTED_MSSQL_DBS = new Set(["master", "tempdb", "model", "msdb"]);
+const PROTECTED_MONGO_DBS = new Set(["admin", "local", "config"]);
 
 function isProtectedDb(dbType: string, db: string): boolean {
   const lower = db.trim().toLowerCase();
   if (dbType === "postgres") return PROTECTED_PG_DBS.has(lower);
   if (dbType === "mysql" || dbType === "mariadb") return PROTECTED_MYSQL_DBS.has(lower);
   if (dbType === "clickhouse") return PROTECTED_CH_DBS.has(lower);
+  if (dbType === "mssql") return PROTECTED_MSSQL_DBS.has(lower);
+  if (dbType === "mongodb") return PROTECTED_MONGO_DBS.has(lower);
   return true;
 }
 
@@ -75,7 +80,21 @@ function isProtectedPgSchema(schema: string): boolean {
   return lower === "public" || lower === "information_schema" || lower.startsWith("pg_");
 }
 
+function isProtectedMssqlSchema(schema: string): boolean {
+  const lower = schema.trim().toLowerCase();
+  return (
+    lower === "dbo" ||
+    lower === "guest" ||
+    lower === "sys" ||
+    lower === "information_schema" ||
+    lower.startsWith("db_")
+  );
+}
+
 function quoteIdent(dbType: string, ident: string): string {
+  if (dbType === "mssql") {
+    return `[${ident.replaceAll("]", "]]")}]`;
+  }
   if (dbType === "postgres" || dbType === "sqlite") {
     return `"${ident.replaceAll('"', '""')}"`;
   }
@@ -86,6 +105,9 @@ function qualifiedTableName(dbType: string, db: string, table: string, schema?: 
   if (dbType === "postgres") {
     return `${quoteIdent(dbType, schema ?? "public")}.${quoteIdent(dbType, table)}`;
   }
+  if (dbType === "mssql") {
+    return `${quoteIdent(dbType, schema ?? "dbo")}.${quoteIdent(dbType, table)}`;
+  }
   if (dbType === "sqlite") {
     return quoteIdent(dbType, table);
   }
@@ -93,6 +115,9 @@ function qualifiedTableName(dbType: string, db: string, table: string, schema?: 
 }
 
 function buildSelectTopSql(dbType: string, table: string, schema?: string): string {
+  if (dbType === "mssql") {
+    return `SELECT TOP 100 * FROM ${quoteIdent(dbType, schema ?? "dbo")}.${quoteIdent(dbType, table)};\n`;
+  }
   if (dbType === "postgres") {
     return `SELECT * FROM ${quoteIdent(dbType, schema ?? "public")}.${quoteIdent(dbType, table)} LIMIT 100;\n`;
   }
@@ -100,6 +125,9 @@ function buildSelectTopSql(dbType: string, table: string, schema?: string): stri
 }
 
 function buildSelectCountSql(dbType: string, table: string, schema?: string): string {
+  if (dbType === "mssql") {
+    return `SELECT COUNT_BIG(*) AS total_rows FROM ${quoteIdent(dbType, schema ?? "dbo")}.${quoteIdent(dbType, table)};\n`;
+  }
   if (dbType === "postgres") {
     return `SELECT COUNT(*) AS total_rows FROM ${quoteIdent(dbType, schema ?? "public")}.${quoteIdent(dbType, table)};\n`;
   }
@@ -108,6 +136,10 @@ function buildSelectCountSql(dbType: string, table: string, schema?: string): st
 
 function buildDistinctSql(dbType: string, table: string, column: string, schema?: string): string {
   const c = quoteIdent(dbType, column);
+  if (dbType === "mssql") {
+    const t = `${quoteIdent(dbType, schema ?? "dbo")}.${quoteIdent(dbType, table)}`;
+    return `SELECT TOP 100 ${c}, COUNT(*) AS cnt FROM ${t} GROUP BY ${c} ORDER BY cnt DESC;\n`;
+  }
   const t =
     dbType === "postgres"
       ? `${quoteIdent(dbType, schema ?? "public")}.${quoteIdent(dbType, table)}`
@@ -153,6 +185,7 @@ export function Sidebar() {
   const openTableTab = useWorkbenchStore((s) => s.openTableTab);
   const openDdlTab = useWorkbenchStore((s) => s.openDdlTab);
   const openObjectDefinitionTab = useWorkbenchStore((s) => s.openObjectDefinitionTab);
+  const openMongoTab = useWorkbenchStore((s) => s.openMongoTab);
   const openCreateTableTab = useWorkbenchStore((s) => s.openCreateTableTab);
   const openDesignTableTab = useWorkbenchStore((s) => s.openDesignTableTab);
   const openExportModal = useWorkbenchStore((s) => s.openExportModal);
@@ -367,7 +400,9 @@ export function Sidebar() {
       (conn.db_type === "mysql" ||
         conn.db_type === "mariadb" ||
         conn.db_type === "postgres" ||
-        conn.db_type === "clickhouse");
+        conn.db_type === "clickhouse" ||
+        conn.db_type === "mssql" ||
+        conn.db_type === "mongodb");
     const hostText = conn.db_type === "sqlite" ? conn.host : `${conn.host}:${conn.port}`;
     const items: ContextMenuItem[] = [
       isConnected
@@ -620,15 +655,54 @@ export function Sidebar() {
   ) => {
     e.preventDefault();
     e.stopPropagation();
-    const isPostgres = dbType === "postgres";
+    const isSchemaDb = dbType === "postgres" || dbType === "mssql";
     const isSqlite = dbType === "sqlite";
+    const isMongo = dbType === "mongodb";
+    const isOltp = !isMongo && dbType !== "clickhouse" && dbType !== "mssql";
     const cacheKey = dbCacheKey(connId, db, schema);
     const nodeKey = schema ? `sch:${cacheKey}` : `db:${cacheKey}`;
     setCtxMenu({
       x: e.clientX,
       y: e.clientY,
-      items: [
-        ...(isPostgres && !schema
+      items: isMongo
+        ? [
+            {
+              label: t("mongo.ctxNewCollection"),
+              icon: <Plus className="h-3.5 w-3.5" />,
+              disabled: readOnly,
+              onClick: () => setPendingDialog({ kind: "mongo_create_coll", connId, db }),
+            },
+            {
+              label: t("mongo.ctxOpenConsole"),
+              icon: <Terminal className="h-3.5 w-3.5" />,
+              onClick: () => openMongoTab(connId, db, undefined, "console"),
+            },
+            {
+              label: t("sidebar.ctxCopyName"),
+              icon: <Copy className="h-3.5 w-3.5" />,
+              dividerBefore: true,
+              onClick: () => copyWithToast(db),
+            },
+            {
+              label: t("sidebar.actionRefresh"),
+              icon: <RefreshCw className="h-3.5 w-3.5" />,
+              onClick: () => {
+                void withLoading(nodeKey, async () => {
+                  await loadDatabaseObjects(connId, db);
+                });
+              },
+            },
+            {
+              label: t("sidebar.ctxDropDatabase"),
+              icon: <Trash2 className="h-3.5 w-3.5" />,
+              danger: true,
+              disabled: readOnly || isProtectedDb(dbType, db),
+              dividerBefore: true,
+              onClick: () => setPendingDialog({ kind: "drop_db", connId, db }),
+            },
+          ]
+        : [
+        ...(isSchemaDb && !schema
           ? [
               {
                 label: t("sidebar.ctxNewSchema"),
@@ -666,7 +740,7 @@ export function Sidebar() {
               },
             ]
           : [
-              ...(dbType !== "clickhouse"
+              ...(isOltp
                 ? [
                     {
                       label: t("sidebar.ctxNewTable"),
@@ -681,7 +755,7 @@ export function Sidebar() {
                 icon: <FileCode2 className="h-3.5 w-3.5" />,
                 onClick: () => openQueryTab({ connectionId: connId, database: db, schema }),
               },
-              ...(dbType !== "clickhouse"
+              ...(isOltp
                 ? [
                     {
                       label: t("sidebar.ctxExportSqlDump"),
@@ -752,13 +826,17 @@ export function Sidebar() {
                   });
                 },
               },
-              ...(isPostgres && schema
+              ...(isSchemaDb && schema
                 ? [
                     {
                       label: t("sidebar.ctxDropSchema"),
                       icon: <Trash2 className="h-3.5 w-3.5" />,
                       danger: true,
-                      disabled: readOnly || isProtectedPgSchema(schema),
+                      disabled:
+                        readOnly ||
+                        (dbType === "mssql"
+                          ? isProtectedMssqlSchema(schema)
+                          : isProtectedPgSchema(schema)),
                       dividerBefore: true,
                       onClick: () =>
                         setPendingDialog({ kind: "drop_schema", connId, db, schema }),
@@ -793,7 +871,35 @@ export function Sidebar() {
   ) => {
     e.preventDefault();
     e.stopPropagation();
-    const items: ContextMenuItem[] = [
+    const isMongo = dbType === "mongodb";
+    const isOltp = !isMongo && dbType !== "clickhouse" && dbType !== "mssql";
+    const items: ContextMenuItem[] = isMongo
+      ? [
+          {
+            label: t("mongo.ctxBrowseDocs"),
+            icon: <Table2 className="h-3.5 w-3.5" />,
+            onClick: () => openMongoTab(connId, db, table, "documents"),
+          },
+          {
+            label: t("mongo.ctxAggregate"),
+            icon: <Layers className="h-3.5 w-3.5" />,
+            onClick: () => openMongoTab(connId, db, table, "aggregate"),
+          },
+          {
+            label: t("sidebar.actionShowDdl"),
+            icon: <FileCode2 className="h-3.5 w-3.5" />,
+            onClick: () => {
+              void openDdlTab(connId, db, table);
+            },
+          },
+          {
+            label: t("sidebar.ctxCopyName"),
+            icon: <Copy className="h-3.5 w-3.5" />,
+            dividerBefore: true,
+            onClick: () => copyWithToast(table),
+          },
+        ]
+      : [
       {
         label: t("sidebar.ctxOpenData"),
         icon: isView ? <Eye className="h-3.5 w-3.5" /> : <Table2 className="h-3.5 w-3.5" />,
@@ -801,7 +907,7 @@ export function Sidebar() {
           void openTableTab(connId, db, table, schema);
         },
       },
-      ...(!isView && dbType !== "clickhouse"
+      ...(!isView && isOltp
         ? [
             {
               label: t("sidebar.ctxDesignTable"),
@@ -861,7 +967,7 @@ export function Sidebar() {
             defaultPrompt: `Table: ${schema ? `${schema}.` : ""}${table} `,
           }),
       },
-      ...(dbType !== "clickhouse"
+      ...(isOltp
         ? [
             {
               label: t("sidebar.ctxExportData"),
@@ -878,7 +984,7 @@ export function Sidebar() {
             },
           ]
         : []),
-      ...(!isView && dbType !== "clickhouse"
+      ...(!isView && isOltp
         ? [
             {
               label: t("sidebar.ctxImportData"),
@@ -931,7 +1037,7 @@ export function Sidebar() {
       },
     ];
 
-    if (!isView) {
+    if (!isView && !isMongo) {
       items.push(
         {
           label: t("sidebar.ctxDuplicate"),
@@ -944,6 +1050,31 @@ export function Sidebar() {
           label: t("sidebar.ctxRename"),
           icon: <Pencil className="h-3.5 w-3.5" />,
           disabled: readOnly,
+          onClick: () => setPendingDialog({ kind: "rename", connId, db, schema, table }),
+        },
+        {
+          label: t("sidebar.ctxTruncate"),
+          icon: <Trash2 className="h-3.5 w-3.5" />,
+          danger: true,
+          disabled: readOnly,
+          dividerBefore: true,
+          onClick: () => setPendingDialog({ kind: "truncate", connId, db, schema, table }),
+        },
+        {
+          label: t("sidebar.ctxDropTable"),
+          icon: <Trash2 className="h-3.5 w-3.5" />,
+          danger: true,
+          disabled: readOnly,
+          onClick: () => setPendingDialog({ kind: "drop_table", connId, db, schema, table }),
+        },
+      );
+    } else if (isMongo) {
+      items.push(
+        {
+          label: t("sidebar.ctxRename"),
+          icon: <Pencil className="h-3.5 w-3.5" />,
+          disabled: readOnly,
+          dividerBefore: true,
           onClick: () => setPendingDialog({ kind: "rename", connId, db, schema, table }),
         },
         {
@@ -1152,7 +1283,11 @@ export function Sidebar() {
                     <div
                       className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs"
                       onClick={() => {
-                        void openTableTab(connId, db, tbl.name, schema);
+                        if (dbType === "mongodb") {
+                          openMongoTab(connId, db, tbl.name, "documents");
+                        } else {
+                          void openTableTab(connId, db, tbl.name, schema);
+                        }
                       }}
                       onContextMenu={(e) =>
                         openTableContextMenu(e, connId, dbType, readOnly, db, tbl.name, false, schema)
@@ -1592,7 +1727,7 @@ export function Sidebar() {
             style={{ borderColor: "var(--border-subtle)" }}
           >
             {dbs.map((db) => {
-              const isPostgres = conn.db_type === "postgres";
+              const isPostgres = conn.db_type === "postgres" || conn.db_type === "mssql";
               const dKey = dbCacheKey(conn.id, db);
               const dbNodeKey = `db:${dKey}`;
               const isDbOpen = !!expanded[dbNodeKey];
@@ -2055,14 +2190,18 @@ export function Sidebar() {
           title={t("dialog.createDbTitle")}
           inputLabel={t("dialog.createDbNameLabel")}
           selectLabel={
-            pendingDialog.dbType === "clickhouse"
+            pendingDialog.dbType === "clickhouse" ||
+            pendingDialog.dbType === "mssql" ||
+            pendingDialog.dbType === "mongodb"
               ? undefined
               : pendingDialog.dbType === "postgres"
                 ? t("dialog.createDbEncodingLabel")
                 : t("dialog.createDbCharsetLabel")
           }
           selectOptions={
-            pendingDialog.dbType === "clickhouse"
+            pendingDialog.dbType === "clickhouse" ||
+            pendingDialog.dbType === "mssql" ||
+            pendingDialog.dbType === "mongodb"
               ? undefined
               : pendingDialog.dbType === "postgres"
                 ? [
@@ -2077,7 +2216,9 @@ export function Sidebar() {
                   ]
           }
           initialSelect={
-            pendingDialog.dbType === "clickhouse"
+            pendingDialog.dbType === "clickhouse" ||
+            pendingDialog.dbType === "mssql" ||
+            pendingDialog.dbType === "mongodb"
               ? ""
               : pendingDialog.dbType === "postgres"
                 ? "UTF8"
@@ -2092,6 +2233,24 @@ export function Sidebar() {
             );
             if (ok) {
               setExpanded((prev) => ({ ...prev, [`conn:${pendingDialog.connId}`]: true }));
+            }
+            setPendingDialog(null);
+          }}
+        />
+      )}
+
+      {pendingDialog?.kind === "mongo_create_coll" && (
+        <ActionDialog
+          title={t("mongo.ctxNewCollection")}
+          inputLabel={t("mongo.collectionNameLabel")}
+          onCancel={() => setPendingDialog(null)}
+          onConfirm={async (collName) => {
+            try {
+              await mongoCreateCollection(pendingDialog.connId, pendingDialog.db, collName.trim());
+              await loadDatabaseObjects(pendingDialog.connId, pendingDialog.db);
+              openMongoTab(pendingDialog.connId, pendingDialog.db, collName.trim(), "documents");
+            } catch (err) {
+              pushToast("error", formatIpcError(err));
             }
             setPendingDialog(null);
           }}
@@ -2139,7 +2298,11 @@ export function Sidebar() {
         <ActionDialog
           title={t("dialog.dropSchemaTitle")}
           description={t("dialog.dropSchemaDesc", { name: pendingDialog.schema })}
-          checkboxLabel={t("dialog.dropSchemaCascade")}
+          checkboxLabel={
+            connections.find((c) => c.id === pendingDialog.connId)?.db_type === "mssql"
+              ? undefined
+              : t("dialog.dropSchemaCascade")
+          }
           initialChecked={false}
           danger
           onCancel={() => setPendingDialog(null)}

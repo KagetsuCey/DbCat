@@ -179,7 +179,15 @@ export function TopBar() {
         <button
           type="button"
           onClick={() => openSchemaDiffTab()}
-          disabled={!connections.some((c) => c.db_type !== "redis" && c.db_type !== "clickhouse")}
+          disabled={
+            !connections.some(
+              (c) =>
+                c.db_type !== "redis" &&
+                c.db_type !== "clickhouse" &&
+                c.db_type !== "mssql" &&
+                c.db_type !== "mongodb",
+            )
+          }
           title={t("topBar.schemaDiff")}
           className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md disabled:cursor-default disabled:opacity-40"
           style={{ color: "var(--text-secondary)" }}
@@ -190,7 +198,15 @@ export function TopBar() {
         <button
           type="button"
           onClick={() => openDataDiffTab()}
-          disabled={!connections.some((c) => c.db_type !== "redis" && c.db_type !== "clickhouse")}
+          disabled={
+            !connections.some(
+              (c) =>
+                c.db_type !== "redis" &&
+                c.db_type !== "clickhouse" &&
+                c.db_type !== "mssql" &&
+                c.db_type !== "mongodb",
+            )
+          }
           title={t("topBar.dataDiff")}
           className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md disabled:cursor-default disabled:opacity-40"
           style={{ color: "var(--text-secondary)" }}
@@ -202,19 +218,29 @@ export function TopBar() {
           type="button"
           disabled={
             !Object.keys(connectedIds).some(
-              (cid) =>
-                connections.find((c) => c.id === cid)?.db_type !== "redis" &&
-                connections.find((c) => c.id === cid)?.db_type !== "clickhouse" &&
-                (databasesByConn[cid]?.length ?? 0) > 0,
+              (cid) => {
+                const dt = connections.find((c) => c.id === cid)?.db_type;
+                return (
+                  dt !== "redis" &&
+                  dt !== "clickhouse" &&
+                  dt !== "mssql" &&
+                  dt !== "mongodb" &&
+                  (databasesByConn[cid]?.length ?? 0) > 0
+                );
+              },
             )
           }
           onClick={() => {
-            const cid = Object.keys(connectedIds).find(
-              (id) =>
-                connections.find((c) => c.id === id)?.db_type !== "redis" &&
-                connections.find((c) => c.id === id)?.db_type !== "clickhouse" &&
-                (databasesByConn[id]?.length ?? 0) > 0,
-            );
+            const cid = Object.keys(connectedIds).find((id) => {
+              const dt = connections.find((c) => c.id === id)?.db_type;
+              return (
+                dt !== "redis" &&
+                dt !== "clickhouse" &&
+                dt !== "mssql" &&
+                dt !== "mongodb" &&
+                (databasesByConn[id]?.length ?? 0) > 0
+              );
+            });
             if (!cid) return;
             const c = connections.find((x) => x.id === cid);
             const db = databasesByConn[cid]?.[0];

@@ -47,6 +47,9 @@ const ExplainPanel = lazy(() =>
 const RedisBrowserTab = lazy(() =>
   import("@/components/RedisBrowserTab").then((m) => ({ default: m.RedisBrowserTab })),
 );
+const MongoBrowserTab = lazy(() =>
+  import("@/components/MongoBrowserTab").then((m) => ({ default: m.MongoBrowserTab })),
+);
 const SchemaDiffTab = lazy(() =>
   import("@/components/SchemaDiffTab").then((m) => ({ default: m.SchemaDiffTab })),
 );
@@ -94,6 +97,7 @@ function WelcomeView() {
   const openNewConnectionModal = useWorkbenchStore((s) => s.openNewConnectionModal);
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
   const openRedisTab = useWorkbenchStore((s) => s.openRedisTab);
+  const openMongoTab = useWorkbenchStore((s) => s.openMongoTab);
   const openAiAssistantModal = useWorkbenchStore((s) => s.openAiAssistantModal);
 
   const loadingText = t("welcome.loading");
@@ -226,6 +230,8 @@ function WelcomeView() {
                         if (!ok) return;
                         if (conn.db_type === "redis") {
                           openRedisTab(conn.id, 0, "browser");
+                        } else if (conn.db_type === "mongodb") {
+                          openMongoTab(conn.id, conn.database_name ?? "admin", undefined, "console");
                         } else {
                           openQueryTab({ connectionId: conn.id });
                         }
@@ -392,9 +398,10 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
   }, []);
 
   const selectedConn = connections.find((c) => c.id === tab.connectionId);
-  const isPostgres = selectedConn?.db_type === "postgres";
+  const isPostgres = selectedConn?.db_type === "postgres" || selectedConn?.db_type === "mssql";
+  const isMssql = selectedConn?.db_type === "mssql";
   const isSqlite = selectedConn?.db_type === "sqlite";
-  const activeSchema = isPostgres ? (tab.schema ?? "public") : undefined;
+  const activeSchema = isPostgres ? (tab.schema ?? (isMssql ? "dbo" : "public")) : undefined;
 
   // Auto-load schemas (PG) and table names for autocomplete when database/schema changes.
   useEffect(() => {
@@ -436,13 +443,15 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
     return map;
   }, [tab.connectionId, tab.database, activeSchema, objectsByDb, columnsByTable]);
 
-  const sqlDialect: "mysql" | "mariadb" | "postgres" | "sqlite" =
+  const sqlDialect: "mysql" | "mariadb" | "postgres" | "sqlite" | "mssql" =
     selectedConn?.db_type === "mariadb"
       ? "mariadb"
-      : isPostgres
-        ? "postgres"
-        : isSqlite
-          ? "sqlite"
+      : isMssql
+        ? "mssql"
+        : isPostgres
+          ? "postgres"
+          : isSqlite
+            ? "sqlite"
           : "mysql";
 
   const triggerSqlAction = (mode: "run" | "explain", sqlOverride?: string) => {
@@ -469,11 +478,13 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
         language:
           sqlDialect === "postgres"
             ? "postgresql"
-            : sqlDialect === "sqlite"
-              ? "sqlite"
-              : sqlDialect === "mariadb"
-                ? "mariadb"
-                : "mysql",
+            : sqlDialect === "mssql"
+              ? "tsql"
+              : sqlDialect === "sqlite"
+                ? "sqlite"
+                : sqlDialect === "mariadb"
+                  ? "mariadb"
+                  : "mysql",
         keywordCase: "upper",
         tabWidth: 2,
       });
@@ -654,7 +665,12 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
               connectionId: nextId,
               database:
                 nextConn?.database_name ?? (nextConn?.db_type === "sqlite" ? "main" : undefined),
-              schema: nextConn?.db_type === "postgres" ? "public" : undefined,
+              schema:
+                nextConn?.db_type === "postgres"
+                  ? "public"
+                  : nextConn?.db_type === "mssql"
+                    ? "dbo"
+                    : undefined,
             });
             if (nextId && !databasesByConn[nextId]) {
               void loadDatabases(nextId);
@@ -669,7 +685,7 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
         >
           <option value="">{t("query.selectConnection")}</option>
           {connections
-            .filter((c) => c.db_type !== "redis")
+            .filter((c) => c.db_type !== "redis" && c.db_type !== "mongodb")
             .map((c) => (
               <option key={c.id} value={c.id}>
                 {c.name}
@@ -684,7 +700,7 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
             const nextDb = e.target.value || undefined;
             updateQueryTab(tab.id, {
               database: nextDb,
-              schema: isPostgres ? "public" : undefined,
+              schema: isPostgres ? (isMssql ? "dbo" : "public") : undefined,
             });
             if (isPostgres && tab.connectionId && nextDb) {
               void loadSchemas(tab.connectionId, nextDb);
@@ -1012,7 +1028,8 @@ function TableTabView({ tab }: { tab: TableTab }) {
   }, [tab.filters]);
 
   const conn = connections.find((c) => c.id === tab.connectionId);
-  const isClickHouse = conn?.db_type === "clickhouse";
+  const isClickHouse =
+    conn?.db_type === "clickhouse" || conn?.db_type === "mssql" || conn?.db_type === "mongodb";
   const cols = tab.pageData?.result.columns ?? [];
 
   const addFilterRow = () => {
@@ -1527,6 +1544,9 @@ export function TabWorkspace() {
     if (tab.type === "welcome") return t("tabs.welcome");
     if (tab.type === "table") return tab.table;
     if (tab.type === "redis") return `db${tab.dbIndex}`;
+    if (tab.type === "mongo") {
+      return tab.collection ? `${tab.database}.${tab.collection}` : `${tab.database} (Console)`;
+    }
     if (tab.type === "schema_diff") return t("tabs.schemaDiffTitle");
     if (tab.type === "data_diff") return t("tabs.dataDiffTitle");
     if (tab.type === "er_diagram") {
@@ -1601,6 +1621,8 @@ export function TabWorkspace() {
                 <Wrench className="h-4 w-4 shrink-0" style={{ color: "var(--warning)" }} />
               ) : tab.type === "redis" ? (
                 <DbEngineIcon dbType="redis" size={14} className="shrink-0" />
+              ) : tab.type === "mongo" ? (
+                <DbEngineIcon dbType="mongodb" size={14} className="shrink-0" />
               ) : tab.type === "schema_diff" ? (
                 <GitCompareArrows className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               ) : tab.type === "data_diff" ? (
@@ -1656,6 +1678,19 @@ export function TabWorkspace() {
             }
           >
             <RedisBrowserTab key={activeTab.id} tab={activeTab} />
+          </Suspense>
+        ) : activeTab?.type === "mongo" ? (
+          <Suspense
+            fallback={
+              <div
+                className="flex h-full items-center justify-center gap-2 text-xs"
+                style={{ color: "var(--text-muted)" }}
+              >
+                <Loader2 className="h-4 w-4 animate-spin" />
+              </div>
+            }
+          >
+            <MongoBrowserTab key={activeTab.id} tab={activeTab} />
           </Suspense>
         ) : activeTab?.type === "schema_diff" ? (
           <Suspense

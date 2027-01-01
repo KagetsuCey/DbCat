@@ -51,6 +51,20 @@ export const DB_ENGINE_META: Record<DbType, EngineMeta> = {
     color: "#f59e0b",
     softBg: "rgba(245, 158, 11, 0.16)",
   },
+  mssql: {
+    id: "mssql",
+    label: "SQL Server",
+    shortLabel: "MSSQL",
+    color: "#ef4444",
+    softBg: "rgba(239, 68, 68, 0.16)",
+  },
+  mongodb: {
+    id: "mongodb",
+    label: "MongoDB",
+    shortLabel: "Mongo",
+    color: "#10b981",
+    softBg: "rgba(16, 185, 129, 0.16)",
+  },
 };
 
 export const DB_ENGINE_LIST: EngineMeta[] = [
@@ -60,6 +74,8 @@ export const DB_ENGINE_LIST: EngineMeta[] = [
   DB_ENGINE_META.sqlite,
   DB_ENGINE_META.redis,
   DB_ENGINE_META.clickhouse,
+  DB_ENGINE_META.mssql,
+  DB_ENGINE_META.mongodb,
 ];
 
 export function getEngineMeta(dbType: string): EngineMeta {
@@ -74,6 +90,10 @@ export function getEngineMeta(dbType: string): EngineMeta {
       return DB_ENGINE_META.redis;
     case "clickhouse":
       return DB_ENGINE_META.clickhouse;
+    case "mssql":
+      return DB_ENGINE_META.mssql;
+    case "mongodb":
+      return DB_ENGINE_META.mongodb;
     default:
       return DB_ENGINE_META.mysql;
   }
@@ -229,6 +249,52 @@ export function DbEngineIcon({ dbType, size = 16, className }: DbEngineIconProps
         <rect x="11.5" y="4" width="2.8" height="16" rx="0.6" fill="#f59e0b" />
         <rect x="16" y="4" width="2.8" height="16" rx="0.6" fill="#fbbf24" />
         <rect x="20.2" y="9.5" width="2" height="5" rx="0.5" fill="#f59e0b" />
+      </svg>
+    );
+  }
+
+  if (key === "mssql") {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        className={className}
+        aria-hidden="true"
+      >
+        <ellipse cx="12" cy="6.5" rx="7.5" ry="3" fill="#ef4444" />
+        <path
+          d="M4.5 6.5V12C4.5 13.66 7.86 15 12 15C16.14 15 19.5 13.66 19.5 12V6.5"
+          fill="#dc2626"
+          fillOpacity="0.88"
+        />
+        <path
+          d="M4.5 12V17.5C4.5 19.16 7.86 20.5 12 20.5C16.14 20.5 19.5 19.16 19.5 17.5V12"
+          fill="#991b1b"
+          fillOpacity="0.92"
+        />
+        <ellipse cx="12" cy="6.5" rx="7.5" ry="3" stroke="#fca5a5" strokeWidth="1" />
+        <path d="M4.5 12C4.5 13.66 7.86 15 12 15C16.14 15 19.5 13.66 19.5 12" stroke="#fca5a5" strokeWidth="1" opacity="0.7" />
+      </svg>
+    );
+  }
+
+  if (key === "mongodb") {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        className={className}
+        aria-hidden="true"
+      >
+        <path
+          d="M12 2.5C12 2.5 6.8 7.8 6.8 13.3C6.8 16.9 9.1 19.5 11.4 20.2L12 21.8L12.6 20.2C14.9 19.5 17.2 16.9 17.2 13.3C17.2 7.8 12 2.5 12 2.5Z"
+          fill="#10b981"
+        />
+        <path d="M12 4.8V19.9" stroke="#d1fae5" strokeWidth="1.2" strokeLinecap="round" opacity="0.85" />
       </svg>
     );
   }

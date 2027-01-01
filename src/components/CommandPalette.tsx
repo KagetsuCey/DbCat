@@ -125,12 +125,16 @@ export function CommandPalette() {
         label: t("palette.actionErDiagram"),
         icon: <GitFork className="h-3.5 w-3.5" />,
         run: () => {
-          const cid = Object.keys(databasesByConn).find(
-            (id) =>
-              connections.find((c) => c.id === id)?.db_type !== "redis" &&
-              connections.find((c) => c.id === id)?.db_type !== "clickhouse" &&
-              (databasesByConn[id]?.length ?? 0) > 0,
-          );
+          const cid = Object.keys(databasesByConn).find((id) => {
+            const dt = connections.find((c) => c.id === id)?.db_type;
+            return (
+              dt !== "redis" &&
+              dt !== "clickhouse" &&
+              dt !== "mssql" &&
+              dt !== "mongodb" &&
+              (databasesByConn[id]?.length ?? 0) > 0
+            );
+          });
           if (!cid) return;
           const c = connections.find((x) => x.id === cid);
           const db = databasesByConn[cid]?.[0];
@@ -221,6 +225,8 @@ export function CommandPalette() {
             if (conn?.db_type === "redis") {
               const idx = Number.parseInt(db.replace(/^db/i, ""), 10);
               useWorkbenchStore.getState().openRedisTab(connId, Number.isNaN(idx) ? 0 : idx, "browser");
+            } else if (conn?.db_type === "mongodb") {
+              useWorkbenchStore.getState().openMongoTab(connId, db, undefined, "console");
             } else {
               openQueryTab({ connectionId: connId, database: db });
             }

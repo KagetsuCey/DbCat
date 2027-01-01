@@ -182,6 +182,14 @@ pub fn run() {
             commands::drop_database,
             commands::create_schema,
             commands::drop_schema,
+            commands::mongo_find_documents,
+            commands::mongo_insert_document,
+            commands::mongo_update_document,
+            commands::mongo_delete_documents,
+            commands::mongo_create_collection,
+            commands::mongo_drop_collection,
+            commands::mongo_aggregate,
+            commands::mongo_run_command,
         ])
         .setup(move |app| {
             // Programmatically create the main window so WebView2 user data is strictly

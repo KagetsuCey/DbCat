@@ -23,6 +23,7 @@ export function StatusBar() {
       activeTab.type === "table" ||
       activeTab.type === "designer" ||
       activeTab.type === "redis" ||
+      activeTab.type === "mongo" ||
       activeTab.type === "er_diagram")
       ? activeTab.connectionId
       : undefined;
@@ -32,6 +33,7 @@ export function StatusBar() {
     (activeTab.type === "query" ||
       activeTab.type === "table" ||
       activeTab.type === "designer" ||
+      activeTab.type === "mongo" ||
       activeTab.type === "er_diagram")
       ? activeTab.database
       : activeTab?.type === "redis"

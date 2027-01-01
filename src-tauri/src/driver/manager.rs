@@ -7,6 +7,8 @@ use mysql_async::Pool;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::driver::clickhouse::{self, ClickHouseHandle};
+use crate::driver::mongo::{self, MongoHandle};
+use crate::driver::mssql::{self, MssqlHandle};
 use crate::driver::postgres::{self, PostgresHandle};
 use crate::driver::redis::{self, RedisHandle};
 use crate::driver::sqlite::{self, SqliteHandle};
@@ -21,6 +23,8 @@ pub enum DriverBackend {
     Sqlite(SqliteHandle),
     Redis(RedisHandle),
     ClickHouse(ClickHouseHandle),
+    Mssql(MssqlHandle),
+    Mongo(MongoHandle),
 }
 
 #[derive(Clone)]
@@ -49,6 +53,12 @@ impl ActiveConnection {
             DriverBackend::ClickHouse(_) => {
                 // Stateless HTTP/HTTPS client; no persistent pool to drain.
             }
+            DriverBackend::Mssql(handle) => {
+                handle.disconnect_all().await;
+            }
+            DriverBackend::Mongo(handle) => {
+                handle.disconnect_all().await;
+            }
         }
         if let Some(t_arc) = &self.tunnel {
             if let Some(t) = t_arc.lock().await.take() {
@@ -72,6 +82,10 @@ pub enum CancelHandle {
     ClickHouse {
         handle: ClickHouseHandle,
         query_id_prefix: String,
+    },
+    Mssql {
+        handle: MssqlHandle,
+        spid: i32,
     },
 }
 
@@ -154,6 +168,30 @@ impl ConnectionManager {
                     tokio::time::timeout(timeout_dur, clickhouse::connect(config, local_port)).await;
                 match res {
                     Ok(Ok((handle, ping))) => Ok((DriverBackend::ClickHouse(handle), ping)),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(AppError::Driver(format!(
+                        "Connection timed out after {}s",
+                        timeout_dur.as_secs()
+                    ))),
+                }
+            }
+            DbType::Mssql => {
+                let res =
+                    tokio::time::timeout(timeout_dur, mssql::connect(config, local_port)).await;
+                match res {
+                    Ok(Ok((handle, ping))) => Ok((DriverBackend::Mssql(handle), ping)),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(AppError::Driver(format!(
+                        "Connection timed out after {}s",
+                        timeout_dur.as_secs()
+                    ))),
+                }
+            }
+            DbType::Mongo => {
+                let res =
+                    tokio::time::timeout(timeout_dur, mongo::connect(config, local_port)).await;
+                match res {
+                    Ok(Ok((handle, ping))) => Ok((DriverBackend::Mongo(handle), ping)),
                     Ok(Err(err)) => Err(err),
                     Err(_) => Err(AppError::Driver(format!(
                         "Connection timed out after {}s",
@@ -267,6 +305,10 @@ impl ConnectionManager {
                 query_id_prefix,
             } => {
                 clickhouse::cancel_query_by_prefix(&handle, &query_id_prefix).await?;
+                Ok(true)
+            }
+            CancelHandle::Mssql { handle, spid } => {
+                mssql::kill_session(&handle, false, &spid.to_string()).await?;
                 Ok(true)
             }
         }

@@ -16,7 +16,9 @@ use zeroize::Zeroize;
 use crate::crypto::LocalVault;
 use crate::driver::manager::{ActiveConnection, DriverBackend};
 use crate::driver::proxy::{connect_via_proxy, BoxedStream, NoCertificateVerification};
-use crate::driver::{clickhouse, mysql, postgres, sqlite, DbType, ProxyConfig, TableDesignDraft};
+use crate::driver::{
+    clickhouse, mongo, mssql, mysql, postgres, sqlite, DbType, ProxyConfig, TableDesignDraft,
+};
 use crate::error::AppError;
 use crate::storage::LocalStorage;
 
@@ -1027,6 +1029,8 @@ pub async fn collect_schema_context(
         DriverBackend::Postgres(h) => postgres::list_database_objects(h, database, schema).await?,
         DriverBackend::Sqlite(h) => sqlite::list_database_objects(h, database).await?,
         DriverBackend::ClickHouse(h) => clickhouse::list_database_objects(h, database).await?,
+        DriverBackend::Mssql(h) => mssql::list_database_objects(h, database, schema).await?,
+        DriverBackend::Mongo(h) => mongo::list_database_objects(h, database).await?,
         DriverBackend::Redis(_) => return Ok((String::new(), Vec::new())),
     };
     let kw = extract_keywords(hint_text);
@@ -1087,6 +1091,56 @@ pub async fn collect_schema_context(
                                     auto_increment: false,
                                     default_value: c.default_value,
                                     comment: c.comment,
+                                })
+                                .collect(),
+                            indexes: vec![],
+                            foreign_keys: vec![],
+                        })
+                    }
+                    DriverBackend::Mssql(h) => {
+                        let cols = mssql::list_table_columns(&h, &db, sch.as_deref(), &tbl).await?;
+                        Ok(TableDesignDraft {
+                            name: tbl,
+                            engine: "SQL Server".into(),
+                            charset: String::new(),
+                            collation: String::new(),
+                            comment: String::new(),
+                            columns: cols
+                                .into_iter()
+                                .map(|c| crate::driver::ColumnDesign {
+                                    original_name: Some(c.name.clone()),
+                                    name: c.name,
+                                    column_type: c.column_type,
+                                    nullable: c.nullable,
+                                    primary_key: c.column_key == "PRI",
+                                    auto_increment: c.extra == "IDENTITY",
+                                    default_value: c.default_value,
+                                    comment: c.comment,
+                                })
+                                .collect(),
+                            indexes: vec![],
+                            foreign_keys: vec![],
+                        })
+                    }
+                    DriverBackend::Mongo(h) => {
+                        let cols = mongo::list_table_columns(&h, &db, &tbl).await?;
+                        Ok(TableDesignDraft {
+                            name: tbl,
+                            engine: "MongoDB".into(),
+                            charset: String::new(),
+                            collation: String::new(),
+                            comment: String::new(),
+                            columns: cols
+                                .into_iter()
+                                .map(|c| crate::driver::ColumnDesign {
+                                    original_name: Some(c.name.clone()),
+                                    name: c.name,
+                                    column_type: c.column_type,
+                                    nullable: c.nullable,
+                                    primary_key: c.column_key == "PRI",
+                                    auto_increment: false,
+                                    default_value: None,
+                                    comment: String::new(),
                                 })
                                 .collect(),
                             indexes: vec![],

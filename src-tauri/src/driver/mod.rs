@@ -4,6 +4,8 @@ pub mod ddl;
 pub mod er_diagram;
 pub mod manager;
 pub mod mock_data;
+pub mod mongo;
+pub mod mssql;
 pub mod mutate;
 pub mod mysql;
 pub mod postgres;
@@ -29,6 +31,8 @@ pub enum DbType {
     Sqlite,
     Redis,
     Clickhouse,
+    Mssql,
+    Mongo,
 }
 
 impl DbType {
@@ -40,6 +44,8 @@ impl DbType {
             Self::Sqlite => "sqlite",
             Self::Redis => "redis",
             Self::Clickhouse => "clickhouse",
+            Self::Mssql => "mssql",
+            Self::Mongo => "mongodb",
         }
     }
 
@@ -51,6 +57,8 @@ impl DbType {
             Self::Sqlite => "SQLite",
             Self::Redis => "Redis",
             Self::Clickhouse => "ClickHouse",
+            Self::Mssql => "SQL Server",
+            Self::Mongo => "MongoDB",
         }
     }
 
@@ -61,12 +69,14 @@ impl DbType {
             Self::Sqlite => 0,
             Self::Redis => 6379,
             Self::Clickhouse => 8123,
+            Self::Mssql => 1433,
+            Self::Mongo => 27017,
         }
     }
 
     #[allow(dead_code)]
     pub fn supports_schemas(&self) -> bool {
-        matches!(self, Self::Postgres)
+        matches!(self, Self::Postgres | Self::Mssql)
     }
 
     pub fn from_str_name(value: &str) -> Result<Self, AppError> {
@@ -77,6 +87,8 @@ impl DbType {
             "sqlite" | "sqlite3" => Ok(Self::Sqlite),
             "redis" | "valkey" => Ok(Self::Redis),
             "clickhouse" | "ch" => Ok(Self::Clickhouse),
+            "mssql" | "sqlserver" | "sql_server" => Ok(Self::Mssql),
+            "mongodb" | "mongo" => Ok(Self::Mongo),
             other => Err(AppError::InvalidInput(format!(
                 "Unsupported database type: {other}"
             ))),
@@ -518,4 +530,18 @@ pub struct ProcessInfo {
     pub time: i64,
     pub state: Option<String>,
     pub info: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MongoFindResponse {
+    pub documents_json: Vec<String>,
+    pub total_count: Option<u64>,
+    pub duration_ms: u64,
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MongoCommandResponse {
+    pub result_json: String,
+    pub duration_ms: u64,
 }

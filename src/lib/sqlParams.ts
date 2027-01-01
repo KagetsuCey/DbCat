@@ -1,4 +1,4 @@
-export type SqlDialect = "mysql" | "mariadb" | "postgres" | "sqlite";
+export type SqlDialect = "mysql" | "mariadb" | "postgres" | "sqlite" | "mssql";
 export type SqlParamSyntax = "colon" | "brace";
 export type SqlParamType = "string" | "number" | "boolean" | "null";
 
@@ -167,7 +167,7 @@ export function scanSqlParamMatches(sql: string, dialect: SqlDialect): SqlParamM
       continue;
     }
     // SQLite bracket-quoted identifier `[...]` (do not skip in PG/MySQL so `arr[:idx]` still matches)
-    if (dialect === "sqlite" && ch === "[") {
+    if ((dialect === "sqlite" || dialect === "mssql") && ch === "[") {
       const closeBracket = sql.indexOf("]", i + 1);
       i = closeBracket === -1 ? sql.length : closeBracket + 1;
       continue;
@@ -270,12 +270,16 @@ export function formatSqlParamLiteral(entry: SqlParamValue, dialect: SqlDialect)
   if (entry.type === "boolean") {
     const lower = entry.value.trim().toLowerCase();
     if (lower === "true" || lower === "1" || lower === "yes") {
-      return dialect === "sqlite" ? "1" : "TRUE";
+      return dialect === "sqlite" || dialect === "mssql" ? "1" : "TRUE";
     }
     if (lower === "false" || lower === "0" || lower === "no") {
-      return dialect === "sqlite" ? "0" : "FALSE";
+      return dialect === "sqlite" || dialect === "mssql" ? "0" : "FALSE";
     }
     throw new Error(`Invalid boolean value: "${entry.value}"`);
+  }
+  if (dialect === "mssql") {
+    const escaped = entry.value.replaceAll("'", "''");
+    return `N'${escaped}'`;
   }
   // String literal escaping per dialect
   if (dialect === "mysql" || dialect === "mariadb") {

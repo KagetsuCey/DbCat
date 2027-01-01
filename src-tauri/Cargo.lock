@@ -999,6 +999,7 @@ dependencies = [
  "hex",
  "mysql_async",
  "quick-xml 0.43.0",
+ "ring",
  "rusqlite",
  "russh",
  "rust_xlsxwriter",

@@ -48,7 +48,15 @@ export interface ConnectionOptions {
   proxy: ProxyConfig;
 }
 
-export type DbType = "mysql" | "mariadb" | "postgres" | "sqlite" | "redis" | "clickhouse";
+export type DbType =
+  | "mysql"
+  | "mariadb"
+  | "postgres"
+  | "sqlite"
+  | "redis"
+  | "clickhouse"
+  | "mssql"
+  | "mongodb";
 
 export interface ConnectionGroup {
   id: string;
@@ -1348,6 +1356,135 @@ export async function redisMutateCollection(
 export async function redisFlushDb(connectionId: string, db: number): Promise<void> {
   requireTauri();
   await invoke<void>("redis_flush_db", { connectionId, db });
+}
+
+// ---------- MongoDB Commands ----------
+
+export interface MongoFindResponse {
+  documents_json: string[];
+  total_count: number | null;
+  duration_ms: number;
+  has_more: boolean;
+}
+
+export interface MongoCommandResponse {
+  result_json: string;
+  duration_ms: number;
+}
+
+export async function mongoFindDocuments(params: {
+  connectionId: string;
+  database: string;
+  collection: string;
+  filterJson?: string;
+  sortJson?: string;
+  projectionJson?: string;
+  skip?: number;
+  limit?: number;
+}): Promise<MongoFindResponse> {
+  requireTauri();
+  return invoke<MongoFindResponse>("mongo_find_documents", {
+    connectionId: params.connectionId,
+    database: params.database,
+    collection: params.collection,
+    filterJson: params.filterJson ?? null,
+    sortJson: params.sortJson ?? null,
+    projectionJson: params.projectionJson ?? null,
+    skip: params.skip ?? 0,
+    limit: params.limit ?? 50,
+  });
+}
+
+export async function mongoInsertDocument(
+  connectionId: string,
+  database: string,
+  collection: string,
+  docJson: string,
+): Promise<string> {
+  requireTauri();
+  return invoke<string>("mongo_insert_document", { connectionId, database, collection, docJson });
+}
+
+export async function mongoUpdateDocument(
+  connectionId: string,
+  database: string,
+  collection: string,
+  idJson: string,
+  replacementJson: string,
+): Promise<number> {
+  requireTauri();
+  return invoke<number>("mongo_update_document", {
+    connectionId,
+    database,
+    collection,
+    idJson,
+    replacementJson,
+  });
+}
+
+export async function mongoDeleteDocuments(
+  connectionId: string,
+  database: string,
+  collection: string,
+  idsJson: string[],
+): Promise<number> {
+  requireTauri();
+  return invoke<number>("mongo_delete_documents", {
+    connectionId,
+    database,
+    collection,
+    idsJson,
+  });
+}
+
+export async function mongoCreateCollection(
+  connectionId: string,
+  database: string,
+  collection: string,
+): Promise<void> {
+  requireTauri();
+  await invoke<void>("mongo_create_collection", { connectionId, database, collection });
+}
+
+export async function mongoDropCollection(
+  connectionId: string,
+  database: string,
+  collection: string,
+): Promise<void> {
+  requireTauri();
+  await invoke<void>("mongo_drop_collection", { connectionId, database, collection });
+}
+
+export async function mongoAggregate(
+  connectionId: string,
+  database: string,
+  collection: string,
+  pipelineJson: string,
+  maxDocs?: number,
+): Promise<MongoCommandResponse> {
+  requireTauri();
+  return invoke<MongoCommandResponse>("mongo_aggregate", {
+    connectionId,
+    database,
+    collection,
+    pipelineJson,
+    maxDocs: maxDocs ?? 50,
+  });
+}
+
+export async function mongoRunCommand(
+  connectionId: string,
+  database: string,
+  commandJson: string,
+  confirmDestructive = false,
+): Promise<MongoCommandResponse> {
+  requireTauri();
+  return invoke<MongoCommandResponse>("mongo_run_command", {
+    connectionId,
+    database,
+    commandJson,
+    confirmDestructive,
+  });
 }
 
 export async function redisExecuteCommand(

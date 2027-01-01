@@ -15,6 +15,8 @@ use zeroize::Zeroize;
 
 use crate::crypto::LocalVault;
 use crate::driver::clickhouse;
+use crate::driver::mongo;
+use crate::driver::mssql;
 use crate::driver::er_diagram;
 use crate::driver::manager::{ActiveConnection, ConnectionManager, DriverBackend};
 use crate::driver::mysql;
@@ -2059,6 +2061,8 @@ async fn dispatch_tool(
                 DriverBackend::Postgres(h) => postgres::list_databases(h).await?,
                 DriverBackend::Sqlite(h) => sqlite::list_databases(h).await?,
                 DriverBackend::ClickHouse(h) => clickhouse::list_databases(h).await?,
+                DriverBackend::Mssql(h) => mssql::list_databases(h).await?,
+                DriverBackend::Mongo(h) => mongo::list_databases(h).await?,
                 DriverBackend::Redis(h) => redis::list_redis_databases(h)
                     .await?
                     .into_iter()
@@ -2074,9 +2078,11 @@ async fn dispatch_tool(
             let conn = mgr.ensure_connection(conn_id).await?;
             let schemas = match &conn.backend {
                 DriverBackend::Postgres(h) => postgres::list_schemas(h, db).await?,
+                DriverBackend::Mssql(h) => mssql::list_schemas(h, db).await?,
                 _ => {
                     return Err(AppError::InvalidInput(
-                        "list_schemas is only supported for PostgreSQL connections".into(),
+                        "list_schemas is only supported for PostgreSQL and SQL Server connections"
+                            .into(),
                     ))
                 }
             };
@@ -2093,6 +2099,8 @@ async fn dispatch_tool(
                 DriverBackend::Postgres(h) => postgres::list_database_objects(h, db, schema).await?,
                 DriverBackend::Sqlite(h) => sqlite::list_database_objects(h, db).await?,
                 DriverBackend::ClickHouse(h) => clickhouse::list_database_objects(h, db).await?,
+                DriverBackend::Mssql(h) => mssql::list_database_objects(h, db, schema).await?,
+                DriverBackend::Mongo(h) => mongo::list_database_objects(h, db).await?,
                 DriverBackend::Redis(_) => {
                     return Err(AppError::InvalidInput(
                         "Use redis_inspect for Redis connections".into(),
@@ -2154,6 +2162,60 @@ async fn dispatch_tool(
                         foreign_keys: vec![],
                     };
                     let s = clickhouse::get_table_ddl(h, db, table).await?;
+                    (d, s)
+                }
+                DriverBackend::Mssql(h) => {
+                    let cols = mssql::list_table_columns(h, db, schema, table).await?;
+                    let d = crate::driver::TableDesignDraft {
+                        name: table.to_string(),
+                        engine: "SQL Server".into(),
+                        charset: String::new(),
+                        collation: String::new(),
+                        comment: String::new(),
+                        columns: cols
+                            .into_iter()
+                            .map(|c| crate::driver::ColumnDesign {
+                                original_name: Some(c.name.clone()),
+                                name: c.name,
+                                column_type: c.column_type,
+                                nullable: c.nullable,
+                                primary_key: c.column_key == "PRI",
+                                auto_increment: c.extra == "IDENTITY",
+                                default_value: c.default_value,
+                                comment: c.comment,
+                            })
+                            .collect(),
+                        indexes: vec![],
+                        foreign_keys: vec![],
+                    };
+                    let s = mssql::get_table_ddl(h, db, schema, table).await?;
+                    (d, s)
+                }
+                DriverBackend::Mongo(h) => {
+                    let cols = mongo::list_table_columns(h, db, table).await?;
+                    let d = crate::driver::TableDesignDraft {
+                        name: table.to_string(),
+                        engine: "MongoDB".into(),
+                        charset: String::new(),
+                        collation: String::new(),
+                        comment: String::new(),
+                        columns: cols
+                            .into_iter()
+                            .map(|c| crate::driver::ColumnDesign {
+                                original_name: Some(c.name.clone()),
+                                name: c.name,
+                                column_type: c.column_type,
+                                nullable: c.nullable,
+                                primary_key: c.column_key == "PRI",
+                                auto_increment: false,
+                                default_value: c.default_value,
+                                comment: c.comment,
+                            })
+                            .collect(),
+                        indexes: vec![],
+                        foreign_keys: vec![],
+                    };
+                    let s = mongo::get_table_ddl(h, db, table).await?;
                     (d, s)
                 }
                 DriverBackend::Redis(_) => {
@@ -2218,6 +2280,15 @@ async fn dispatch_tool(
                     clickhouse::execute_statements(h, effective_ro, db, &stmts, Some(max_rows), &qid)
                         .await?
                 }
+                DriverBackend::Mssql(h) => {
+                    mssql::execute_statements(h, effective_ro, db, &stmts, Some(max_rows), |_| {})
+                        .await?
+                }
+                DriverBackend::Mongo(_) => {
+                    return Err(AppError::InvalidInput(
+                        "execute_sql is not supported for MongoDB connections".into(),
+                    ))
+                }
                 DriverBackend::Redis(_) => {
                     return Err(AppError::InvalidInput(
                         "Use redis_inspect for Redis connections".into(),
@@ -2251,6 +2322,14 @@ async fn dispatch_tool(
                 DriverBackend::Sqlite(h) => sqlite::explain_query(h, effective_ro, sql).await?,
                 DriverBackend::ClickHouse(h) => {
                     clickhouse::explain_query(h, effective_ro, db, sql).await?
+                }
+                DriverBackend::Mssql(h) => {
+                    mssql::explain_query(h, effective_ro, db, sql).await?
+                }
+                DriverBackend::Mongo(_) => {
+                    return Err(AppError::InvalidInput(
+                        "explain_sql is not supported for MongoDB connections".into(),
+                    ))
                 }
                 DriverBackend::Redis(_) => {
                     return Err(AppError::InvalidInput(

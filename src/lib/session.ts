@@ -59,6 +59,14 @@ export type PersistedTab =
     }
   | {
       id: string;
+      type: "mongo";
+      connectionId: string;
+      database: string;
+      collection?: string;
+      initialView?: "documents" | "aggregate" | "console";
+    }
+  | {
+      id: string;
       type: "schema_diff";
       initialSource?: {
         connectionId: string;
@@ -152,6 +160,15 @@ export function buildPersistedSession(input: SessionSnapshotInput): PersistedWor
         type: "redis",
         connectionId: tab.connectionId,
         dbIndex: Math.max(0, tab.dbIndex),
+        initialView: tab.initialView,
+      });
+    } else if (tab.type === "mongo") {
+      tabs.push({
+        id: tab.id,
+        type: "mongo",
+        connectionId: tab.connectionId,
+        database: tab.database,
+        collection: tab.collection,
         initialView: tab.initialView,
       });
     } else if (tab.type === "schema_diff") {
@@ -361,6 +378,27 @@ export function sanitizeSession(
           item.initialView === "console" || item.initialView === "info"
             ? item.initialView
             : "browser",
+      });
+    } else if (item.type === "mongo") {
+      if (
+        typeof item.connectionId !== "string" ||
+        !validConnectionIds.has(item.connectionId) ||
+        typeof item.database !== "string" ||
+        !item.database
+      ) {
+        continue;
+      }
+      seenIds.add(item.id);
+      restoredTabs.push({
+        id: item.id,
+        type: "mongo",
+        connectionId: item.connectionId,
+        database: item.database,
+        collection: typeof item.collection === "string" && item.collection ? item.collection : undefined,
+        initialView:
+          item.initialView === "aggregate" || item.initialView === "console"
+            ? item.initialView
+            : "documents",
       });
     } else if (item.type === "schema_diff") {
       const src = item.initialSource;

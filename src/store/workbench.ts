@@ -162,6 +162,15 @@ export interface RedisTab {
   initialView?: "browser" | "console" | "info";
 }
 
+export interface MongoTab {
+  id: string;
+  type: "mongo";
+  connectionId: string;
+  database: string;
+  collection?: string;
+  initialView?: "documents" | "aggregate" | "console";
+}
+
 export interface SchemaDiffTab {
   id: string;
   type: "schema_diff";
@@ -217,6 +226,7 @@ export type WorkbenchTab =
   | TableTab
   | DesignerTab
   | RedisTab
+  | MongoTab
   | SchemaDiffTab
   | DataDiffTab
   | ErDiagramTab;
@@ -314,7 +324,7 @@ function applyLocaleAttr(locale: Locale) {
 }
 
 function createEmptyTableDraft(dbType?: string): TableDesignDraft {
-  if (dbType === "postgres") {
+  if (dbType === "postgres" || dbType === "mssql") {
     return {
       name: "new_table",
       engine: "PostgreSQL",
@@ -528,6 +538,12 @@ interface WorkbenchState {
     connectionId: string,
     dbIndex: number,
     initialView?: "browser" | "console" | "info",
+  ) => void;
+  openMongoTab: (
+    connectionId: string,
+    database: string,
+    collection?: string,
+    initialView?: "documents" | "aggregate" | "console",
   ) => void;
   openSchemaDiffTab: (initialSource?: {
     connectionId: string;
@@ -1320,6 +1336,38 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }));
   },
 
+  openMongoTab: (connectionId, database, collection, initialView = "documents") => {
+    const existing = get().tabs.find(
+      (t): t is MongoTab =>
+        t.type === "mongo" &&
+        t.connectionId === connectionId &&
+        t.database === database &&
+        (t.collection ?? "") === (collection ?? ""),
+    );
+    if (existing) {
+      set((state) => ({
+        activeTabId: existing.id,
+        tabs: state.tabs.map((t) =>
+          t.id === existing.id && t.type === "mongo" ? { ...t, initialView } : t,
+        ),
+      }));
+      return;
+    }
+    const id = `mongo-${connectionId}-${database}-${collection ?? "console"}-${Date.now()}`;
+    const newTab: MongoTab = {
+      id,
+      type: "mongo",
+      connectionId,
+      database,
+      collection,
+      initialView,
+    };
+    set((state) => ({
+      tabs: [...state.tabs, newTab],
+      activeTabId: id,
+    }));
+  },
+
   openSchemaDiffTab: (initialSource) => {
     const id = `schema-diff-${Date.now()}`;
     const newTab: SchemaDiffTab = {
@@ -1374,22 +1422,38 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         get().openRedisTab(requestedConnId, 0, "console");
         return;
       }
+      if (reqConn?.db_type === "mongodb") {
+        get().openMongoTab(
+          requestedConnId,
+          opts?.database ?? reqConn.database_name ?? "admin",
+          undefined,
+          "console",
+        );
+        return;
+      }
     }
     const n = get().queryCounter;
     const id = `query-${n}-${Date.now()}`;
     const defaultConnId =
       opts?.connectionId ??
-      Object.keys(get().connectedIds).find(
-        (cid) => get().connections.find((c) => c.id === cid)?.db_type !== "redis",
-      ) ??
-      get().connections.find((c) => c.db_type !== "redis")?.id ??
+      Object.keys(get().connectedIds).find((cid) => {
+        const dt = get().connections.find((c) => c.id === cid)?.db_type;
+        return dt !== "redis" && dt !== "mongodb";
+      }) ??
+      get().connections.find((c) => c.db_type !== "redis" && c.db_type !== "mongodb")?.id ??
       undefined;
     const conn = defaultConnId ? get().connections.find((c) => c.id === defaultConnId) : undefined;
     const defaultDb =
       opts?.database ??
       conn?.database_name ??
-      (conn?.db_type === "sqlite" ? "main" : undefined);
-    const defaultSchema = opts?.schema ?? (conn?.db_type === "postgres" ? "public" : undefined);
+      (conn?.db_type === "sqlite" ? "main" : conn?.db_type === "mssql" ? "master" : undefined);
+    const defaultSchema =
+      opts?.schema ??
+      (conn?.db_type === "postgres"
+        ? "public"
+        : conn?.db_type === "mssql"
+          ? "dbo"
+          : undefined);
 
     let defaultInitialSql = translate(get().locale, "query.initialSql");
     if (conn?.db_type === "postgres") {
@@ -1398,6 +1462,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       defaultInitialSql = "SELECT sqlite_version() AS version, datetime('now') AS utc_time;\n";
     } else if (conn?.db_type === "clickhouse") {
       defaultInitialSql = "SELECT version() AS version, now() AS server_time;\n";
+    } else if (conn?.db_type === "mssql") {
+      defaultInitialSql = "SELECT @@VERSION AS server_version, DB_NAME() AS current_db;\n";
     }
 
     const newTab: QueryTab = {

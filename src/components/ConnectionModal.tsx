@@ -98,7 +98,9 @@ export function ConnectionModal() {
         rawType === "postgres" ||
         rawType === "sqlite" ||
         rawType === "redis" ||
-        rawType === "clickhouse"
+        rawType === "clickhouse" ||
+        rawType === "mssql" ||
+        rawType === "mongodb"
           ? rawType
           : "mysql";
       setDbType(mappedType);
@@ -211,6 +213,7 @@ export function ConnectionModal() {
 
   const isSqlite = dbType === "sqlite";
   const isRedis = dbType === "redis";
+  const isMongo = dbType === "mongodb";
 
   const handleDbTypeChange = (next: DbType) => {
     setDbType(next);
@@ -224,25 +227,41 @@ export function ConnectionModal() {
       setTlsMode("disabled");
       setSshEnabled(false);
       setProxyEnabled(false);
+    } else if (next === "mssql") {
+      if (["3306", "5432", "6379", "8123", "27017", "0", ""].includes(port)) {
+        setPort("1433");
+      }
+      if (["root", "postgres", "default", "admin", ""].includes(username)) {
+        setUsername("sa");
+      }
+      if (!editing && host === "") setHost("127.0.0.1");
+    } else if (next === "mongodb") {
+      if (["3306", "5432", "6379", "8123", "1433", "0", ""].includes(port)) {
+        setPort("27017");
+      }
+      if (["root", "postgres", "default", "sa"].includes(username)) {
+        setUsername("admin");
+      }
+      if (!editing && host === "") setHost("127.0.0.1");
     } else if (next === "clickhouse") {
-      if (port === "3306" || port === "5432" || port === "6379" || port === "0" || port === "") {
+      if (["3306", "5432", "6379", "1433", "27017", "0", ""].includes(port)) {
         setPort("8123");
       }
-      if (username === "root" || username === "postgres" || username === "") {
+      if (["root", "postgres", "sa", "admin", ""].includes(username)) {
         setUsername("default");
       }
       if (!editing && host === "") setHost("127.0.0.1");
     } else if (next === "redis") {
-      if (port === "3306" || port === "5432" || port === "8123" || port === "0" || port === "") setPort("6379");
-      if (username === "root" || username === "postgres" || username === "default") setUsername("");
+      if (["3306", "5432", "8123", "1433", "27017", "0", ""].includes(port)) setPort("6379");
+      if (["root", "postgres", "default", "sa", "admin"].includes(username)) setUsername("");
       if (!editing && host === "") setHost("127.0.0.1");
     } else if (next === "postgres") {
-      if (port === "3306" || port === "6379" || port === "8123" || port === "0" || port === "") setPort("5432");
-      if (username === "root" || username === "" || username === "default") setUsername("postgres");
+      if (["3306", "6379", "8123", "1433", "27017", "0", ""].includes(port)) setPort("5432");
+      if (["root", "", "default", "sa", "admin"].includes(username)) setUsername("postgres");
       if (!editing && host === "") setHost("127.0.0.1");
     } else {
-      if (port === "5432" || port === "6379" || port === "8123" || port === "0" || port === "") setPort("3306");
-      if (username === "postgres" || username === "" || username === "default") setUsername("root");
+      if (["5432", "6379", "8123", "1433", "27017", "0", ""].includes(port)) setPort("3306");
+      if (["postgres", "", "default", "sa", "admin"].includes(username)) setUsername("root");
       if (!editing && host === "") setHost("127.0.0.1");
     }
   };
@@ -429,7 +448,7 @@ export function ConnectionModal() {
                 <span className="mb-1.5 block text-xs" style={{ color: "var(--text-secondary)" }}>
                   {t("connModal.dbType")}
                 </span>
-                <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
+                <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
                   {DB_ENGINE_LIST.map((eng) => {
                     const active = dbType === eng.id;
                     return (
@@ -575,10 +594,12 @@ export function ConnectionModal() {
                       </span>
                       <input
                         type="text"
-                        required={!isRedis}
+                        required={!isRedis && !isMongo}
                         value={username}
                         onChange={(e) => setUsername(e.target.value)}
-                        placeholder={isRedis ? t("connModal.redisUserPlaceholder") : undefined}
+                        placeholder={
+                          isRedis || isMongo ? t("connModal.redisUserPlaceholder") : undefined
+                        }
                         className="w-full rounded border px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-400"
                         style={inputStyle}
                       />
@@ -639,9 +660,13 @@ export function ConnectionModal() {
                             ? t("connModal.defaultDbPgPlaceholder")
                             : dbType === "clickhouse"
                               ? "default"
-                              : isRedis
-                                ? t("connModal.redisDbPlaceholder")
-                                : t("connModal.databasePlaceholder")
+                              : dbType === "mssql"
+                                ? "master"
+                                : dbType === "mongodb"
+                                  ? "admin"
+                                  : isRedis
+                                    ? t("connModal.redisDbPlaceholder")
+                                    : t("connModal.databasePlaceholder")
                         }
                         className="w-full rounded border px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-400"
                         style={inputStyle}

@@ -83,8 +83,16 @@
 - [x] Databases (`CREATE`/`DROP` with protected DB guards), tables/views/SQL UDFs, columns/indexes (`PRIMARY KEY`/`ORDER BY`/`PARTITION BY`/skipping indices), `SHOW CREATE`, filtered/sorted pagination, read-only SQL execution (`readonly=1` + keyword guard), query cancellation (`KILL QUERY`), `EXPLAIN PLAN`, `system.processes`, and table maintenance (duplicate/rename/truncate/drop).
 - [x] Integrated across `ConnectionModal` (6-engine selector), `DbEngineIcon`, `Sidebar`, `TabWorkspace`, `mcp.rs`, `ai.rs` schema context, and Navicat `.ncx` import.
 
+### Milestone P2B — SQL Server (MSSQL) Support (Completed)
+- [x] Zero-extra-crate pure-Rust async TDS 7.4 driver (`mssql.rs`) with Pre-Login `TdsTlsAdapter` supporting all 4 MSSQL encryption modes (`ENCRYPT_OFF` login-only TLS, `ENCRYPT_ON`, `ENCRYPT_NOT_SUP`, `ENCRYPT_REQ`), custom CA & SNI override over tunnels, `LOGIN7` password obfuscation, and full token stream decoding (`DECIMAL`/`NUMERIC`, `GUID`, `DATE`/`TIME`/`DATETIME2`/`DATETIMEOFFSET`, PLP `MAX`, `NBCROW`).
+- [x] 3-level `Database → Schema → Objects` tree, `[ident]` quoting, `GO` batch splitting, `OBJECT_DEFINITION`, `OFFSET/FETCH` pagination, read-only T-SQL guard, `KILL <spid>` cancellation, `SHOWPLAN_TEXT` explain plans, `sys.dm_exec_sessions` processlist, table maintenance, Navicat `.ncx` (`MSSQL`/`SQLSERVER`) import, MCP & AI schema-context integration, and CodeMirror `MSSQL` + `tsql` formatter dialects.
+
+### Milestone P2C — MongoDB Support (Completed)
+- [x] Zero-extra-crate pure-Rust async `OP_MSG` (`2013`) + BSON + `SCRAM-SHA-256` driver (`mongo.rs`, reusing `ring 0.17` from `Cargo.lock`) with IEEE 754-2008 BID `Decimal128`, Extended JSON round-trip, `authSource=admin` + database fallback, TLS/CA/SNI support, and protected DB guards (`admin`/`local`/`config`).
+- [x] Lazy-loaded `MongoBrowserTab` (Documents JSON/Table toggle + Insert/Edit/Delete + Filter/Sort/Projection/Pagination, Aggregation pipeline runner with read-only `$out`/`$merge` block, Command Console with read-only allowlist & destructive confirmation), `currentOp`/`killOp` processlist integration, Navicat `.ncx` (`MONGODB`/`MONGO`) import, MCP & AI metadata-only schema sampling integration.
+
 ### Upcoming Milestones
-- SQL Server (MSSQL), MongoDB.
+- All Phase P2 engines (ClickHouse, SQL Server, MongoDB) completed.
 
 ## Phase 5 — AI-Native Capabilities & MCP
 

@@ -10,6 +10,8 @@ use crate::crypto::VaultStatus;
 use crate::driver::clickhouse;
 use crate::driver::ddl;
 use crate::driver::manager::{ActiveConnection, CancelHandle, DriverBackend};
+use crate::driver::mongo::{self, MongoHandle};
+use crate::driver::mssql;
 use crate::driver::mutate;
 use crate::driver::mysql;
 use crate::driver::postgres;
@@ -28,9 +30,10 @@ use crate::driver::transfer::{
 use crate::driver::transfer_multi;
 use crate::driver::{
     ColumnInfo, ConnectionConfig, ConnectionOptions, DatabaseObjects, DbType, DestructiveWarning,
-    ExplainPlanResponse, IndexInfo, MutationResult, ObjectDefinitionResponse, PingResult,
-    ProcessInfo, ProxyConfig, QueryExecutionResponse, SshConfig, TableDesignDraft, TableFilter,
-    TableMaintenanceAction, TableMutation, TablePageResponse, TableSort, TlsMode,
+    ExplainPlanResponse, IndexInfo, MongoCommandResponse, MongoFindResponse, MutationResult,
+    ObjectDefinitionResponse, PingResult, ProcessInfo, ProxyConfig, QueryExecutionResponse,
+    SshConfig, TableDesignDraft, TableFilter, TableMaintenanceAction, TableMutation,
+    TablePageResponse, TableSort, TlsMode,
 };
 use crate::error::AppError;
 use crate::navicat::{self, NcxConnectionPreview};
@@ -148,7 +151,7 @@ fn validate_connection_fields(
             "Port must be between 1 and 65535".into(),
         ));
     }
-    if db_type != DbType::Redis && username.trim().is_empty() {
+    if !matches!(db_type, DbType::Redis | DbType::Mongo) && username.trim().is_empty() {
         return Err(AppError::InvalidInput("Username cannot be empty".into()));
     }
     Ok(())
@@ -253,6 +256,8 @@ pub fn get_runtime_info(state: State<'_, AppState>) -> RuntimeInfo {
             DbType::Sqlite.display_name().to_string(),
             DbType::Redis.display_name().to_string(),
             DbType::Clickhouse.display_name().to_string(),
+            DbType::Mssql.display_name().to_string(),
+            DbType::Mongo.display_name().to_string(),
         ],
     }
 }
@@ -587,6 +592,8 @@ pub async fn test_connection(
         DbType::Sqlite => sqlite::ping_config(&config).await,
         DbType::Redis => redis::ping_config(&config).await,
         DbType::Clickhouse => clickhouse::ping_config(&config).await,
+        DbType::Mssql => mssql::ping_config(&config).await,
+        DbType::Mongo => mongo::ping_config(&config).await,
     }
 }
 
@@ -622,6 +629,8 @@ pub async fn list_databases(
         DriverBackend::Sqlite(handle) => sqlite::list_databases(handle).await,
         DriverBackend::Redis(handle) => redis::list_databases(handle).await,
         DriverBackend::ClickHouse(handle) => clickhouse::list_databases(handle).await,
+        DriverBackend::Mssql(handle) => mssql::list_databases(handle).await,
+        DriverBackend::Mongo(handle) => mongo::list_databases(handle).await,
     }
 }
 
@@ -634,10 +643,12 @@ pub async fn list_schemas(
     let active = ensure_active_connection(&state, &connection_id).await?;
     match &active.backend {
         DriverBackend::Postgres(handle) => postgres::list_schemas(handle, &database).await,
+        DriverBackend::Mssql(handle) => mssql::list_schemas(handle, &database).await,
         DriverBackend::Mysql(_)
         | DriverBackend::Sqlite(_)
         | DriverBackend::Redis(_)
-        | DriverBackend::ClickHouse(_) => Ok(Vec::new()),
+        | DriverBackend::ClickHouse(_)
+        | DriverBackend::Mongo(_) => Ok(Vec::new()),
     }
 }
 
@@ -658,6 +669,10 @@ pub async fn list_database_objects(
         DriverBackend::ClickHouse(handle) => {
             clickhouse::list_database_objects(handle, &database).await
         }
+        DriverBackend::Mssql(handle) => {
+            mssql::list_database_objects(handle, &database, schema.as_deref()).await
+        }
+        DriverBackend::Mongo(handle) => mongo::list_database_objects(handle, &database).await,
         DriverBackend::Redis(_) => Err(AppError::InvalidInput(
             "SQL objects are not applicable to Redis connections".into(),
         )),
@@ -683,6 +698,12 @@ pub async fn list_table_columns(
         }
         DriverBackend::ClickHouse(handle) => {
             clickhouse::list_table_columns(handle, &database, &table).await
+        }
+        DriverBackend::Mssql(handle) => {
+            mssql::list_table_columns(handle, &database, schema.as_deref(), &table).await
+        }
+        DriverBackend::Mongo(handle) => {
+            mongo::list_table_columns(handle, &database, &table).await
         }
         DriverBackend::Redis(_) => Err(AppError::InvalidInput(
             "Table columns are not applicable to Redis connections".into(),
@@ -710,6 +731,12 @@ pub async fn list_table_indexes(
         DriverBackend::ClickHouse(handle) => {
             clickhouse::list_table_indexes(handle, &database, &table).await
         }
+        DriverBackend::Mssql(handle) => {
+            mssql::list_table_indexes(handle, &database, schema.as_deref(), &table).await
+        }
+        DriverBackend::Mongo(handle) => {
+            mongo::list_table_indexes(handle, &database, &table).await
+        }
         DriverBackend::Redis(_) => Err(AppError::InvalidInput(
             "Table indexes are not applicable to Redis connections".into(),
         )),
@@ -734,6 +761,10 @@ pub async fn get_table_ddl(
         DriverBackend::ClickHouse(handle) => {
             clickhouse::get_table_ddl(handle, &database, &table).await
         }
+        DriverBackend::Mssql(handle) => {
+            mssql::get_table_ddl(handle, &database, schema.as_deref(), &table).await
+        }
+        DriverBackend::Mongo(handle) => mongo::get_table_ddl(handle, &database, &table).await,
         DriverBackend::Redis(_) => Err(AppError::InvalidInput(
             "Table DDL is not applicable to Redis connections".into(),
         )),
@@ -770,6 +801,19 @@ pub async fn get_object_definition(
         }
         DriverBackend::ClickHouse(handle) => {
             clickhouse::get_object_definition(handle, &database, &normalized_type, &name).await?
+        }
+        DriverBackend::Mssql(handle) => {
+            mssql::get_object_definition(
+                handle,
+                &database,
+                schema.as_deref(),
+                &normalized_type,
+                &name,
+            )
+            .await?
+        }
+        DriverBackend::Mongo(handle) => {
+            mongo::get_table_ddl(handle, &database, &name).await?
         }
         DriverBackend::Redis(_) => {
             return Err(AppError::InvalidInput(
@@ -850,6 +894,31 @@ pub async fn browse_table(
             )
             .await
         }
+        DriverBackend::Mssql(handle) => {
+            mssql::browse_table(
+                handle,
+                &database,
+                schema.as_deref(),
+                &table,
+                page,
+                page_size,
+                filters.as_deref().unwrap_or(&[]),
+                sort.as_ref(),
+            )
+            .await
+        }
+        DriverBackend::Mongo(handle) => {
+            mongo::browse_table(
+                handle,
+                &database,
+                &table,
+                page,
+                page_size,
+                filters.as_deref().unwrap_or(&[]),
+                sort.as_ref(),
+            )
+            .await
+        }
         DriverBackend::Redis(_) => Err(AppError::InvalidInput(
             "SQL table browsing is not applicable to Redis connections".into(),
         )),
@@ -874,8 +943,8 @@ pub fn preview_table_mutations(
         }
         DbType::Postgres => postgres::preview_mutations_sql(schema.as_deref(), &table, &mutations),
         DbType::Sqlite => sqlite::preview_mutations_sql(&database, &table, &mutations),
-        DbType::Redis | DbType::Clickhouse => Err(AppError::InvalidInput(
-            "SQL mutation preview is not supported for Redis or ClickHouse connections".into(),
+        DbType::Redis | DbType::Clickhouse | DbType::Mssql | DbType::Mongo => Err(AppError::InvalidInput(
+            "SQL mutation preview is not supported for this connection type".into(),
         )),
     }
 }
@@ -908,8 +977,11 @@ pub async fn apply_table_mutations(
         DriverBackend::Sqlite(handle) => {
             sqlite::apply_mutations(handle, active.read_only, &database, &table, &mutations).await
         }
-        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
-            "Row mutations are not supported for Redis or ClickHouse connections".into(),
+        DriverBackend::Redis(_)
+        | DriverBackend::ClickHouse(_)
+        | DriverBackend::Mssql(_)
+        | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
+            "Row mutations are not supported for this connection type".into(),
         )),
     }
 }
@@ -929,8 +1001,11 @@ pub async fn get_table_design(
             postgres::get_table_design(handle, &database, schema.as_deref(), &table).await
         }
         DriverBackend::Sqlite(handle) => sqlite::get_table_design(handle, &database, &table).await,
-        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
-            "Visual table designer is not supported for Redis or ClickHouse connections".into(),
+        DriverBackend::Redis(_)
+        | DriverBackend::ClickHouse(_)
+        | DriverBackend::Mssql(_)
+        | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
+            "Visual table designer is not supported for this connection type".into(),
         )),
     }
 }
@@ -960,8 +1035,8 @@ pub fn preview_table_design_ddl(
             Some(orig) => sqlite::generate_alter_table_sql(&database, orig, &draft),
             None => sqlite::generate_create_table_sql(&database, &draft),
         },
-        DbType::Redis | DbType::Clickhouse => Err(AppError::InvalidInput(
-            "Table DDL preview is not supported for Redis or ClickHouse connections".into(),
+        DbType::Redis | DbType::Clickhouse | DbType::Mssql | DbType::Mongo => Err(AppError::InvalidInput(
+            "Table DDL preview is not supported for this connection type".into(),
         )),
     }
 }
@@ -996,8 +1071,11 @@ pub async fn apply_table_design(
             sqlite::apply_table_design(handle, active.read_only, &database, original.as_ref(), &draft)
                 .await
         }
-        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
-            "Visual table design DDL is not supported for Redis or ClickHouse connections".into(),
+        DriverBackend::Redis(_)
+        | DriverBackend::ClickHouse(_)
+        | DriverBackend::Mssql(_)
+        | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
+            "Visual table design DDL is not supported for this connection type".into(),
         )),
     }
 }
@@ -1033,6 +1111,20 @@ pub async fn table_maintenance(
         DriverBackend::ClickHouse(handle) => {
             clickhouse::table_maintenance(handle, active.read_only, &database, &table, &action)
                 .await
+        }
+        DriverBackend::Mssql(handle) => {
+            mssql::table_maintenance(
+                handle,
+                active.read_only,
+                &database,
+                schema.as_deref(),
+                &table,
+                &action,
+            )
+            .await
+        }
+        DriverBackend::Mongo(handle) => {
+            mongo::table_maintenance(handle, active.read_only, &database, &table, &action).await
         }
         DriverBackend::Redis(_) => Err(AppError::InvalidInput(
             "SQL table maintenance is not applicable to Redis connections".into(),
@@ -1176,6 +1268,45 @@ pub async fn execute_sql(
             )
             .await
         }
+        DriverBackend::Mssql(handle) => {
+            let (tx, rx) = tokio::sync::oneshot::channel::<i32>();
+            let qid = query_id.clone();
+            let h_clone = handle.clone();
+            let reg_handle = tokio::spawn({
+                let manager = manager.clone();
+                async move {
+                    if let Ok(spid) = rx.await {
+                        if spid > 50 {
+                            manager
+                                .register_running_query(
+                                    qid,
+                                    CancelHandle::Mssql {
+                                        handle: h_clone,
+                                        spid,
+                                    },
+                                )
+                                .await;
+                        }
+                    }
+                }
+            });
+            let res = mssql::execute_statements(
+                handle,
+                active.read_only,
+                database.as_deref(),
+                &statements,
+                max_rows,
+                move |spid| {
+                    let _ = tx.send(spid);
+                },
+            )
+            .await;
+            let _ = reg_handle.await;
+            res
+        }
+        DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
+            "Use the MongoDB browser or command console for MongoDB connections".into(),
+        )),
         DriverBackend::Redis(_) => Err(AppError::InvalidInput(
             "Use the Redis command console for Redis connections".into(),
         )),
@@ -1323,8 +1454,11 @@ pub async fn export_table(
             )
             .await
         }
-        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
-            "Table export is not yet supported for Redis or ClickHouse connections".into(),
+        DriverBackend::Redis(_)
+        | DriverBackend::ClickHouse(_)
+        | DriverBackend::Mssql(_)
+        | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
+            "Table export is not yet supported for this connection type".into(),
         )),
     };
     state.transfers.unregister(&task_id).await;
@@ -1412,8 +1546,11 @@ pub async fn export_query(
             )
             .await
         }
-        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
-            "SQL query export is not yet supported for Redis or ClickHouse connections".into(),
+        DriverBackend::Redis(_)
+        | DriverBackend::ClickHouse(_)
+        | DriverBackend::Mssql(_)
+        | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
+            "SQL query export is not yet supported for this connection type".into(),
         )),
     };
     state.transfers.unregister(&task_id).await;
@@ -1495,8 +1632,11 @@ pub async fn export_database_sql(
             )
             .await
         }
-        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
-            "SQL dump export is not yet supported for Redis or ClickHouse connections".into(),
+        DriverBackend::Redis(_)
+        | DriverBackend::ClickHouse(_)
+        | DriverBackend::Mssql(_)
+        | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
+            "SQL dump export is not yet supported for this connection type".into(),
         )),
     };
     state.transfers.unregister(&task_id).await;
@@ -1600,8 +1740,11 @@ pub async fn import_table_data(
             )
             .await
         }
-        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
-            "Table data import is not yet supported for Redis or ClickHouse connections".into(),
+        DriverBackend::Redis(_)
+        | DriverBackend::ClickHouse(_)
+        | DriverBackend::Mssql(_)
+        | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
+            "Table data import is not yet supported for this connection type".into(),
         )),
     };
     state.transfers.unregister(&task_id).await;
@@ -1680,8 +1823,11 @@ pub async fn import_sql_file(
             )
             .await
         }
-        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
-            "SQL file import is not yet supported for Redis or ClickHouse connections".into(),
+        DriverBackend::Redis(_)
+        | DriverBackend::ClickHouse(_)
+        | DriverBackend::Mssql(_)
+        | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
+            "SQL file import is not yet supported for this connection type".into(),
         )),
     };
     state.transfers.unregister(&task_id).await;
@@ -1899,6 +2045,12 @@ pub async fn explain_sql(
         DriverBackend::ClickHouse(handle) => {
             clickhouse::explain_query(handle, active.read_only, database.as_deref(), &sql).await
         }
+        DriverBackend::Mssql(handle) => {
+            mssql::explain_query(handle, active.read_only, database.as_deref(), &sql).await
+        }
+        DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
+            "Use the MongoDB command console with { explain: ... } for MongoDB connections".into(),
+        )),
         DriverBackend::Redis(_) => Err(AppError::InvalidInput(
             "EXPLAIN is not applicable to Redis connections".into(),
         )),
@@ -1916,6 +2068,8 @@ pub async fn list_processlist(
         DriverBackend::Postgres(handle) => postgres::list_processlist(handle).await,
         DriverBackend::Redis(handle) => redis::list_processlist(handle).await,
         DriverBackend::ClickHouse(handle) => clickhouse::list_processlist(handle).await,
+        DriverBackend::Mssql(handle) => mssql::list_processlist(handle).await,
+        DriverBackend::Mongo(handle) => mongo::list_processlist(handle).await,
         DriverBackend::Sqlite(_) => Err(AppError::InvalidInput(
             "Processlist is not supported for SQLite connections".into(),
         )),
@@ -1942,6 +2096,12 @@ pub async fn kill_session(
         }
         DriverBackend::ClickHouse(handle) => {
             clickhouse::kill_session(handle, active.read_only, process_id).await
+        }
+        DriverBackend::Mssql(handle) => {
+            mssql::kill_session(handle, active.read_only, &process_id.to_string()).await
+        }
+        DriverBackend::Mongo(handle) => {
+            mongo::kill_session(handle, active.read_only, &process_id.to_string()).await
         }
         DriverBackend::Sqlite(_) => Err(AppError::InvalidInput(
             "Processlist session termination is not supported for SQLite connections".into(),
@@ -2577,9 +2737,14 @@ pub async fn create_database(
             postgres::create_database(handle, &name, charset.as_deref()).await
         }
         DriverBackend::ClickHouse(handle) => clickhouse::create_database(handle, &name).await,
+        DriverBackend::Mssql(handle) => {
+            mssql::create_database(handle, active.read_only, &name).await
+        }
+        DriverBackend::Mongo(handle) => {
+            mongo::create_database(handle, active.read_only, &name).await
+        }
         DriverBackend::Sqlite(_) | DriverBackend::Redis(_) => Err(AppError::InvalidInput(
-            "CREATE DATABASE is only supported for MySQL, MariaDB, PostgreSQL, and ClickHouse"
-                .into(),
+            "CREATE DATABASE is not supported for SQLite or Redis".into(),
         )),
     }
 }
@@ -2605,9 +2770,14 @@ pub async fn drop_database(
         DriverBackend::Mysql(pool) => mysql::drop_database(pool, &database).await,
         DriverBackend::Postgres(handle) => postgres::drop_database(handle, &database).await,
         DriverBackend::ClickHouse(handle) => clickhouse::drop_database(handle, &database).await,
+        DriverBackend::Mssql(handle) => {
+            mssql::drop_database(handle, active.read_only, &database).await
+        }
+        DriverBackend::Mongo(handle) => {
+            mongo::drop_database(handle, active.read_only, &database).await
+        }
         DriverBackend::Sqlite(_) | DriverBackend::Redis(_) => Err(AppError::InvalidInput(
-            "DROP DATABASE is only supported for MySQL, MariaDB, PostgreSQL, and ClickHouse"
-                .into(),
+            "DROP DATABASE is not supported for SQLite or Redis".into(),
         )),
     }
 }
@@ -2632,8 +2802,11 @@ pub async fn create_schema(
     }
     match &active.backend {
         DriverBackend::Postgres(handle) => postgres::create_schema(handle, &database, &schema).await,
+        DriverBackend::Mssql(handle) => {
+            mssql::create_schema(handle, active.read_only, &database, &schema).await
+        }
         _ => Err(AppError::InvalidInput(
-            "CREATE SCHEMA is only supported for PostgreSQL".into(),
+            "CREATE SCHEMA is only supported for PostgreSQL and SQL Server".into(),
         )),
     }
 }
@@ -2661,8 +2834,160 @@ pub async fn drop_schema(
         DriverBackend::Postgres(handle) => {
             postgres::drop_schema(handle, &database, &schema, cascade).await
         }
+        DriverBackend::Mssql(handle) => {
+            mssql::drop_schema(handle, active.read_only, &database, &schema).await
+        }
         _ => Err(AppError::InvalidInput(
-            "DROP SCHEMA is only supported for PostgreSQL".into(),
+            "DROP SCHEMA is only supported for PostgreSQL and SQL Server".into(),
         )),
     }
+}
+
+// ---------- Milestone P2C: MongoDB Commands ----------
+
+async fn ensure_mongo_handle(
+    state: &State<'_, AppState>,
+    connection_id: &str,
+) -> Result<(MongoHandle, bool), AppError> {
+    let active = ensure_active_connection(state, connection_id).await?;
+    match active.backend {
+        DriverBackend::Mongo(handle) => Ok((handle, active.read_only)),
+        _ => Err(AppError::InvalidInput(
+            "Connection is not a MongoDB instance".into(),
+        )),
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn mongo_find_documents(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    collection: String,
+    filter_json: Option<String>,
+    sort_json: Option<String>,
+    projection_json: Option<String>,
+    skip: Option<u64>,
+    limit: Option<u32>,
+) -> Result<MongoFindResponse, AppError> {
+    let (handle, _) = ensure_mongo_handle(&state, &connection_id).await?;
+    mongo::find_documents(
+        &handle,
+        &database,
+        &collection,
+        filter_json.as_deref().unwrap_or(""),
+        sort_json.as_deref().unwrap_or(""),
+        projection_json.as_deref().unwrap_or(""),
+        skip.unwrap_or(0),
+        limit.unwrap_or(50),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn mongo_insert_document(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    collection: String,
+    doc_json: String,
+) -> Result<String, AppError> {
+    let (handle, read_only) = ensure_mongo_handle(&state, &connection_id).await?;
+    mongo::insert_document(&handle, read_only, &database, &collection, &doc_json).await
+}
+
+#[tauri::command]
+pub async fn mongo_update_document(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    collection: String,
+    id_json: String,
+    replacement_json: String,
+) -> Result<u64, AppError> {
+    let (handle, read_only) = ensure_mongo_handle(&state, &connection_id).await?;
+    mongo::update_document(
+        &handle,
+        read_only,
+        &database,
+        &collection,
+        &id_json,
+        &replacement_json,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn mongo_delete_documents(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    collection: String,
+    ids_json: Vec<String>,
+) -> Result<u64, AppError> {
+    let (handle, read_only) = ensure_mongo_handle(&state, &connection_id).await?;
+    mongo::delete_documents(&handle, read_only, &database, &collection, &ids_json).await
+}
+
+#[tauri::command]
+pub async fn mongo_create_collection(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    collection: String,
+) -> Result<(), AppError> {
+    let (handle, read_only) = ensure_mongo_handle(&state, &connection_id).await?;
+    mongo::create_collection(&handle, read_only, &database, &collection).await
+}
+
+#[tauri::command]
+pub async fn mongo_drop_collection(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    collection: String,
+) -> Result<(), AppError> {
+    let (handle, read_only) = ensure_mongo_handle(&state, &connection_id).await?;
+    mongo::drop_collection(&handle, read_only, &database, &collection).await
+}
+
+#[tauri::command]
+pub async fn mongo_aggregate(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    collection: String,
+    pipeline_json: String,
+    max_docs: Option<u32>,
+) -> Result<MongoCommandResponse, AppError> {
+    let (handle, read_only) = ensure_mongo_handle(&state, &connection_id).await?;
+    mongo::aggregate(
+        &handle,
+        read_only,
+        &database,
+        &collection,
+        &pipeline_json,
+        max_docs.unwrap_or(50),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn mongo_run_command(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    command_json: String,
+    confirm_destructive: Option<bool>,
+) -> Result<MongoCommandResponse, AppError> {
+    let (handle, read_only) = ensure_mongo_handle(&state, &connection_id).await?;
+    mongo::run_command(
+        &handle,
+        read_only,
+        &database,
+        &command_json,
+        confirm_destructive.unwrap_or(false),
+    )
+    .await
 }
