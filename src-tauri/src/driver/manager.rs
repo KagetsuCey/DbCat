@@ -6,6 +6,7 @@ use mysql_async::prelude::Queryable;
 use mysql_async::Pool;
 use tokio::sync::{Mutex, RwLock};
 
+use crate::driver::clickhouse::{self, ClickHouseHandle};
 use crate::driver::postgres::{self, PostgresHandle};
 use crate::driver::redis::{self, RedisHandle};
 use crate::driver::sqlite::{self, SqliteHandle};
@@ -19,6 +20,7 @@ pub enum DriverBackend {
     Postgres(PostgresHandle),
     Sqlite(SqliteHandle),
     Redis(RedisHandle),
+    ClickHouse(ClickHouseHandle),
 }
 
 #[derive(Clone)]
@@ -44,6 +46,9 @@ impl ActiveConnection {
             DriverBackend::Redis(handle) => {
                 handle.disconnect().await;
             }
+            DriverBackend::ClickHouse(_) => {
+                // Stateless HTTP/HTTPS client; no persistent pool to drain.
+            }
         }
         if let Some(t_arc) = &self.tunnel {
             if let Some(t) = t_arc.lock().await.take() {
@@ -63,6 +68,10 @@ pub enum CancelHandle {
         cancel_token: tokio_postgres::CancelToken,
         config: Arc<ConnectionConfig>,
         local_port: Option<u16>,
+    },
+    ClickHouse {
+        handle: ClickHouseHandle,
+        query_id_prefix: String,
     },
 }
 
@@ -133,6 +142,18 @@ impl ConnectionManager {
                 let res = tokio::time::timeout(timeout_dur, redis::connect(config, local_port)).await;
                 match res {
                     Ok(Ok((handle, ping))) => Ok((DriverBackend::Redis(handle), ping)),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(AppError::Driver(format!(
+                        "Connection timed out after {}s",
+                        timeout_dur.as_secs()
+                    ))),
+                }
+            }
+            DbType::Clickhouse => {
+                let res =
+                    tokio::time::timeout(timeout_dur, clickhouse::connect(config, local_port)).await;
+                match res {
+                    Ok(Ok((handle, ping))) => Ok((DriverBackend::ClickHouse(handle), ping)),
                     Ok(Err(err)) => Err(err),
                     Err(_) => Err(AppError::Driver(format!(
                         "Connection timed out after {}s",
@@ -239,6 +260,13 @@ impl ConnectionManager {
                 local_port,
             } => {
                 postgres::cancel_with_token(&cancel_token, &config, local_port).await?;
+                Ok(true)
+            }
+            CancelHandle::ClickHouse {
+                handle,
+                query_id_prefix,
+            } => {
+                clickhouse::cancel_query_by_prefix(&handle, &query_id_prefix).await?;
                 Ok(true)
             }
         }

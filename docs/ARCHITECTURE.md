@@ -11,6 +11,7 @@ DbCat is a lightweight, cross-platform, **portable-first** desktop database tool
   - **PostgreSQL**: `tokio-postgres 0.7` (`with-chrono-0_4`, `with-serde_json-1`, `with-uuid-1`) + `tokio-postgres-rustls 0.14` (`ring`, SNI override over tunnels), per-database cached `Arc<Client>` + dedicated sessions for transactions/queries/EXPLAIN.
   - **SQLite**: Already-bundled `rusqlite 0.44` executed off-thread via `tokio::task::spawn_blocking`, enforcing `SQLITE_OPEN_READ_ONLY` when read-only.
   - **Redis**: Zero-extra-crate pure-Rust async RESP2 client (`redis.rs`) over `tokio::net::TcpStream` + `tokio-rustls` (`ring`, SNI override over tunnels), supporting plain/TLS, ACL/legacy `AUTH`, pipelined `SCAN`/`TYPE`/`TTL`, all 6 core data types (`string`/`hash`/`list`/`set`/`zset`/`stream`), read-only & destructive command guards, `INFO`, and `CLIENT LIST`/`CLIENT KILL`.
+  - **ClickHouse**: Zero-extra-crate pure-Rust async HTTP/HTTPS client (`clickhouse.rs`) over `tokio::net::TcpStream` + `tokio-rustls` (`ring`, custom CA & SNI override over tunnels), using `X-ClickHouse-User`/`X-ClickHouse-Key` headers (never in URL), `JSONCompact` with `output_format_json_quote_64bit_integers=1` precision-safe decoding (`UInt64`/`Int128`/`Decimal`/`Nullable`/`LowCardinality`/`Array`/`Map`/`DateTime`), chunked response streaming (64 MB cap), `readonly=1` + keyword guard, query cancellation (`KILL QUERY`), `EXPLAIN PLAN`, `system.processes`, table maintenance, MCP & AI schema-context integration.
   - **Tunneling & Proxy**: Pure-Rust `russh 0.67` SSH tunneling and HTTP/HTTPS/SOCKS5 proxy chaining (`tokio-rustls` + `ring`), shared across MySQL/MariaDB, PostgreSQL, and Redis.
 - **Frontend**: React 19, TypeScript 7, Vite 8 (dev port `34210`), Tailwind CSS v4, Zustand, `lucide-react`.
 - **Editor, Grid & Lazy Chunking**:
@@ -118,6 +119,7 @@ Env-driven `#[ignore]` integration tests verify plain/TLS ping, metadata, DDL, f
 - MySQL / MariaDB (`driver::mysql::tests::live_e2e_suite`): `DBCAT_TEST_HOST`, `DBCAT_TEST_PORT`, `DBCAT_TEST_TYPE` (`mysql` or `mariadb`), `DBCAT_TEST_USER`, `DBCAT_TEST_PASS`.
 - PostgreSQL (`driver::postgres::tests::live_pg_e2e_suite`, `driver::schema_diff::tests::live_pg_schema_diff_e2e`, `driver::mock_data::tests::live_pg_mock_and_er_e2e`): `DBCAT_PG_HOST`, `DBCAT_PG_PORT`, `DBCAT_PG_USER`, `DBCAT_PG_PASS` (optional `DBCAT_PG_DB`).
 - Redis (`driver::redis::tests::live_redis_e2e_suite`): `DBCAT_REDIS_HOST`, `DBCAT_REDIS_PORT`, `DBCAT_REDIS_PASS` (optional `DBCAT_REDIS_USER`).
+- ClickHouse (`driver::clickhouse::tests::live_clickhouse_e2e_suite`): `DBCAT_CH_HOST`, `DBCAT_CH_PORT`, `DBCAT_CH_USER`, `DBCAT_CH_PASS`.
 
 Pass target credentials strictly via per-command environment variables (or a gitignored local `.env.test.local` loaded into the process environment — never commit credentials into the repo):
 

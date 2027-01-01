@@ -1396,6 +1396,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       defaultInitialSql = "SELECT version() AS version, NOW() AS server_time;\n";
     } else if (conn?.db_type === "sqlite") {
       defaultInitialSql = "SELECT sqlite_version() AS version, datetime('now') AS utc_time;\n";
+    } else if (conn?.db_type === "clickhouse") {
+      defaultInitialSql = "SELECT version() AS version, now() AS server_time;\n";
     }
 
     const newTab: QueryTab = {

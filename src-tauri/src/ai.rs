@@ -16,7 +16,7 @@ use zeroize::Zeroize;
 use crate::crypto::LocalVault;
 use crate::driver::manager::{ActiveConnection, DriverBackend};
 use crate::driver::proxy::{connect_via_proxy, BoxedStream, NoCertificateVerification};
-use crate::driver::{mysql, postgres, sqlite, DbType, ProxyConfig, TableDesignDraft};
+use crate::driver::{clickhouse, mysql, postgres, sqlite, DbType, ProxyConfig, TableDesignDraft};
 use crate::error::AppError;
 use crate::storage::LocalStorage;
 
@@ -1026,6 +1026,7 @@ pub async fn collect_schema_context(
         DriverBackend::Mysql(pool) => mysql::list_database_objects(pool, database).await?,
         DriverBackend::Postgres(h) => postgres::list_database_objects(h, database, schema).await?,
         DriverBackend::Sqlite(h) => sqlite::list_database_objects(h, database).await?,
+        DriverBackend::ClickHouse(h) => clickhouse::list_database_objects(h, database).await?,
         DriverBackend::Redis(_) => return Ok((String::new(), Vec::new())),
     };
     let kw = extract_keywords(hint_text);
@@ -1067,6 +1068,31 @@ pub async fn collect_schema_context(
                         postgres::get_table_design(&h, &db, sch.as_deref(), &tbl).await
                     }
                     DriverBackend::Sqlite(h) => sqlite::get_table_design(&h, &db, &tbl).await,
+                    DriverBackend::ClickHouse(h) => {
+                        let cols = clickhouse::list_table_columns(&h, &db, &tbl).await?;
+                        Ok(TableDesignDraft {
+                            name: tbl,
+                            engine: "ClickHouse".into(),
+                            charset: String::new(),
+                            collation: String::new(),
+                            comment: String::new(),
+                            columns: cols
+                                .into_iter()
+                                .map(|c| crate::driver::ColumnDesign {
+                                    original_name: Some(c.name.clone()),
+                                    name: c.name,
+                                    column_type: c.column_type,
+                                    nullable: c.nullable,
+                                    primary_key: c.column_key == "PRI",
+                                    auto_increment: false,
+                                    default_value: c.default_value,
+                                    comment: c.comment,
+                                })
+                                .collect(),
+                            indexes: vec![],
+                            foreign_keys: vec![],
+                        })
+                    }
                     DriverBackend::Redis(_) => unreachable!(),
                 }
             });

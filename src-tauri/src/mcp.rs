@@ -14,6 +14,7 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::crypto::LocalVault;
+use crate::driver::clickhouse;
 use crate::driver::er_diagram;
 use crate::driver::manager::{ActiveConnection, ConnectionManager, DriverBackend};
 use crate::driver::mysql;
@@ -2057,6 +2058,7 @@ async fn dispatch_tool(
                 DriverBackend::Mysql(pool) => mysql::list_databases(pool).await?,
                 DriverBackend::Postgres(h) => postgres::list_databases(h).await?,
                 DriverBackend::Sqlite(h) => sqlite::list_databases(h).await?,
+                DriverBackend::ClickHouse(h) => clickhouse::list_databases(h).await?,
                 DriverBackend::Redis(h) => redis::list_redis_databases(h)
                     .await?
                     .into_iter()
@@ -2090,6 +2092,7 @@ async fn dispatch_tool(
                 DriverBackend::Mysql(pool) => mysql::list_database_objects(pool, db).await?,
                 DriverBackend::Postgres(h) => postgres::list_database_objects(h, db, schema).await?,
                 DriverBackend::Sqlite(h) => sqlite::list_database_objects(h, db).await?,
+                DriverBackend::ClickHouse(h) => clickhouse::list_database_objects(h, db).await?,
                 DriverBackend::Redis(_) => {
                     return Err(AppError::InvalidInput(
                         "Use redis_inspect for Redis connections".into(),
@@ -2124,6 +2127,33 @@ async fn dispatch_tool(
                 DriverBackend::Sqlite(h) => {
                     let d = sqlite::get_table_design(h, db, table).await?;
                     let s = sqlite::get_table_ddl(h, db, table).await?;
+                    (d, s)
+                }
+                DriverBackend::ClickHouse(h) => {
+                    let cols = clickhouse::list_table_columns(h, db, table).await?;
+                    let d = crate::driver::TableDesignDraft {
+                        name: table.to_string(),
+                        engine: "ClickHouse".into(),
+                        charset: String::new(),
+                        collation: String::new(),
+                        comment: String::new(),
+                        columns: cols
+                            .into_iter()
+                            .map(|c| crate::driver::ColumnDesign {
+                                original_name: Some(c.name.clone()),
+                                name: c.name,
+                                column_type: c.column_type,
+                                nullable: c.nullable,
+                                primary_key: c.column_key == "PRI",
+                                auto_increment: false,
+                                default_value: c.default_value,
+                                comment: c.comment,
+                            })
+                            .collect(),
+                        indexes: vec![],
+                        foreign_keys: vec![],
+                    };
+                    let s = clickhouse::get_table_ddl(h, db, table).await?;
                     (d, s)
                 }
                 DriverBackend::Redis(_) => {
@@ -2183,6 +2213,11 @@ async fn dispatch_tool(
                 DriverBackend::Sqlite(h) => {
                     sqlite::execute_statements(h, effective_ro, &stmts, Some(max_rows)).await?
                 }
+                DriverBackend::ClickHouse(h) => {
+                    let qid = format!("mcp-{}", Uuid::new_v4().simple());
+                    clickhouse::execute_statements(h, effective_ro, db, &stmts, Some(max_rows), &qid)
+                        .await?
+                }
                 DriverBackend::Redis(_) => {
                     return Err(AppError::InvalidInput(
                         "Use redis_inspect for Redis connections".into(),
@@ -2214,6 +2249,9 @@ async fn dispatch_tool(
                     postgres::explain_query(h, effective_ro, db, schema, sql).await?
                 }
                 DriverBackend::Sqlite(h) => sqlite::explain_query(h, effective_ro, sql).await?,
+                DriverBackend::ClickHouse(h) => {
+                    clickhouse::explain_query(h, effective_ro, db, sql).await?
+                }
                 DriverBackend::Redis(_) => {
                     return Err(AppError::InvalidInput(
                         "EXPLAIN is only supported for SQL databases".into(),

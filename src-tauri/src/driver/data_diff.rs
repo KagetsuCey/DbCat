@@ -139,9 +139,9 @@ pub struct TableKeySuggestion {
 }
 
 fn ensure_sql_engine(db_type: DbType) -> Result<(), AppError> {
-    if db_type == DbType::Redis {
+    if matches!(db_type, DbType::Redis | DbType::Clickhouse) {
         return Err(AppError::InvalidInput(
-            "Data diff & sync is only supported for SQL databases (MySQL, MariaDB, PostgreSQL, SQLite)"
+            "Data diff & sync is only supported for MySQL, MariaDB, PostgreSQL, and SQLite"
                 .into(),
         ));
     }
@@ -172,7 +172,7 @@ async fn load_table_design(
         DriverBackend::Sqlite(handle) => {
             sqlite::get_table_design(handle, &endpoint.database, endpoint.table.trim()).await
         }
-        DriverBackend::Redis(_) => unreachable!(),
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => unreachable!(),
     }
 }
 
@@ -1062,7 +1062,7 @@ where
                 })
                 .await
         }
-        DriverBackend::Redis(_) => unreachable!(),
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => unreachable!(),
     }
 }
 
@@ -1223,7 +1223,7 @@ pub fn preview_sync_sql(
         DbType::Sqlite => {
             sqlite::preview_mutations_sql(&target.database, target.table.trim(), &ordered)
         }
-        DbType::Redis => unreachable!(),
+        DbType::Redis | DbType::Clickhouse => unreachable!(),
     }
 }
 
@@ -1286,7 +1286,7 @@ pub async fn apply_sync_mutations(
             )
             .await?
         }
-        DriverBackend::Redis(_) => unreachable!(),
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => unreachable!(),
     };
 
     Ok(DataSyncApplyResult {

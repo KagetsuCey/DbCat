@@ -75,7 +75,7 @@ export function DataDiffTab({ tab }: { tab: DataDiffTabState }) {
   const pushToast = useWorkbenchStore((s) => s.pushToast);
 
   const sqlConnections = useMemo(
-    () => connections.filter((c) => c.db_type !== "redis"),
+    () => connections.filter((c) => c.db_type !== "redis" && c.db_type !== "clickhouse"),
     [connections],
   );
 

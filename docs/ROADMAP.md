@@ -78,8 +78,13 @@
 - [x] Cross-engine row-level data diff & sync engine (`data_diff.rs`) supporting MySQL, MariaDB, PostgreSQL, and SQLite (same-engine & cross-engine) with auto PK/unique key inspection, custom key & ignored column configuration, duplicate-key & binary/BLOB guards, normalized numeric/boolean/JSON/datetime comparison, cooperative cancellation & progress events, minimal column `UPDATE` diffs, and atomic transactional sync reusing read-only & `DESTRUCTIVE_DATA_SYNC` confirmation guards.
 - [x] Lazy-loaded `DataDiffTab` UI wired from `TopBar`, `Sidebar` (DB/schema/table context menus), and `CommandPalette`, featuring cell-level diff highlights, side-by-side row inspector, filter/search/selection, capped SQL preview, Copy SQL, Open in Query, and AI Review.
 
+### Milestone P2A — ClickHouse Support (Completed)
+- [x] Zero-extra-crate pure-Rust async HTTP/HTTPS ClickHouse driver (`clickhouse.rs`) with plain/TLS (`rustls`/`ring`, custom CA & SNI override over tunnels), `X-ClickHouse-User`/`X-ClickHouse-Key` auth headers, chunked response reader (64 MB cap), and precision-safe `JSONCompact` decoding (`UInt64`/`Int128`/`Decimal`/`Nullable`/`LowCardinality`/`Array`/`Map`/`DateTime`).
+- [x] Databases (`CREATE`/`DROP` with protected DB guards), tables/views/SQL UDFs, columns/indexes (`PRIMARY KEY`/`ORDER BY`/`PARTITION BY`/skipping indices), `SHOW CREATE`, filtered/sorted pagination, read-only SQL execution (`readonly=1` + keyword guard), query cancellation (`KILL QUERY`), `EXPLAIN PLAN`, `system.processes`, and table maintenance (duplicate/rename/truncate/drop).
+- [x] Integrated across `ConnectionModal` (6-engine selector), `DbEngineIcon`, `Sidebar`, `TabWorkspace`, `mcp.rs`, `ai.rs` schema context, and Navicat `.ncx` import.
+
 ### Upcoming Milestones
-- ClickHouse, MongoDB, SQL Server.
+- SQL Server (MSSQL), MongoDB.
 
 ## Phase 5 — AI-Native Capabilities & MCP
 

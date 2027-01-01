@@ -91,10 +91,11 @@ pub struct SchemaDiffApplyResult {
 }
 
 pub fn check_engine_compatibility(source: DbType, target: DbType) -> Result<(), AppError> {
-    if source == DbType::Redis || target == DbType::Redis {
+    if matches!(source, DbType::Redis | DbType::Clickhouse)
+        || matches!(target, DbType::Redis | DbType::Clickhouse)
+    {
         return Err(AppError::InvalidInput(
-            "Schema diff is only supported for SQL databases (MySQL, MariaDB, PostgreSQL, SQLite)"
-                .into(),
+            "Schema diff is only supported for MySQL, MariaDB, PostgreSQL, and SQLite".into(),
         ));
     }
     let compatible = matches!(
@@ -144,8 +145,8 @@ fn quote_table(
             };
             Ok(format!("{db_q}.{}", quote_double_ident(table.trim())?))
         }
-        DbType::Redis => Err(AppError::InvalidInput(
-            "Redis does not support SQL tables".into(),
+        DbType::Redis | DbType::Clickhouse => Err(AppError::InvalidInput(
+            "Schema diff is not yet supported for Redis or ClickHouse".into(),
         )),
     }
 }
@@ -485,9 +486,9 @@ pub fn diff_table_designs(
     target_tables: &[TableDesignDraft],
     options: &SchemaDiffOptions,
 ) -> Result<(Vec<SchemaDiffItem>, usize), AppError> {
-    if engine == DbType::Redis {
+    if matches!(engine, DbType::Redis | DbType::Clickhouse) {
         return Err(AppError::InvalidInput(
-            "Redis does not support schema diff".into(),
+            "Schema diff is not yet supported for Redis or ClickHouse".into(),
         ));
     }
 
@@ -512,7 +513,7 @@ pub fn diff_table_designs(
                     }
                     DbType::Postgres => postgres::generate_create_table_sql(target_schema, src)?,
                     DbType::Sqlite => sqlite::generate_create_table_sql(target_db, src)?,
-                    DbType::Redis => unreachable!(),
+                    DbType::Redis | DbType::Clickhouse => unreachable!(),
                 };
                 items.push(SchemaDiffItem {
                     id: format!("table:create:{}", src.name.trim()),
@@ -545,7 +546,7 @@ pub fn diff_table_designs(
                     DbType::Sqlite => {
                         sqlite::generate_alter_table_sql(target_db, &aligned_tgt, &aligned_src)?
                     }
-                    DbType::Redis => unreachable!(),
+                    DbType::Redis | DbType::Clickhouse => unreachable!(),
                 };
 
                 if statements.is_empty() {
@@ -750,7 +751,7 @@ pub fn diff_views(
                         ],
                         true,
                     ),
-                    DbType::Redis => unreachable!(),
+                    DbType::Redis | DbType::Clickhouse => unreachable!(),
                 };
                 items.push(SchemaDiffItem {
                     id: format!("view:alter:{}", tgt_name.trim()),
@@ -807,9 +808,9 @@ async fn load_endpoint_schema(
         DriverBackend::Sqlite(handle) => {
             sqlite::list_database_objects(handle, &endpoint.database).await?
         }
-        DriverBackend::Redis(_) => {
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => {
             return Err(AppError::InvalidInput(
-                "Schema diff does not support Redis connections".into(),
+                "Schema diff does not support Redis or ClickHouse connections".into(),
             ));
         }
     };
@@ -831,7 +832,7 @@ async fn load_endpoint_schema(
                     DriverBackend::Sqlite(handle) => {
                         sqlite::get_table_design(&handle, &db, &name).await
                     }
-                    DriverBackend::Redis(_) => unreachable!(),
+                    DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => unreachable!(),
                 }
             });
         }
@@ -859,7 +860,7 @@ async fn load_endpoint_schema(
                         DriverBackend::Sqlite(handle) => {
                             sqlite::get_table_ddl(&handle, &db, &name).await
                         }
-                        DriverBackend::Redis(_) => unreachable!(),
+                        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => unreachable!(),
                     };
                     ddl_res.map(|d| (name, d))
                 });
@@ -980,9 +981,9 @@ pub async fn apply_migration_statements(
         DriverBackend::Sqlite(handle) => {
             sqlite::execute_statements(handle, false, &clean, None).await?;
         }
-        DriverBackend::Redis(_) => {
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => {
             return Err(AppError::InvalidInput(
-                "Schema diff does not support Redis connections".into(),
+                "Schema diff does not support Redis or ClickHouse connections".into(),
             ));
         }
     }

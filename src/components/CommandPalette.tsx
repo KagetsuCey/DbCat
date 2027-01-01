@@ -128,6 +128,7 @@ export function CommandPalette() {
           const cid = Object.keys(databasesByConn).find(
             (id) =>
               connections.find((c) => c.id === id)?.db_type !== "redis" &&
+              connections.find((c) => c.id === id)?.db_type !== "clickhouse" &&
               (databasesByConn[id]?.length ?? 0) > 0,
           );
           if (!cid) return;

@@ -154,6 +154,7 @@ fn map_conn_type(raw: &str) -> (Option<String>, bool, u16) {
         "MSSQL" | "SQLSERVER" => (None, false, 1433),
         "MONGODB" => (None, false, 27017),
         "REDIS" => (Some("redis".into()), true, 6379),
+        "CLICKHOUSE" => (Some("clickhouse".into()), true, 8123),
         _ => (None, false, 3306),
     }
 }

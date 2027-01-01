@@ -44,6 +44,13 @@ export const DB_ENGINE_META: Record<DbType, EngineMeta> = {
     color: "#f43f5e",
     softBg: "rgba(244, 63, 94, 0.16)",
   },
+  clickhouse: {
+    id: "clickhouse",
+    label: "ClickHouse",
+    shortLabel: "CH",
+    color: "#f59e0b",
+    softBg: "rgba(245, 158, 11, 0.16)",
+  },
 };
 
 export const DB_ENGINE_LIST: EngineMeta[] = [
@@ -52,6 +59,7 @@ export const DB_ENGINE_LIST: EngineMeta[] = [
   DB_ENGINE_META.postgres,
   DB_ENGINE_META.sqlite,
   DB_ENGINE_META.redis,
+  DB_ENGINE_META.clickhouse,
 ];
 
 export function getEngineMeta(dbType: string): EngineMeta {
@@ -64,6 +72,8 @@ export function getEngineMeta(dbType: string): EngineMeta {
       return DB_ENGINE_META.sqlite;
     case "redis":
       return DB_ENGINE_META.redis;
+    case "clickhouse":
+      return DB_ENGINE_META.clickhouse;
     default:
       return DB_ENGINE_META.mysql;
   }
@@ -199,6 +209,26 @@ export function DbEngineIcon({ dbType, size = 16, className }: DbEngineIconProps
         <path d="M20.8 11.9V14.1L12 17.4V15.2L20.8 11.9Z" fill="#be123c" />
         <path d="M12 4.6L3.2 8.2L12 11.8L20.8 8.2L12 4.6Z" fill="#fb7185" />
         <path d="M12 6.1L13.1 7.6L15 8.1L13.1 8.7L12 10.2L10.9 8.7L9 8.1L10.9 7.6L12 6.1Z" fill="#ffffff" />
+      </svg>
+    );
+  }
+
+  if (key === "clickhouse") {
+    return (
+      <svg
+        width={size}
+        height={size}
+        viewBox="0 0 24 24"
+        fill="none"
+        className={className}
+        aria-hidden="true"
+      >
+        <rect x="2.5" y="4" width="2.8" height="13.5" rx="0.6" fill="#f59e0b" />
+        <rect x="2.5" y="17.5" width="2.8" height="2.5" rx="0.4" fill="#ef4444" />
+        <rect x="7" y="4" width="2.8" height="16" rx="0.6" fill="#fbbf24" />
+        <rect x="11.5" y="4" width="2.8" height="16" rx="0.6" fill="#f59e0b" />
+        <rect x="16" y="4" width="2.8" height="16" rx="0.6" fill="#fbbf24" />
+        <rect x="20.2" y="9.5" width="2" height="5" rx="0.5" fill="#f59e0b" />
       </svg>
     );
   }

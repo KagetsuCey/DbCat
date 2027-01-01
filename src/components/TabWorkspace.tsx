@@ -1012,6 +1012,7 @@ function TableTabView({ tab }: { tab: TableTab }) {
   }, [tab.filters]);
 
   const conn = connections.find((c) => c.id === tab.connectionId);
+  const isClickHouse = conn?.db_type === "clickhouse";
   const cols = tab.pageData?.result.columns ?? [];
 
   const addFilterRow = () => {
@@ -1083,84 +1084,88 @@ function TableTabView({ tab }: { tab: TableTab }) {
             {t("table.refresh")}
           </button>
 
-          <button
-            type="button"
-            onClick={() =>
-              openExportModal({
-                kind: "table",
-                connectionId: tab.connectionId,
-                database: tab.database,
-                schema: tab.schema,
-                table: tab.table,
-                filters: tab.filters,
-                sort: tab.sort,
-              })
-            }
-            className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
-            style={{
-              borderColor: "var(--border-subtle)",
-              backgroundColor: "var(--bg-elevated)",
-            }}
-          >
-            <Download className="h-3.5 w-3.5" />
-            {t("table.exportBtn")}
-          </button>
+          {!isClickHouse && (
+            <>
+              <button
+                type="button"
+                onClick={() =>
+                  openExportModal({
+                    kind: "table",
+                    connectionId: tab.connectionId,
+                    database: tab.database,
+                    schema: tab.schema,
+                    table: tab.table,
+                    filters: tab.filters,
+                    sort: tab.sort,
+                  })
+                }
+                className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
+                style={{
+                  borderColor: "var(--border-subtle)",
+                  backgroundColor: "var(--bg-elevated)",
+                }}
+              >
+                <Download className="h-3.5 w-3.5" />
+                {t("table.exportBtn")}
+              </button>
 
-          <button
-            type="button"
-            onClick={() =>
-              openImportModal({
-                kind: "table",
-                connectionId: tab.connectionId,
-                database: tab.database,
-                schema: tab.schema,
-                table: tab.table,
-              })
-            }
-            className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
-            style={{
-              borderColor: "var(--border-subtle)",
-              backgroundColor: "var(--bg-elevated)",
-            }}
-          >
-            <Upload className="h-3.5 w-3.5" />
-            {t("table.importBtn")}
-          </button>
+              <button
+                type="button"
+                onClick={() =>
+                  openImportModal({
+                    kind: "table",
+                    connectionId: tab.connectionId,
+                    database: tab.database,
+                    schema: tab.schema,
+                    table: tab.table,
+                  })
+                }
+                className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
+                style={{
+                  borderColor: "var(--border-subtle)",
+                  backgroundColor: "var(--bg-elevated)",
+                }}
+              >
+                <Upload className="h-3.5 w-3.5" />
+                {t("table.importBtn")}
+              </button>
 
-          <button
-            type="button"
-            onClick={() =>
-              openMockDataModal({
-                connectionId: tab.connectionId,
-                database: tab.database,
-                schema: tab.schema,
-                table: tab.table,
-              })
-            }
-            className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
-            style={{
-              borderColor: "var(--border-subtle)",
-              backgroundColor: "var(--bg-elevated)",
-            }}
-          >
-            <Sparkles className="h-3.5 w-3.5" />
-            {t("table.mockData")}
-          </button>
+              <button
+                type="button"
+                onClick={() =>
+                  openMockDataModal({
+                    connectionId: tab.connectionId,
+                    database: tab.database,
+                    schema: tab.schema,
+                    table: tab.table,
+                  })
+                }
+                className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
+                style={{
+                  borderColor: "var(--border-subtle)",
+                  backgroundColor: "var(--bg-elevated)",
+                }}
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {t("table.mockData")}
+              </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              void openDesignTableTab(tab.connectionId, tab.database, tab.table, tab.schema);
-            }}
-            className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
-            style={{
-              borderColor: "var(--border-subtle)",
-              backgroundColor: "var(--bg-elevated)",
-            }}
-          >
-            <Wrench className="h-3.5 w-3.5" />
-            {t("table.design")}
-          </button>
+              <button
+                type="button"
+                onClick={() => {
+                  void openDesignTableTab(tab.connectionId, tab.database, tab.table, tab.schema);
+                }}
+                className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
+                style={{
+                  borderColor: "var(--border-subtle)",
+                  backgroundColor: "var(--bg-elevated)",
+                }}
+              >
+                <Wrench className="h-3.5 w-3.5" />
+                {t("table.design")}
+              </button>
+            </>
+          )}
 
           <button
             type="button"
@@ -1376,7 +1381,7 @@ function TableTabView({ tab }: { tab: TableTab }) {
             onSort={(col) => {
               void toggleTableSort(tab.id, col);
             }}
-            editable
+            editable={!isClickHouse}
             readOnlyConnection={Boolean(conn?.read_only)}
             primaryKeyColumns={tab.pageData.primary_key_columns}
             onPreviewMutations={(mutations) =>

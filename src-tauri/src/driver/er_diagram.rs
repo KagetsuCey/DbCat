@@ -179,10 +179,11 @@ pub async fn load_er_diagram(
     database: &str,
     schema: Option<&str>,
 ) -> Result<ErDiagramResponse, AppError> {
-    if conn.db_type == DbType::Redis {
-        return Err(AppError::InvalidInput(
-            "ER diagram is only supported for SQL databases".into(),
-        ));
+    if matches!(conn.db_type, DbType::Redis | DbType::Clickhouse) {
+        return Err(AppError::InvalidInput(format!(
+            "ER diagram is not yet supported for {} connections",
+            conn.db_type.display_name()
+        )));
     }
     let started = Instant::now();
     let objs = match &conn.backend {
@@ -191,7 +192,7 @@ pub async fn load_er_diagram(
             postgres::list_database_objects(handle, database, schema).await?
         }
         DriverBackend::Sqlite(handle) => sqlite::list_database_objects(handle, database).await?,
-        DriverBackend::Redis(_) => unreachable!(),
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => unreachable!(),
     };
 
     let mut drafts = Vec::with_capacity(objs.tables.len());
@@ -211,7 +212,7 @@ pub async fn load_er_diagram(
                     DriverBackend::Sqlite(handle) => {
                         sqlite::get_table_design(&handle, &db, &name).await
                     }
-                    DriverBackend::Redis(_) => unreachable!(),
+                    DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => unreachable!(),
                 }
             });
         }

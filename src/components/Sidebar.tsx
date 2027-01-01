@@ -60,11 +60,13 @@ type PendingDialog =
 
 const PROTECTED_MYSQL_DBS = new Set(["information_schema", "performance_schema", "mysql", "sys"]);
 const PROTECTED_PG_DBS = new Set(["postgres", "template0", "template1"]);
+const PROTECTED_CH_DBS = new Set(["system", "information_schema", "default"]);
 
 function isProtectedDb(dbType: string, db: string): boolean {
   const lower = db.trim().toLowerCase();
   if (dbType === "postgres") return PROTECTED_PG_DBS.has(lower);
   if (dbType === "mysql" || dbType === "mariadb") return PROTECTED_MYSQL_DBS.has(lower);
+  if (dbType === "clickhouse") return PROTECTED_CH_DBS.has(lower);
   return true;
 }
 
@@ -362,7 +364,10 @@ export function Sidebar() {
     const connKey = `conn:${conn.id}`;
     const canCreateDb =
       isConnected &&
-      (conn.db_type === "mysql" || conn.db_type === "mariadb" || conn.db_type === "postgres");
+      (conn.db_type === "mysql" ||
+        conn.db_type === "mariadb" ||
+        conn.db_type === "postgres" ||
+        conn.db_type === "clickhouse");
     const hostText = conn.db_type === "sqlite" ? conn.host : `${conn.host}:${conn.port}`;
     const items: ContextMenuItem[] = [
       isConnected
@@ -661,69 +666,77 @@ export function Sidebar() {
               },
             ]
           : [
-              {
-                label: t("sidebar.ctxNewTable"),
-                icon: <Plus className="h-3.5 w-3.5" />,
-                disabled: readOnly,
-                onClick: () => openCreateTableTab(connId, db, schema),
-              },
+              ...(dbType !== "clickhouse"
+                ? [
+                    {
+                      label: t("sidebar.ctxNewTable"),
+                      icon: <Plus className="h-3.5 w-3.5" />,
+                      disabled: readOnly,
+                      onClick: () => openCreateTableTab(connId, db, schema),
+                    },
+                  ]
+                : []),
               {
                 label: t("sidebar.actionNewQuery"),
                 icon: <FileCode2 className="h-3.5 w-3.5" />,
                 onClick: () => openQueryTab({ connectionId: connId, database: db, schema }),
               },
-              {
-                label: t("sidebar.ctxExportSqlDump"),
-                icon: <Download className="h-3.5 w-3.5" />,
-                dividerBefore: true,
-                onClick: () => {
-                  const objs = objectsByDb[cacheKey];
-                  openExportModal({
-                    kind: "database",
-                    connectionId: connId,
-                    database: db,
-                    schema,
-                    tables: objs ? objs.tables.map((tbl) => tbl.name) : [],
-                  });
-                },
-              },
-              {
-                label: t("sidebar.ctxImportSqlFile"),
-                icon: <Upload className="h-3.5 w-3.5" />,
-                disabled: readOnly,
-                onClick: () =>
-                  openImportModal({
-                    kind: "sql_file",
-                    connectionId: connId,
-                    database: db,
-                    schema,
-                  }),
-              },
-              {
-                label: t("sidebar.ctxCompareSchema"),
-                icon: <GitCompareArrows className="h-3.5 w-3.5" />,
-                onClick: () =>
-                  openSchemaDiffTab({
-                    connectionId: connId,
-                    database: db,
-                    schema,
-                  }),
-              },
-              {
-                label: t("sidebar.ctxCompareData"),
-                icon: <Repeat2 className="h-3.5 w-3.5" />,
-                onClick: () =>
-                  openDataDiffTab({
-                    connectionId: connId,
-                    database: db,
-                    schema,
-                  }),
-              },
-              {
-                label: t("sidebar.ctxErDiagram"),
-                icon: <GitFork className="h-3.5 w-3.5" />,
-                onClick: () => openErDiagramTab(connId, db, schema),
-              },
+              ...(dbType !== "clickhouse"
+                ? [
+                    {
+                      label: t("sidebar.ctxExportSqlDump"),
+                      icon: <Download className="h-3.5 w-3.5" />,
+                      dividerBefore: true,
+                      onClick: () => {
+                        const objs = objectsByDb[cacheKey];
+                        openExportModal({
+                          kind: "database",
+                          connectionId: connId,
+                          database: db,
+                          schema,
+                          tables: objs ? objs.tables.map((tbl) => tbl.name) : [],
+                        });
+                      },
+                    },
+                    {
+                      label: t("sidebar.ctxImportSqlFile"),
+                      icon: <Upload className="h-3.5 w-3.5" />,
+                      disabled: readOnly,
+                      onClick: () =>
+                        openImportModal({
+                          kind: "sql_file",
+                          connectionId: connId,
+                          database: db,
+                          schema,
+                        }),
+                    },
+                    {
+                      label: t("sidebar.ctxCompareSchema"),
+                      icon: <GitCompareArrows className="h-3.5 w-3.5" />,
+                      onClick: () =>
+                        openSchemaDiffTab({
+                          connectionId: connId,
+                          database: db,
+                          schema,
+                        }),
+                    },
+                    {
+                      label: t("sidebar.ctxCompareData"),
+                      icon: <Repeat2 className="h-3.5 w-3.5" />,
+                      onClick: () =>
+                        openDataDiffTab({
+                          connectionId: connId,
+                          database: db,
+                          schema,
+                        }),
+                    },
+                    {
+                      label: t("sidebar.ctxErDiagram"),
+                      icon: <GitFork className="h-3.5 w-3.5" />,
+                      onClick: () => openErDiagramTab(connId, db, schema),
+                    },
+                  ]
+                : []),
               {
                 label: t("sidebar.ctxCopyName"),
                 icon: <Copy className="h-3.5 w-3.5" />,
@@ -788,7 +801,7 @@ export function Sidebar() {
           void openTableTab(connId, db, table, schema);
         },
       },
-      ...(!isView
+      ...(!isView && dbType !== "clickhouse"
         ? [
             {
               label: t("sidebar.ctxDesignTable"),
@@ -848,20 +861,24 @@ export function Sidebar() {
             defaultPrompt: `Table: ${schema ? `${schema}.` : ""}${table} `,
           }),
       },
-      {
-        label: t("sidebar.ctxExportData"),
-        icon: <Download className="h-3.5 w-3.5" />,
-        dividerBefore: true,
-        onClick: () =>
-          openExportModal({
-            kind: "table",
-            connectionId: connId,
-            database: db,
-            schema,
-            table,
-          }),
-      },
-      ...(!isView
+      ...(dbType !== "clickhouse"
+        ? [
+            {
+              label: t("sidebar.ctxExportData"),
+              icon: <Download className="h-3.5 w-3.5" />,
+              dividerBefore: true,
+              onClick: () =>
+                openExportModal({
+                  kind: "table",
+                  connectionId: connId,
+                  database: db,
+                  schema,
+                  table,
+                }),
+            },
+          ]
+        : []),
+      ...(!isView && dbType !== "clickhouse"
         ? [
             {
               label: t("sidebar.ctxImportData"),
@@ -2038,24 +2055,34 @@ export function Sidebar() {
           title={t("dialog.createDbTitle")}
           inputLabel={t("dialog.createDbNameLabel")}
           selectLabel={
-            pendingDialog.dbType === "postgres"
-              ? t("dialog.createDbEncodingLabel")
-              : t("dialog.createDbCharsetLabel")
+            pendingDialog.dbType === "clickhouse"
+              ? undefined
+              : pendingDialog.dbType === "postgres"
+                ? t("dialog.createDbEncodingLabel")
+                : t("dialog.createDbCharsetLabel")
           }
           selectOptions={
-            pendingDialog.dbType === "postgres"
-              ? [
-                  { value: "UTF8", label: "UTF8" },
-                  { value: "", label: t("dialog.createDbDefaultOption") },
-                ]
-              : [
-                  { value: "utf8mb4", label: "utf8mb4" },
-                  { value: "utf8mb3", label: "utf8mb3" },
-                  { value: "latin1", label: "latin1" },
-                  { value: "", label: t("dialog.createDbDefaultOption") },
-                ]
+            pendingDialog.dbType === "clickhouse"
+              ? undefined
+              : pendingDialog.dbType === "postgres"
+                ? [
+                    { value: "UTF8", label: "UTF8" },
+                    { value: "", label: t("dialog.createDbDefaultOption") },
+                  ]
+                : [
+                    { value: "utf8mb4", label: "utf8mb4" },
+                    { value: "utf8mb3", label: "utf8mb3" },
+                    { value: "latin1", label: "latin1" },
+                    { value: "", label: t("dialog.createDbDefaultOption") },
+                  ]
           }
-          initialSelect={pendingDialog.dbType === "postgres" ? "UTF8" : "utf8mb4"}
+          initialSelect={
+            pendingDialog.dbType === "clickhouse"
+              ? ""
+              : pendingDialog.dbType === "postgres"
+                ? "UTF8"
+                : "utf8mb4"
+          }
           onCancel={() => setPendingDialog(null)}
           onConfirm={async (dbName, _checked, selectedCharset) => {
             const ok = await createDatabaseAction(

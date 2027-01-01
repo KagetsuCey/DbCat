@@ -97,7 +97,8 @@ export function ConnectionModal() {
         rawType === "mariadb" ||
         rawType === "postgres" ||
         rawType === "sqlite" ||
-        rawType === "redis"
+        rawType === "redis" ||
+        rawType === "clickhouse"
           ? rawType
           : "mysql";
       setDbType(mappedType);
@@ -223,17 +224,25 @@ export function ConnectionModal() {
       setTlsMode("disabled");
       setSshEnabled(false);
       setProxyEnabled(false);
+    } else if (next === "clickhouse") {
+      if (port === "3306" || port === "5432" || port === "6379" || port === "0" || port === "") {
+        setPort("8123");
+      }
+      if (username === "root" || username === "postgres" || username === "") {
+        setUsername("default");
+      }
+      if (!editing && host === "") setHost("127.0.0.1");
     } else if (next === "redis") {
-      if (port === "3306" || port === "5432" || port === "0" || port === "") setPort("6379");
-      if (username === "root" || username === "postgres") setUsername("");
+      if (port === "3306" || port === "5432" || port === "8123" || port === "0" || port === "") setPort("6379");
+      if (username === "root" || username === "postgres" || username === "default") setUsername("");
       if (!editing && host === "") setHost("127.0.0.1");
     } else if (next === "postgres") {
-      if (port === "3306" || port === "6379" || port === "0" || port === "") setPort("5432");
-      if (username === "root" || username === "") setUsername("postgres");
+      if (port === "3306" || port === "6379" || port === "8123" || port === "0" || port === "") setPort("5432");
+      if (username === "root" || username === "" || username === "default") setUsername("postgres");
       if (!editing && host === "") setHost("127.0.0.1");
     } else {
-      if (port === "5432" || port === "6379" || port === "0" || port === "") setPort("3306");
-      if (username === "postgres" || username === "") setUsername("root");
+      if (port === "5432" || port === "6379" || port === "8123" || port === "0" || port === "") setPort("3306");
+      if (username === "postgres" || username === "" || username === "default") setUsername("root");
       if (!editing && host === "") setHost("127.0.0.1");
     }
   };
@@ -420,7 +429,7 @@ export function ConnectionModal() {
                 <span className="mb-1.5 block text-xs" style={{ color: "var(--text-secondary)" }}>
                   {t("connModal.dbType")}
                 </span>
-                <div className="grid grid-cols-5 gap-1.5">
+                <div className="grid grid-cols-3 gap-1.5 sm:grid-cols-6">
                   {DB_ENGINE_LIST.map((eng) => {
                     const active = dbType === eng.id;
                     return (
@@ -628,9 +637,11 @@ export function ConnectionModal() {
                         placeholder={
                           dbType === "postgres"
                             ? t("connModal.defaultDbPgPlaceholder")
-                            : isRedis
-                              ? t("connModal.redisDbPlaceholder")
-                              : t("connModal.databasePlaceholder")
+                            : dbType === "clickhouse"
+                              ? "default"
+                              : isRedis
+                                ? t("connModal.redisDbPlaceholder")
+                                : t("connModal.databasePlaceholder")
                         }
                         className="w-full rounded border px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-400"
                         style={inputStyle}

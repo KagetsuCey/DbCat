@@ -1,3 +1,4 @@
+pub mod clickhouse;
 pub mod data_diff;
 pub mod ddl;
 pub mod er_diagram;
@@ -27,6 +28,7 @@ pub enum DbType {
     Postgres,
     Sqlite,
     Redis,
+    Clickhouse,
 }
 
 impl DbType {
@@ -37,6 +39,7 @@ impl DbType {
             Self::Postgres => "postgres",
             Self::Sqlite => "sqlite",
             Self::Redis => "redis",
+            Self::Clickhouse => "clickhouse",
         }
     }
 
@@ -47,6 +50,7 @@ impl DbType {
             Self::Postgres => "PostgreSQL",
             Self::Sqlite => "SQLite",
             Self::Redis => "Redis",
+            Self::Clickhouse => "ClickHouse",
         }
     }
 
@@ -56,6 +60,7 @@ impl DbType {
             Self::Postgres => 5432,
             Self::Sqlite => 0,
             Self::Redis => 6379,
+            Self::Clickhouse => 8123,
         }
     }
 
@@ -71,6 +76,7 @@ impl DbType {
             "postgres" | "postgresql" | "pgsql" => Ok(Self::Postgres),
             "sqlite" | "sqlite3" => Ok(Self::Sqlite),
             "redis" | "valkey" => Ok(Self::Redis),
+            "clickhouse" | "ch" => Ok(Self::Clickhouse),
             other => Err(AppError::InvalidInput(format!(
                 "Unsupported database type: {other}"
             ))),

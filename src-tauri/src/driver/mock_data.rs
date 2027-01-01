@@ -601,9 +601,9 @@ pub async fn sample_fk_values(
                     })
                     .await?
             }
-            DriverBackend::Redis(_) => {
+            DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => {
                 return Err(AppError::InvalidInput(
-                    "Mock data generator is not supported for Redis".into(),
+                    "Mock data generator is not yet supported for Redis or ClickHouse".into(),
                 ));
             }
         };
@@ -637,10 +637,11 @@ where
             "Connection is read-only; mock data generation blocked".into(),
         ));
     }
-    if conn.db_type == DbType::Redis {
-        return Err(AppError::InvalidInput(
-            "Mock data generator is only supported for SQL databases".into(),
-        ));
+    if matches!(conn.db_type, DbType::Redis | DbType::Clickhouse) {
+        return Err(AppError::InvalidInput(format!(
+            "Mock data generator is not yet supported for {} connections",
+            conn.db_type.display_name()
+        )));
     }
 
     let active_cols: Vec<MockColumnConfig> = input
@@ -899,7 +900,7 @@ where
                 }
             }
         }
-        DriverBackend::Redis(_) => unreachable!(),
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => unreachable!(),
     }
 
     on_progress(TransferProgress {
@@ -933,8 +934,8 @@ pub async fn load_table_design_for_mock(
             postgres::get_table_design(handle, database, schema, table).await
         }
         DriverBackend::Sqlite(handle) => sqlite::get_table_design(handle, database, table).await,
-        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
-            "Mock data generator is only supported for SQL databases".into(),
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
+            "Mock data generator is not yet supported for Redis or ClickHouse".into(),
         )),
     }
 }

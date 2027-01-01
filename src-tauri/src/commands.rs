@@ -7,6 +7,7 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::crypto::VaultStatus;
+use crate::driver::clickhouse;
 use crate::driver::ddl;
 use crate::driver::manager::{ActiveConnection, CancelHandle, DriverBackend};
 use crate::driver::mutate;
@@ -251,6 +252,7 @@ pub fn get_runtime_info(state: State<'_, AppState>) -> RuntimeInfo {
             DbType::Postgres.display_name().to_string(),
             DbType::Sqlite.display_name().to_string(),
             DbType::Redis.display_name().to_string(),
+            DbType::Clickhouse.display_name().to_string(),
         ],
     }
 }
@@ -584,6 +586,7 @@ pub async fn test_connection(
         DbType::Postgres => postgres::ping_config(&config).await,
         DbType::Sqlite => sqlite::ping_config(&config).await,
         DbType::Redis => redis::ping_config(&config).await,
+        DbType::Clickhouse => clickhouse::ping_config(&config).await,
     }
 }
 
@@ -618,6 +621,7 @@ pub async fn list_databases(
         DriverBackend::Postgres(handle) => postgres::list_databases(handle).await,
         DriverBackend::Sqlite(handle) => sqlite::list_databases(handle).await,
         DriverBackend::Redis(handle) => redis::list_databases(handle).await,
+        DriverBackend::ClickHouse(handle) => clickhouse::list_databases(handle).await,
     }
 }
 
@@ -630,7 +634,10 @@ pub async fn list_schemas(
     let active = ensure_active_connection(&state, &connection_id).await?;
     match &active.backend {
         DriverBackend::Postgres(handle) => postgres::list_schemas(handle, &database).await,
-        DriverBackend::Mysql(_) | DriverBackend::Sqlite(_) | DriverBackend::Redis(_) => Ok(Vec::new()),
+        DriverBackend::Mysql(_)
+        | DriverBackend::Sqlite(_)
+        | DriverBackend::Redis(_)
+        | DriverBackend::ClickHouse(_) => Ok(Vec::new()),
     }
 }
 
@@ -648,6 +655,9 @@ pub async fn list_database_objects(
             postgres::list_database_objects(handle, &database, schema.as_deref()).await
         }
         DriverBackend::Sqlite(handle) => sqlite::list_database_objects(handle, &database).await,
+        DriverBackend::ClickHouse(handle) => {
+            clickhouse::list_database_objects(handle, &database).await
+        }
         DriverBackend::Redis(_) => Err(AppError::InvalidInput(
             "SQL objects are not applicable to Redis connections".into(),
         )),
@@ -670,6 +680,9 @@ pub async fn list_table_columns(
         }
         DriverBackend::Sqlite(handle) => {
             sqlite::list_table_columns(handle, &database, &table).await
+        }
+        DriverBackend::ClickHouse(handle) => {
+            clickhouse::list_table_columns(handle, &database, &table).await
         }
         DriverBackend::Redis(_) => Err(AppError::InvalidInput(
             "Table columns are not applicable to Redis connections".into(),
@@ -694,6 +707,9 @@ pub async fn list_table_indexes(
         DriverBackend::Sqlite(handle) => {
             sqlite::list_table_indexes(handle, &database, &table).await
         }
+        DriverBackend::ClickHouse(handle) => {
+            clickhouse::list_table_indexes(handle, &database, &table).await
+        }
         DriverBackend::Redis(_) => Err(AppError::InvalidInput(
             "Table indexes are not applicable to Redis connections".into(),
         )),
@@ -715,6 +731,9 @@ pub async fn get_table_ddl(
             postgres::get_table_ddl(handle, &database, schema.as_deref(), &table).await
         }
         DriverBackend::Sqlite(handle) => sqlite::get_table_ddl(handle, &database, &table).await,
+        DriverBackend::ClickHouse(handle) => {
+            clickhouse::get_table_ddl(handle, &database, &table).await
+        }
         DriverBackend::Redis(_) => Err(AppError::InvalidInput(
             "Table DDL is not applicable to Redis connections".into(),
         )),
@@ -748,6 +767,9 @@ pub async fn get_object_definition(
         }
         DriverBackend::Sqlite(handle) => {
             sqlite::get_object_definition(handle, &database, &normalized_type, &name).await?
+        }
+        DriverBackend::ClickHouse(handle) => {
+            clickhouse::get_object_definition(handle, &database, &normalized_type, &name).await?
         }
         DriverBackend::Redis(_) => {
             return Err(AppError::InvalidInput(
@@ -816,6 +838,18 @@ pub async fn browse_table(
             )
             .await
         }
+        DriverBackend::ClickHouse(handle) => {
+            clickhouse::browse_table(
+                handle,
+                &database,
+                &table,
+                page,
+                page_size,
+                filters.as_deref().unwrap_or(&[]),
+                sort.as_ref(),
+            )
+            .await
+        }
         DriverBackend::Redis(_) => Err(AppError::InvalidInput(
             "SQL table browsing is not applicable to Redis connections".into(),
         )),
@@ -840,8 +874,8 @@ pub fn preview_table_mutations(
         }
         DbType::Postgres => postgres::preview_mutations_sql(schema.as_deref(), &table, &mutations),
         DbType::Sqlite => sqlite::preview_mutations_sql(&database, &table, &mutations),
-        DbType::Redis => Err(AppError::InvalidInput(
-            "SQL mutation preview is not applicable to Redis connections".into(),
+        DbType::Redis | DbType::Clickhouse => Err(AppError::InvalidInput(
+            "SQL mutation preview is not supported for Redis or ClickHouse connections".into(),
         )),
     }
 }
@@ -874,8 +908,8 @@ pub async fn apply_table_mutations(
         DriverBackend::Sqlite(handle) => {
             sqlite::apply_mutations(handle, active.read_only, &database, &table, &mutations).await
         }
-        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
-            "SQL mutations are not applicable to Redis connections".into(),
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
+            "Row mutations are not supported for Redis or ClickHouse connections".into(),
         )),
     }
 }
@@ -895,8 +929,8 @@ pub async fn get_table_design(
             postgres::get_table_design(handle, &database, schema.as_deref(), &table).await
         }
         DriverBackend::Sqlite(handle) => sqlite::get_table_design(handle, &database, &table).await,
-        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
-            "Table design is not applicable to Redis connections".into(),
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
+            "Visual table designer is not supported for Redis or ClickHouse connections".into(),
         )),
     }
 }
@@ -926,8 +960,8 @@ pub fn preview_table_design_ddl(
             Some(orig) => sqlite::generate_alter_table_sql(&database, orig, &draft),
             None => sqlite::generate_create_table_sql(&database, &draft),
         },
-        DbType::Redis => Err(AppError::InvalidInput(
-            "Table DDL preview is not applicable to Redis connections".into(),
+        DbType::Redis | DbType::Clickhouse => Err(AppError::InvalidInput(
+            "Table DDL preview is not supported for Redis or ClickHouse connections".into(),
         )),
     }
 }
@@ -962,8 +996,8 @@ pub async fn apply_table_design(
             sqlite::apply_table_design(handle, active.read_only, &database, original.as_ref(), &draft)
                 .await
         }
-        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
-            "Table design DDL is not applicable to Redis connections".into(),
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
+            "Visual table design DDL is not supported for Redis or ClickHouse connections".into(),
         )),
     }
 }
@@ -995,6 +1029,10 @@ pub async fn table_maintenance(
         }
         DriverBackend::Sqlite(handle) => {
             sqlite::table_maintenance(handle, active.read_only, &database, &table, &action).await
+        }
+        DriverBackend::ClickHouse(handle) => {
+            clickhouse::table_maintenance(handle, active.read_only, &database, &table, &action)
+                .await
         }
         DriverBackend::Redis(_) => Err(AppError::InvalidInput(
             "SQL table maintenance is not applicable to Redis connections".into(),
@@ -1117,6 +1155,26 @@ pub async fn execute_sql(
         }
         DriverBackend::Sqlite(handle) => {
             sqlite::execute_statements(handle, active.read_only, &statements, max_rows).await
+        }
+        DriverBackend::ClickHouse(handle) => {
+            manager
+                .register_running_query(
+                    query_id.clone(),
+                    CancelHandle::ClickHouse {
+                        handle: handle.clone(),
+                        query_id_prefix: query_id.clone(),
+                    },
+                )
+                .await;
+            clickhouse::execute_statements(
+                handle,
+                active.read_only,
+                database.as_deref(),
+                &statements,
+                max_rows,
+                &query_id,
+            )
+            .await
         }
         DriverBackend::Redis(_) => Err(AppError::InvalidInput(
             "Use the Redis command console for Redis connections".into(),
@@ -1265,8 +1323,8 @@ pub async fn export_table(
             )
             .await
         }
-        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
-            "Table export is not applicable to Redis connections".into(),
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
+            "Table export is not yet supported for Redis or ClickHouse connections".into(),
         )),
     };
     state.transfers.unregister(&task_id).await;
@@ -1354,8 +1412,8 @@ pub async fn export_query(
             )
             .await
         }
-        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
-            "SQL query export is not applicable to Redis connections".into(),
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
+            "SQL query export is not yet supported for Redis or ClickHouse connections".into(),
         )),
     };
     state.transfers.unregister(&task_id).await;
@@ -1437,8 +1495,8 @@ pub async fn export_database_sql(
             )
             .await
         }
-        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
-            "SQL dump export is not applicable to Redis connections".into(),
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
+            "SQL dump export is not yet supported for Redis or ClickHouse connections".into(),
         )),
     };
     state.transfers.unregister(&task_id).await;
@@ -1542,8 +1600,8 @@ pub async fn import_table_data(
             )
             .await
         }
-        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
-            "Table data import is not applicable to Redis connections".into(),
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
+            "Table data import is not yet supported for Redis or ClickHouse connections".into(),
         )),
     };
     state.transfers.unregister(&task_id).await;
@@ -1622,8 +1680,8 @@ pub async fn import_sql_file(
             )
             .await
         }
-        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
-            "SQL file import is not applicable to Redis connections".into(),
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) => Err(AppError::InvalidInput(
+            "SQL file import is not yet supported for Redis or ClickHouse connections".into(),
         )),
     };
     state.transfers.unregister(&task_id).await;
@@ -1838,6 +1896,9 @@ pub async fn explain_sql(
             .await
         }
         DriverBackend::Sqlite(handle) => sqlite::explain_query(handle, active.read_only, &sql).await,
+        DriverBackend::ClickHouse(handle) => {
+            clickhouse::explain_query(handle, active.read_only, database.as_deref(), &sql).await
+        }
         DriverBackend::Redis(_) => Err(AppError::InvalidInput(
             "EXPLAIN is not applicable to Redis connections".into(),
         )),
@@ -1854,6 +1915,7 @@ pub async fn list_processlist(
         DriverBackend::Mysql(pool) => mysql::list_processlist(pool).await,
         DriverBackend::Postgres(handle) => postgres::list_processlist(handle).await,
         DriverBackend::Redis(handle) => redis::list_processlist(handle).await,
+        DriverBackend::ClickHouse(handle) => clickhouse::list_processlist(handle).await,
         DriverBackend::Sqlite(_) => Err(AppError::InvalidInput(
             "Processlist is not supported for SQLite connections".into(),
         )),
@@ -1877,6 +1939,9 @@ pub async fn kill_session(
         }
         DriverBackend::Redis(handle) => {
             redis::kill_session(handle, active.read_only, process_id).await
+        }
+        DriverBackend::ClickHouse(handle) => {
+            clickhouse::kill_session(handle, active.read_only, process_id).await
         }
         DriverBackend::Sqlite(_) => Err(AppError::InvalidInput(
             "Processlist session termination is not supported for SQLite connections".into(),
@@ -2511,8 +2576,10 @@ pub async fn create_database(
         DriverBackend::Postgres(handle) => {
             postgres::create_database(handle, &name, charset.as_deref()).await
         }
+        DriverBackend::ClickHouse(handle) => clickhouse::create_database(handle, &name).await,
         DriverBackend::Sqlite(_) | DriverBackend::Redis(_) => Err(AppError::InvalidInput(
-            "CREATE DATABASE is only supported for MySQL, MariaDB, and PostgreSQL".into(),
+            "CREATE DATABASE is only supported for MySQL, MariaDB, PostgreSQL, and ClickHouse"
+                .into(),
         )),
     }
 }
@@ -2537,8 +2604,10 @@ pub async fn drop_database(
     match &active.backend {
         DriverBackend::Mysql(pool) => mysql::drop_database(pool, &database).await,
         DriverBackend::Postgres(handle) => postgres::drop_database(handle, &database).await,
+        DriverBackend::ClickHouse(handle) => clickhouse::drop_database(handle, &database).await,
         DriverBackend::Sqlite(_) | DriverBackend::Redis(_) => Err(AppError::InvalidInput(
-            "DROP DATABASE is only supported for MySQL, MariaDB, and PostgreSQL".into(),
+            "DROP DATABASE is only supported for MySQL, MariaDB, PostgreSQL, and ClickHouse"
+                .into(),
         )),
     }
 }

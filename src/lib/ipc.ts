@@ -48,7 +48,7 @@ export interface ConnectionOptions {
   proxy: ProxyConfig;
 }
 
-export type DbType = "mysql" | "mariadb" | "postgres" | "sqlite" | "redis";
+export type DbType = "mysql" | "mariadb" | "postgres" | "sqlite" | "redis" | "clickhouse";
 
 export interface ConnectionGroup {
   id: string;
