@@ -8,6 +8,7 @@ import {
   Filter,
   FolderOpen,
   Gauge,
+  GitCompareArrows,
   Loader2,
   Lock,
   Play,
@@ -36,6 +37,9 @@ const ExplainPanel = lazy(() =>
 );
 const RedisBrowserTab = lazy(() =>
   import("@/components/RedisBrowserTab").then((m) => ({ default: m.RedisBrowserTab })),
+);
+const SchemaDiffTab = lazy(() =>
+  import("@/components/SchemaDiffTab").then((m) => ({ default: m.SchemaDiffTab })),
 );
 import {
   type FilterOp,
@@ -1166,6 +1170,7 @@ export function TabWorkspace() {
     if (tab.type === "welcome") return t("tabs.welcome");
     if (tab.type === "table") return tab.table;
     if (tab.type === "redis") return `db${tab.dbIndex}`;
+    if (tab.type === "schema_diff") return t("tabs.schemaDiffTitle");
     if (tab.type === "designer") {
       return tab.mode === "create"
         ? t("designer.newTableTitle")
@@ -1210,6 +1215,8 @@ export function TabWorkspace() {
                 <Wrench className="h-4 w-4 shrink-0" style={{ color: "var(--warning)" }} />
               ) : tab.type === "redis" ? (
                 <Database className="h-4 w-4 shrink-0" style={{ color: "#f43f5e" }} />
+              ) : tab.type === "schema_diff" ? (
+                <GitCompareArrows className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               ) : (
                 <Database className="h-4 w-4 shrink-0" style={{ color: "var(--text-muted)" }} />
               )}
@@ -1250,6 +1257,19 @@ export function TabWorkspace() {
             }
           >
             <RedisBrowserTab key={activeTab.id} tab={activeTab} />
+          </Suspense>
+        ) : activeTab?.type === "schema_diff" ? (
+          <Suspense
+            fallback={
+              <div
+                className="flex h-full items-center justify-center gap-2 text-xs"
+                style={{ color: "var(--text-muted)" }}
+              >
+                <Loader2 className="h-4 w-4 animate-spin" />
+              </div>
+            }
+          >
+            <SchemaDiffTab key={activeTab.id} tab={activeTab} />
           </Suspense>
         ) : activeTab?.type === "designer" ? (
           <Suspense

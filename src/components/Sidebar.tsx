@@ -89,6 +89,7 @@ export function Sidebar() {
   const loadTableSchema = useWorkbenchStore((s) => s.loadTableSchema);
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
   const openRedisTab = useWorkbenchStore((s) => s.openRedisTab);
+  const openSchemaDiffTab = useWorkbenchStore((s) => s.openSchemaDiffTab);
   const openTableTab = useWorkbenchStore((s) => s.openTableTab);
   const openDdlTab = useWorkbenchStore((s) => s.openDdlTab);
   const openCreateTableTab = useWorkbenchStore((s) => s.openCreateTableTab);
@@ -414,6 +415,15 @@ export function Sidebar() {
                 onClick: () =>
                   openImportModal({
                     kind: "sql_file",
+                    connectionId: connId,
+                    database: db,
+                    schema,
+                  }),
+              },
+              {
+                label: t("sidebar.ctxCompareSchema"),
+                onClick: () =>
+                  openSchemaDiffTab({
                     connectionId: connId,
                     database: db,
                     schema,

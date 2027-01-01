@@ -1928,3 +1928,42 @@ pub async fn redis_get_server_info(
     let (handle, _) = ensure_redis_handle(&state, &connection_id).await?;
     redis::get_server_info(&handle).await
 }
+
+// ---------- Milestone 4C: Schema Diff Commands ----------
+
+#[tauri::command]
+pub async fn compare_schemas(
+    state: State<'_, AppState>,
+    source: crate::driver::schema_diff::SchemaEndpoint,
+    target: crate::driver::schema_diff::SchemaEndpoint,
+    options: Option<crate::driver::schema_diff::SchemaDiffOptions>,
+) -> Result<crate::driver::schema_diff::SchemaDiffResult, AppError> {
+    let source_conn = ensure_active_connection(&state, &source.connection_id).await?;
+    let target_conn = ensure_active_connection(&state, &target.connection_id).await?;
+    let opts = options.unwrap_or_default();
+    crate::driver::schema_diff::compare_endpoints(
+        &source_conn,
+        &source,
+        &target_conn,
+        &target,
+        &opts,
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn apply_schema_diff(
+    state: State<'_, AppState>,
+    target: crate::driver::schema_diff::SchemaEndpoint,
+    statements: Vec<String>,
+    confirm_destructive: Option<bool>,
+) -> Result<crate::driver::schema_diff::SchemaDiffApplyResult, AppError> {
+    let target_conn = ensure_active_connection(&state, &target.connection_id).await?;
+    crate::driver::schema_diff::apply_migration_statements(
+        &target_conn,
+        &target,
+        &statements,
+        confirm_destructive.unwrap_or(false),
+    )
+    .await
+}

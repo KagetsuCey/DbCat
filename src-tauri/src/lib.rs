@@ -137,6 +137,8 @@ pub fn run() {
             commands::redis_flush_db,
             commands::redis_execute_command,
             commands::redis_get_server_info,
+            commands::compare_schemas,
+            commands::apply_schema_diff,
         ])
         .setup(move |app| {
             // Programmatically create the main window so WebView2 user data is strictly

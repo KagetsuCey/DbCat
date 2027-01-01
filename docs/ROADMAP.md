@@ -59,13 +59,17 @@
 - [x] Zero-extra-crate pure-Rust async RESP2 client (`redis.rs`) with plain/TLS (`rustls`/`ring`, SNI override over tunnels), ACL & legacy `AUTH`, and SSH/Proxy tunneling reuse.
 - [x] Logical DB listing (`CONFIG GET databases` + `INFO keyspace` key counts), pipelined `SCAN`/`TYPE`/`TTL` key browser with Tree (`:` grouping) / Flat views, pattern & type filtering, and `Load More` pagination.
 - [x] Rich type editors for `String` (Raw / Pretty JSON / Hex), `Hash`, `List`, `Set`, `ZSet`, and `Stream`, plus New Key modal, inline Rename, TTL/Persist, Delete, and `FLUSHDB`.
-- [x] Interactive Redis Command Console (shell-like tokenizer, Up/Down history, read-only allowlist, destructive command confirmation).
+- [x] Interactive Redis Command Console (shell-like tokenizer, Up/Down history, read-only allowlist, streaming/pub-sub rejection, destructive command confirmation including `DEBUG`/`SLAVEOF`/`REPLICAOF`).
 - [x] Server Info dashboard (`INFO` KPI cards + collapsible sections) and `CLIENT LIST` / `CLIENT KILL ID` integration in ProcesslistMonitor.
 - [x] Navicat `.ncx` import enabled for `REDIS`.
 
+### Milestone 4C — Schema Diff & Migration SQL Generator (Completed)
+- [x] Pure-Rust schema diff engine (`schema_diff.rs`) supporting MySQL/MariaDB (cross-compatible), PostgreSQL (cross-schema & cross-DB, including FK constraint diffs), and SQLite.
+- [x] Table and view comparison with `include_drops`, `include_views`, `ignore_comments`, and `ignore_table_options` toggles.
+- [x] Lazy-loaded `SchemaDiffTab` UI with Source/Target selectors, Swap, diff filter/selection, combined Migration SQL preview, Copy SQL, Open in Query Tab, and Apply to Target with read-only & destructive confirmation guards.
+
 ### Upcoming Milestones
 - ClickHouse, MongoDB, SQL Server.
-- Schema Diff & migration SQL generator.
 - Reverse-engineered ER diagram viewer/exporter (PNG/SVG).
 - Data sync and mock data generator.
 

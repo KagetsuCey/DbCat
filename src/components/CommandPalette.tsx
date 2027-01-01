@@ -6,6 +6,7 @@ import {
   Eye,
   FilePlus2,
   FolderInput,
+  GitCompareArrows,
   Languages,
   Moon,
   Plus,
@@ -40,6 +41,7 @@ export function CommandPalette() {
   const openTableTab = useWorkbenchStore((s) => s.openTableTab);
   const openSnippetsModal = useWorkbenchStore((s) => s.openSnippetsModal);
   const openProcesslistModal = useWorkbenchStore((s) => s.openProcesslistModal);
+  const openSchemaDiffTab = useWorkbenchStore((s) => s.openSchemaDiffTab);
   const openNcxModal = useWorkbenchStore((s) => s.openNcxModal);
   const openSecurityModal = useWorkbenchStore((s) => s.openSecurityModal);
   const toggleTheme = useWorkbenchStore((s) => s.toggleTheme);
@@ -93,6 +95,13 @@ export function CommandPalette() {
         label: t("palette.actionProcesslist"),
         icon: <Activity className="h-3.5 w-3.5" />,
         run: () => openProcesslistModal(),
+      },
+      {
+        id: "act-schema-diff",
+        category: t("palette.catActions"),
+        label: t("palette.actionSchemaDiff"),
+        icon: <GitCompareArrows className="h-3.5 w-3.5" />,
+        run: () => openSchemaDiffTab(),
       },
       {
         id: "act-ncx",
@@ -222,6 +231,7 @@ export function CommandPalette() {
     openTableTab,
     openSnippetsModal,
     openProcesslistModal,
+    openSchemaDiffTab,
     openNcxModal,
     openSecurityModal,
     toggleTheme,

@@ -5,6 +5,7 @@ pub mod mysql;
 pub mod postgres;
 pub mod proxy;
 pub mod redis;
+pub mod schema_diff;
 pub mod sql_split;
 pub mod sqlite;
 pub mod transfer;

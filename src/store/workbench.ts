@@ -114,7 +114,23 @@ export interface RedisTab {
   initialView?: "browser" | "console" | "info";
 }
 
-export type WorkbenchTab = WelcomeTab | QueryTab | TableTab | DesignerTab | RedisTab;
+export interface SchemaDiffTab {
+  id: string;
+  type: "schema_diff";
+  initialSource?: {
+    connectionId: string;
+    database: string;
+    schema?: string;
+  };
+}
+
+export type WorkbenchTab =
+  | WelcomeTab
+  | QueryTab
+  | TableTab
+  | DesignerTab
+  | RedisTab
+  | SchemaDiffTab;
 
 export interface LogEntry {
   id: string;
@@ -369,6 +385,11 @@ interface WorkbenchState {
     dbIndex: number,
     initialView?: "browser" | "console" | "info",
   ) => void;
+  openSchemaDiffTab: (initialSource?: {
+    connectionId: string;
+    database: string;
+    schema?: string;
+  }) => void;
   openQueryTab: (opts?: {
     connectionId?: string;
     database?: string;
@@ -827,6 +848,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       connectionId,
       dbIndex,
       initialView,
+    };
+    set((state) => ({
+      tabs: [...state.tabs, newTab],
+      activeTabId: id,
+    }));
+  },
+
+  openSchemaDiffTab: (initialSource) => {
+    const id = `schema-diff-${Date.now()}`;
+    const newTab: SchemaDiffTab = {
+      id,
+      type: "schema_diff",
+      initialSource,
     };
     set((state) => ({
       tabs: [...state.tabs, newTab],

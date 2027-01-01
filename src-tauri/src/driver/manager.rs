@@ -26,7 +26,7 @@ pub struct ActiveConnection {
     pub backend: DriverBackend,
     pub read_only: bool,
     pub db_type: DbType,
-    tunnel: Option<Arc<Mutex<Option<TunnelHandle>>>>,
+    pub(crate) tunnel: Option<Arc<Mutex<Option<TunnelHandle>>>>,
 }
 
 impl ActiveConnection {

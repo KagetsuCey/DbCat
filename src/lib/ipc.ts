@@ -1300,3 +1300,71 @@ export async function redisGetServerInfo(connectionId: string): Promise<RedisSer
   requireTauri();
   return invoke<RedisServerInfo>("redis_get_server_info", { connectionId });
 }
+
+// ---------- Milestone 4C: Schema Diff & Migration SQL ----------
+
+export interface SchemaEndpoint {
+  connection_id: string;
+  database: string;
+  schema?: string | null;
+}
+
+export interface SchemaDiffOptions {
+  include_drops: boolean;
+  include_views: boolean;
+  ignore_comments: boolean;
+  ignore_table_options: boolean;
+}
+
+export type DiffObjectKind = "table" | "view";
+export type DiffAction = "create" | "alter" | "drop";
+
+export interface SchemaDiffItem {
+  id: string;
+  kind: DiffObjectKind;
+  action: DiffAction;
+  name: string;
+  statements: string[];
+  changes: string[];
+  destructive: boolean;
+}
+
+export interface SchemaDiffResult {
+  source_engine: string;
+  target_engine: string;
+  items: SchemaDiffItem[];
+  identical_tables: number;
+  identical_views: number;
+  duration_ms: number;
+}
+
+export interface SchemaDiffApplyResult {
+  executed_statements: number;
+  duration_ms: number;
+}
+
+export async function compareSchemas(
+  source: SchemaEndpoint,
+  target: SchemaEndpoint,
+  options?: SchemaDiffOptions,
+): Promise<SchemaDiffResult> {
+  requireTauri();
+  return invoke<SchemaDiffResult>("compare_schemas", {
+    source,
+    target,
+    options: options ?? null,
+  });
+}
+
+export async function applySchemaDiff(
+  target: SchemaEndpoint,
+  statements: string[],
+  confirmDestructive = false,
+): Promise<SchemaDiffApplyResult> {
+  requireTauri();
+  return invoke<SchemaDiffApplyResult>("apply_schema_diff", {
+    target,
+    statements,
+    confirmDestructive,
+  });
+}
