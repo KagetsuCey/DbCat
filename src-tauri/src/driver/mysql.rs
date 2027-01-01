@@ -149,6 +149,105 @@ pub async fn list_databases(pool: &Pool) -> Result<Vec<String>, AppError> {
     Ok(dbs)
 }
 
+pub(crate) fn is_protected_mysql_db(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "information_schema" | "performance_schema" | "mysql" | "sys"
+    )
+}
+
+fn validate_mysql_db_name(name: &str) -> Result<String, AppError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput("Database name cannot be empty".into()));
+    }
+    if trimmed.chars().count() > 64 {
+        return Err(AppError::InvalidInput(
+            "Database name cannot exceed 64 characters".into(),
+        ));
+    }
+    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(AppError::InvalidInput(
+            "Database name contains disallowed control characters".into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_mysql_charset_or_collation(val: &str, label: &str) -> Result<String, AppError> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput(format!("{label} cannot be empty")));
+    }
+    if trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(AppError::InvalidInput(format!(
+            "Invalid {label}: only ASCII letters, digits, and underscores are allowed"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn build_create_database_sql(
+    name: &str,
+    charset: Option<&str>,
+    collation: Option<&str>,
+) -> Result<String, AppError> {
+    let db = validate_mysql_db_name(name)?;
+    let mut sql = format!("CREATE DATABASE {}", quote_mysql_ident(&db)?);
+    if let Some(cs) = charset.map(str::trim).filter(|s| !s.is_empty()) {
+        let valid_cs = validate_mysql_charset_or_collation(cs, "character set")?;
+        sql.push_str(&format!(" CHARACTER SET {valid_cs}"));
+    }
+    if let Some(col) = collation.map(str::trim).filter(|s| !s.is_empty()) {
+        let valid_col = validate_mysql_charset_or_collation(col, "collation")?;
+        sql.push_str(&format!(" COLLATE {valid_col}"));
+    }
+    Ok(sql)
+}
+
+pub(crate) fn build_drop_database_sql(name: &str) -> Result<String, AppError> {
+    let db = validate_mysql_db_name(name)?;
+    if is_protected_mysql_db(&db) {
+        return Err(AppError::InvalidInput(format!(
+            "Refusing to drop system database '{db}'"
+        )));
+    }
+    Ok(format!("DROP DATABASE {}", quote_mysql_ident(&db)?))
+}
+
+pub async fn create_database(
+    pool: &Pool,
+    name: &str,
+    charset: Option<&str>,
+    collation: Option<&str>,
+) -> Result<(), AppError> {
+    let sql = build_create_database_sql(name, charset, collation)?;
+    let mut conn = pool
+        .get_conn()
+        .await
+        .map_err(|e| AppError::Driver(format!("Connection error: {e}")))?;
+    conn.query_drop(sql)
+        .await
+        .map_err(|e| AppError::Driver(format!("Failed to create database: {e}")))?;
+    Ok(())
+}
+
+pub async fn drop_database(pool: &Pool, name: &str) -> Result<(), AppError> {
+    let sql = build_drop_database_sql(name)?;
+    let mut conn = pool
+        .get_conn()
+        .await
+        .map_err(|e| AppError::Driver(format!("Connection error: {e}")))?;
+    conn.query_drop(sql)
+        .await
+        .map_err(|e| AppError::Driver(format!("Failed to drop database: {e}")))?;
+    Ok(())
+}
+
 type RawTableRow = (String, String, Option<String>, Option<u64>, Option<String>);
 type RawColumnRow = (
     String,
@@ -2196,5 +2295,30 @@ mod tests {
 
         body.expect("live E2E suite failed");
         println!("[E2E {:?}] ALL CHECKS PASSED", db_type);
+    }
+
+    #[test]
+    fn builds_and_validates_mysql_database_ddl() {
+        assert_eq!(
+            build_create_database_sql("my_app", Some("utf8mb4"), Some("utf8mb4_unicode_ci"))
+                .unwrap(),
+            "CREATE DATABASE `my_app` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"
+        );
+        assert_eq!(
+            build_create_database_sql("db`weird", None, None).unwrap(),
+            "CREATE DATABASE `db``weird`"
+        );
+        assert!(build_create_database_sql("  ", None, None).is_err());
+        assert!(build_create_database_sql("bad\nname", None, None).is_err());
+        assert!(build_create_database_sql("ok", Some("utf8mb4; DROP TABLE x"), None).is_err());
+        assert!(build_create_database_sql("ok", None, Some("ci--comment")).is_err());
+
+        assert_eq!(
+            build_drop_database_sql("old_db").unwrap(),
+            "DROP DATABASE `old_db`"
+        );
+        assert!(build_drop_database_sql("mysql").is_err());
+        assert!(build_drop_database_sql("INFORMATION_SCHEMA").is_err());
+        assert!(build_drop_database_sql("sys").is_err());
     }
 }

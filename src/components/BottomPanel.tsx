@@ -1,5 +1,14 @@
-import { useEffect, useRef } from "react";
-import { CheckCircle2, Trash2, X, XCircle } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  BookMarked,
+  CheckCircle2,
+  Copy,
+  FileCode2,
+  Trash2,
+  X,
+  XCircle,
+} from "lucide-react";
+import { ContextMenu, type ContextMenuItem } from "@/components/ContextMenu";
 import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/store/workbench";
 
@@ -15,6 +24,12 @@ export function BottomPanel() {
   const queryHistory = useWorkbenchStore((s) => s.queryHistory);
   const clearQueryHistoryAction = useWorkbenchStore((s) => s.clearQueryHistoryAction);
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
+  const openSnippetsModal = useWorkbenchStore((s) => s.openSnippetsModal);
+  const pushToast = useWorkbenchStore((s) => s.pushToast);
+
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; items: ContextMenuItem[] } | null>(
+    null,
+  );
   const cleanupResizeRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
@@ -23,6 +38,16 @@ export function BottomPanel() {
       cleanupResizeRef.current = null;
     };
   }, []);
+
+  const copyText = (text: string) => {
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        const preview = text.length > 42 ? `${text.slice(0, 42)}…` : text;
+        pushToast("info", t("toast.copied", { text: preview }), 2200);
+      })
+      .catch(() => {});
+  };
 
   const startResize = (event: React.MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -63,7 +88,7 @@ export function BottomPanel() {
         role="separator"
         aria-orientation="horizontal"
         onMouseDown={startResize}
-        className="absolute top-0 left-0 h-1 w-full cursor-row-resize transition-colors hover:bg-sky-400/50"
+        className="absolute top-0 left-0 h-1 w-full cursor-row-resize transition-colors hover:bg-[var(--accent)]/40"
       />
 
       <div
@@ -105,7 +130,7 @@ export function BottomPanel() {
             title={
               bottomPanelTab === "logs" ? t("bottomPanel.clearLogs") : t("bottomPanel.clearHistory")
             }
-            className="flex h-6 w-6 cursor-pointer items-center justify-center rounded opacity-70 hover:opacity-100"
+            className="dbcat-icon-btn flex h-6 w-6 cursor-pointer items-center justify-center rounded opacity-75 hover:opacity-100"
             style={{ color: "var(--text-secondary)" }}
           >
             <Trash2 className="h-3.5 w-3.5" />
@@ -114,7 +139,7 @@ export function BottomPanel() {
             type="button"
             onClick={toggleBottomPanel}
             title={t("bottomPanel.hidePanel")}
-            className="flex h-6 w-6 cursor-pointer items-center justify-center rounded opacity-70 hover:opacity-100"
+            className="dbcat-icon-btn flex h-6 w-6 cursor-pointer items-center justify-center rounded opacity-75 hover:opacity-100"
             style={{ color: "var(--text-secondary)" }}
           >
             <X className="h-4 w-4" />
@@ -123,23 +148,69 @@ export function BottomPanel() {
       </div>
 
       {bottomPanelTab === "logs" ? (
-        <div className="flex-1 overflow-y-auto px-3.5 py-2 font-mono text-xs leading-6 select-text">
+        <div
+          className="flex-1 overflow-y-auto px-3.5 py-2 font-mono text-xs leading-6 select-text"
+          onContextMenu={(e) => {
+            if (logs.length === 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            setCtxMenu({
+              x: e.clientX,
+              y: e.clientY,
+              items: [
+                {
+                  label: t("bottomPanel.clearLogs"),
+                  icon: <Trash2 className="h-3.5 w-3.5" />,
+                  onClick: () => clearLogs(),
+                },
+              ],
+            });
+          }}
+        >
           {logs.length === 0 ? (
             <div style={{ color: "var(--text-muted)" }}>{t("bottomPanel.empty")}</div>
           ) : (
-            logs.map((entry) => (
-              <div key={entry.id} className="flex gap-2">
-                <span className="shrink-0" style={{ color: "var(--text-muted)" }}>
-                  [{entry.timestamp}]
-                </span>
-                <span className="w-11 shrink-0 uppercase" style={{ color: levelColor(entry.level) }}>
-                  {entry.level}
-                </span>
-                <span className="break-all" style={{ color: "var(--text-primary)" }}>
-                  {entry.key ? t(entry.key, entry.params) : entry.message}
-                </span>
-              </div>
-            ))
+            logs.map((entry) => {
+              const msgText = entry.key ? t(entry.key, entry.params) : (entry.message ?? "");
+              const fullLine = `[${entry.timestamp}] ${entry.level.toUpperCase()} ${msgText}`;
+              return (
+                <div
+                  key={entry.id}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setCtxMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      items: [
+                        {
+                          label: t("bottomPanel.ctxCopyLog"),
+                          icon: <Copy className="h-3.5 w-3.5" />,
+                          onClick: () => copyText(fullLine),
+                        },
+                        {
+                          label: t("bottomPanel.clearLogs"),
+                          icon: <Trash2 className="h-3.5 w-3.5" />,
+                          dividerBefore: true,
+                          onClick: () => clearLogs(),
+                        },
+                      ],
+                    });
+                  }}
+                  className="dbcat-row-hover flex gap-2 rounded px-1"
+                >
+                  <span className="shrink-0" style={{ color: "var(--text-muted)" }}>
+                    [{entry.timestamp}]
+                  </span>
+                  <span className="w-11 shrink-0 uppercase" style={{ color: levelColor(entry.level) }}>
+                    {entry.level}
+                  </span>
+                  <span className="break-all" style={{ color: "var(--text-primary)" }}>
+                    {msgText}
+                  </span>
+                </div>
+              );
+            })
           )}
         </div>
       ) : (
@@ -161,14 +232,53 @@ export function BottomPanel() {
                       initialSql: item.sql_text,
                     })
                   }
-                  className="flex cursor-pointer items-center gap-2 rounded px-2 py-1 hover:bg-white/5"
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    setCtxMenu({
+                      x: e.clientX,
+                      y: e.clientY,
+                      items: [
+                        {
+                          label: t("bottomPanel.ctxOpenQuery"),
+                          icon: <FileCode2 className="h-3.5 w-3.5" />,
+                          onClick: () =>
+                            openQueryTab({
+                              connectionId: item.connection_id ?? undefined,
+                              database: item.database_name ?? undefined,
+                              initialSql: item.sql_text,
+                            }),
+                        },
+                        {
+                          label: t("bottomPanel.ctxCopySql"),
+                          icon: <Copy className="h-3.5 w-3.5" />,
+                          onClick: () => copyText(item.sql_text),
+                        },
+                        {
+                          label: t("bottomPanel.ctxSaveSnippet"),
+                          icon: <BookMarked className="h-3.5 w-3.5" />,
+                          onClick: () => openSnippetsModal(item.sql_text),
+                        },
+                        {
+                          label: t("bottomPanel.clearHistory"),
+                          icon: <Trash2 className="h-3.5 w-3.5" />,
+                          danger: true,
+                          dividerBefore: true,
+                          onClick: () => {
+                            void clearQueryHistoryAction();
+                          },
+                        },
+                      ],
+                    });
+                  }}
+                  className="dbcat-row-hover flex cursor-pointer items-center gap-2 rounded px-2 py-1"
                 >
                   {item.status === "success" ? (
                     <CheckCircle2 className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--success)" }} />
                   ) : (
                     <XCircle className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--danger)" }} />
                   )}
-                  <span className="truncate flex-1" style={{ color: "var(--text-primary)" }}>
+                  <span className="min-w-0 flex-1 truncate" style={{ color: "var(--text-primary)" }}>
                     {item.sql_text.replaceAll(/\s+/g, " ")}
                   </span>
                   {item.database_name && (
@@ -186,6 +296,15 @@ export function BottomPanel() {
             </ul>
           )}
         </div>
+      )}
+
+      {ctxMenu && (
+        <ContextMenu
+          x={ctxMenu.x}
+          y={ctxMenu.y}
+          items={ctxMenu.items}
+          onClose={() => setCtxMenu(null)}
+        />
       )}
     </div>
   );

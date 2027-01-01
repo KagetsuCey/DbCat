@@ -1736,3 +1736,44 @@ export async function runAiAssist(
   requireTauri();
   return invoke<AiAssistResponse>("run_ai_assist", { request, taskId });
 }
+
+// ---------- Database & Schema DDL ----------
+
+export async function createDatabase(
+  connectionId: string,
+  name: string,
+  charset?: string | null,
+  collation?: string | null,
+): Promise<void> {
+  requireTauri();
+  await invoke<void>("create_database", {
+    connectionId,
+    name,
+    charset: charset ?? null,
+    collation: collation ?? null,
+  });
+}
+
+export async function dropDatabase(connectionId: string, database: string): Promise<void> {
+  requireTauri();
+  await invoke<void>("drop_database", { connectionId, database });
+}
+
+export async function createSchema(
+  connectionId: string,
+  database: string,
+  schema: string,
+): Promise<void> {
+  requireTauri();
+  await invoke<void>("create_schema", { connectionId, database, schema });
+}
+
+export async function dropSchema(
+  connectionId: string,
+  database: string,
+  schema: string,
+  cascade: boolean,
+): Promise<void> {
+  requireTauri();
+  await invoke<void>("drop_schema", { connectionId, database, schema, cascade });
+}

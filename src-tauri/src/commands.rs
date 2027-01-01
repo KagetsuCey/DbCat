@@ -2267,3 +2267,118 @@ pub async fn run_ai_assist(
     );
     res
 }
+
+// ---------- Database & Schema DDL Commands ----------
+
+#[tauri::command]
+pub async fn create_database(
+    state: State<'_, AppState>,
+    connection_id: String,
+    name: String,
+    charset: Option<String>,
+    collation: Option<String>,
+) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
+    let active = state
+        .connections
+        .get_connection(&connection_id)
+        .await
+        .ok_or_else(|| AppError::NotFound("Connection is not active".into()))?;
+    if active.read_only {
+        return Err(AppError::InvalidInput(
+            "Connection is in read-only mode; CREATE DATABASE is blocked".into(),
+        ));
+    }
+    match &active.backend {
+        DriverBackend::Mysql(pool) => {
+            mysql::create_database(pool, &name, charset.as_deref(), collation.as_deref()).await
+        }
+        DriverBackend::Postgres(handle) => {
+            postgres::create_database(handle, &name, charset.as_deref()).await
+        }
+        DriverBackend::Sqlite(_) | DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "CREATE DATABASE is only supported for MySQL, MariaDB, and PostgreSQL".into(),
+        )),
+    }
+}
+
+#[tauri::command]
+pub async fn drop_database(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
+    let active = state
+        .connections
+        .get_connection(&connection_id)
+        .await
+        .ok_or_else(|| AppError::NotFound("Connection is not active".into()))?;
+    if active.read_only {
+        return Err(AppError::InvalidInput(
+            "Connection is in read-only mode; DROP DATABASE is blocked".into(),
+        ));
+    }
+    match &active.backend {
+        DriverBackend::Mysql(pool) => mysql::drop_database(pool, &database).await,
+        DriverBackend::Postgres(handle) => postgres::drop_database(handle, &database).await,
+        DriverBackend::Sqlite(_) | DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "DROP DATABASE is only supported for MySQL, MariaDB, and PostgreSQL".into(),
+        )),
+    }
+}
+
+#[tauri::command]
+pub async fn create_schema(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    schema: String,
+) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
+    let active = state
+        .connections
+        .get_connection(&connection_id)
+        .await
+        .ok_or_else(|| AppError::NotFound("Connection is not active".into()))?;
+    if active.read_only {
+        return Err(AppError::InvalidInput(
+            "Connection is in read-only mode; CREATE SCHEMA is blocked".into(),
+        ));
+    }
+    match &active.backend {
+        DriverBackend::Postgres(handle) => postgres::create_schema(handle, &database, &schema).await,
+        _ => Err(AppError::InvalidInput(
+            "CREATE SCHEMA is only supported for PostgreSQL".into(),
+        )),
+    }
+}
+
+#[tauri::command]
+pub async fn drop_schema(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    schema: String,
+    cascade: bool,
+) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
+    let active = state
+        .connections
+        .get_connection(&connection_id)
+        .await
+        .ok_or_else(|| AppError::NotFound("Connection is not active".into()))?;
+    if active.read_only {
+        return Err(AppError::InvalidInput(
+            "Connection is in read-only mode; DROP SCHEMA is blocked".into(),
+        ));
+    }
+    match &active.backend {
+        DriverBackend::Postgres(handle) => {
+            postgres::drop_schema(handle, &database, &schema, cascade).await
+        }
+        _ => Err(AppError::InvalidInput(
+            "DROP SCHEMA is only supported for PostgreSQL".into(),
+        )),
+    }
+}

@@ -1,24 +1,34 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  Bot,
   ChevronDown,
   ChevronRight,
   Columns3,
+  Copy,
   Database,
+  Download,
   Eye,
   FileCode2,
   Folder,
   FolderInput,
+  GitCompareArrows,
+  GitFork,
+  Hash,
   KeyRound,
   Layers,
   Loader2,
   Pencil,
+  Plug,
   Plus,
   RefreshCw,
   Search,
+  Sparkles,
   Table2,
+  Terminal,
   Trash2,
   Unplug,
+  Upload,
   X,
 } from "lucide-react";
 import { ActionDialog, ContextMenu, type ContextMenuItem } from "@/components/ContextMenu";
@@ -30,6 +40,10 @@ import { dbCacheKey, tableCacheKey, useWorkbenchStore } from "@/store/workbench"
 
 type PendingDialog =
   | { kind: "delete_conn"; connId: string; name: string }
+  | { kind: "create_db"; connId: string; dbType: string }
+  | { kind: "drop_db"; connId: string; db: string }
+  | { kind: "create_schema"; connId: string; db: string }
+  | { kind: "drop_schema"; connId: string; db: string; schema: string }
   | { kind: "redis_flush"; connId: string; db: number }
   | { kind: "rename"; connId: string; db: string; schema?: string; table: string }
   | { kind: "duplicate"; connId: string; db: string; schema?: string; table: string }
@@ -37,18 +51,59 @@ type PendingDialog =
   | { kind: "drop_table"; connId: string; db: string; schema?: string; table: string }
   | { kind: "drop_view"; connId: string; db: string; schema?: string; table: string };
 
-function buildSelectTopSql(dbType: string, table: string, schema?: string): string {
+const PROTECTED_MYSQL_DBS = new Set(["information_schema", "performance_schema", "mysql", "sys"]);
+const PROTECTED_PG_DBS = new Set(["postgres", "template0", "template1"]);
+
+function isProtectedDb(dbType: string, db: string): boolean {
+  const lower = db.trim().toLowerCase();
+  if (dbType === "postgres") return PROTECTED_PG_DBS.has(lower);
+  if (dbType === "mysql" || dbType === "mariadb") return PROTECTED_MYSQL_DBS.has(lower);
+  return true;
+}
+
+function isProtectedPgSchema(schema: string): boolean {
+  const lower = schema.trim().toLowerCase();
+  return lower === "public" || lower === "information_schema" || lower.startsWith("pg_");
+}
+
+function quoteIdent(dbType: string, ident: string): string {
+  if (dbType === "postgres" || dbType === "sqlite") {
+    return `"${ident.replaceAll('"', '""')}"`;
+  }
+  return `\`${ident.replaceAll("`", "``")}\``;
+}
+
+function qualifiedTableName(dbType: string, db: string, table: string, schema?: string): string {
   if (dbType === "postgres") {
-    const sEsc = (schema ?? "public").replaceAll('"', '""');
-    const tEsc = table.replaceAll('"', '""');
-    return `SELECT * FROM "${sEsc}"."${tEsc}" LIMIT 100;\n`;
+    return `${quoteIdent(dbType, schema ?? "public")}.${quoteIdent(dbType, table)}`;
   }
   if (dbType === "sqlite") {
-    const tEsc = table.replaceAll('"', '""');
-    return `SELECT * FROM "${tEsc}" LIMIT 100;\n`;
+    return quoteIdent(dbType, table);
   }
-  const escaped = table.replaceAll("`", "``");
-  return `SELECT * FROM \`${escaped}\` LIMIT 100;\n`;
+  return `${quoteIdent(dbType, db)}.${quoteIdent(dbType, table)}`;
+}
+
+function buildSelectTopSql(dbType: string, table: string, schema?: string): string {
+  if (dbType === "postgres") {
+    return `SELECT * FROM ${quoteIdent(dbType, schema ?? "public")}.${quoteIdent(dbType, table)} LIMIT 100;\n`;
+  }
+  return `SELECT * FROM ${quoteIdent(dbType, table)} LIMIT 100;\n`;
+}
+
+function buildSelectCountSql(dbType: string, table: string, schema?: string): string {
+  if (dbType === "postgres") {
+    return `SELECT COUNT(*) AS total_rows FROM ${quoteIdent(dbType, schema ?? "public")}.${quoteIdent(dbType, table)};\n`;
+  }
+  return `SELECT COUNT(*) AS total_rows FROM ${quoteIdent(dbType, table)};\n`;
+}
+
+function buildDistinctSql(dbType: string, table: string, column: string, schema?: string): string {
+  const c = quoteIdent(dbType, column);
+  const t =
+    dbType === "postgres"
+      ? `${quoteIdent(dbType, schema ?? "public")}.${quoteIdent(dbType, table)}`
+      : quoteIdent(dbType, table);
+  return `SELECT ${c}, COUNT(*) AS cnt FROM ${t} GROUP BY ${c} ORDER BY cnt DESC LIMIT 100;\n`;
 }
 
 export function Sidebar() {
@@ -87,7 +142,23 @@ export function Sidebar() {
   const openImportModal = useWorkbenchStore((s) => s.openImportModal);
   const openNcxModal = useWorkbenchStore((s) => s.openNcxModal);
   const openProcesslistModal = useWorkbenchStore((s) => s.openProcesslistModal);
+  const openAiAssistantModal = useWorkbenchStore((s) => s.openAiAssistantModal);
+  const createDatabaseAction = useWorkbenchStore((s) => s.createDatabaseAction);
+  const dropDatabaseAction = useWorkbenchStore((s) => s.dropDatabaseAction);
+  const createSchemaAction = useWorkbenchStore((s) => s.createSchemaAction);
+  const dropSchemaAction = useWorkbenchStore((s) => s.dropSchemaAction);
+  const pushToast = useWorkbenchStore((s) => s.pushToast);
   const runTableMaintenanceAction = useWorkbenchStore((s) => s.runTableMaintenanceAction);
+
+  const copyWithToast = (text: string) => {
+    void navigator.clipboard
+      .writeText(text)
+      .then(() => {
+        const preview = text.length > 42 ? `${text.slice(0, 42)}…` : text;
+        pushToast("info", t("toast.copied", { text: preview }), 2200);
+      })
+      .catch(() => {});
+  };
 
   const [filter, setFilter] = useState("");
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -239,10 +310,15 @@ export function Sidebar() {
     e.preventDefault();
     e.stopPropagation();
     const connKey = `conn:${conn.id}`;
+    const canCreateDb =
+      isConnected &&
+      (conn.db_type === "mysql" || conn.db_type === "mariadb" || conn.db_type === "postgres");
+    const hostText = conn.db_type === "sqlite" ? conn.host : `${conn.host}:${conn.port}`;
     const items: ContextMenuItem[] = [
       isConnected
         ? {
             label: t("sidebar.ctxDisconnect"),
+            icon: <Unplug className="h-3.5 w-3.5" />,
             onClick: () => {
               void disconnectAction(conn.id);
               setExpanded((prev) => ({ ...prev, [connKey]: false }));
@@ -250,6 +326,7 @@ export function Sidebar() {
           }
         : {
             label: t("sidebar.ctxConnect"),
+            icon: <Plug className="h-3.5 w-3.5" />,
             onClick: () => {
               void withLoading(connKey, async () => {
                 const ok = await connectAction(conn.id);
@@ -257,10 +334,22 @@ export function Sidebar() {
               });
             },
           },
+      ...(canCreateDb
+        ? [
+            {
+              label: t("sidebar.ctxNewDatabase"),
+              icon: <Database className="h-3.5 w-3.5" />,
+              disabled: conn.read_only,
+              onClick: () =>
+                setPendingDialog({ kind: "create_db", connId: conn.id, dbType: conn.db_type }),
+            },
+          ]
+        : []),
       ...(isConnected
         ? [
             {
               label: t("sidebar.actionRefresh"),
+              icon: <RefreshCw className="h-3.5 w-3.5" />,
               onClick: () => {
                 void withLoading(connKey, async () => {
                   if (conn.db_type === "redis") await loadRedisDatabases(conn.id);
@@ -274,12 +363,15 @@ export function Sidebar() {
         ? [
             {
               label: t("sidebar.ctxRedisConsole"),
+              icon: <Terminal className="h-3.5 w-3.5" />,
+              dividerBefore: true,
               onClick: () => openRedisTab(conn.id, 0, "console"),
             },
             ...(isConnected
               ? [
                   {
                     label: t("sidebar.ctxRedisInfo"),
+                    icon: <Activity className="h-3.5 w-3.5" />,
                     onClick: () => openRedisTab(conn.id, 0, "info"),
                   },
                 ]
@@ -288,6 +380,8 @@ export function Sidebar() {
         : [
             {
               label: t("sidebar.actionNewQuery"),
+              icon: <FileCode2 className="h-3.5 w-3.5" />,
+              dividerBefore: true,
               onClick: () => openQueryTab({ connectionId: conn.id }),
             },
           ]),
@@ -295,25 +389,82 @@ export function Sidebar() {
         ? [
             {
               label: t("sidebar.actionProcesslist"),
+              icon: <Activity className="h-3.5 w-3.5" />,
               onClick: () => openProcesslistModal(conn.id),
             },
           ]
         : []),
       {
-        label: t("sidebar.actionEdit"),
+        label: t("sidebar.ctxCopyHost"),
+        icon: <Copy className="h-3.5 w-3.5" />,
         dividerBefore: true,
+        onClick: () => copyWithToast(hostText),
+      },
+      {
+        label: t("sidebar.actionEdit"),
+        icon: <Pencil className="h-3.5 w-3.5" />,
         onClick: () => openEditConnectionModal(conn),
       },
       {
         label: t("sidebar.actionDelete"),
+        icon: <Trash2 className="h-3.5 w-3.5" />,
         danger: true,
+        dividerBefore: true,
         onClick: () => setPendingDialog({ kind: "delete_conn", connId: conn.id, name: conn.name }),
       },
     ];
     setCtxMenu({ x: e.clientX, y: e.clientY, items });
   };
 
-  const openRedisDbContextMenu = (e: React.MouseEvent, connId: string, dbIndex: number) => {
+  const openSidebarBlankContextMenu = (e: React.MouseEvent) => {
+    if (e.defaultPrevented) return;
+    e.preventDefault();
+    const activeIds = Object.keys(connectedIds);
+    setCtxMenu({
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        {
+          label: t("sidebar.newConnection"),
+          icon: <Plus className="h-3.5 w-3.5" />,
+          onClick: () => openNewConnectionModal(),
+        },
+        {
+          label: t("sidebar.importNcx"),
+          icon: <FolderInput className="h-3.5 w-3.5" />,
+          onClick: () => openNcxModal(),
+        },
+        {
+          label: t("sidebar.ctxRefreshAll"),
+          icon: <RefreshCw className="h-3.5 w-3.5" />,
+          disabled: activeIds.length === 0,
+          dividerBefore: true,
+          onClick: () => {
+            for (const cid of activeIds) {
+              const c = connections.find((item) => item.id === cid);
+              if (!c) continue;
+              void withLoading(`conn:${cid}`, async () => {
+                if (c.db_type === "redis") await loadRedisDatabases(cid);
+                else await loadDatabases(cid);
+              });
+            }
+          },
+        },
+        {
+          label: t("sidebar.ctxCollapseAll"),
+          icon: <ChevronRight className="h-3.5 w-3.5" />,
+          onClick: () => setExpanded({}),
+        },
+      ],
+    });
+  };
+
+  const openRedisDbContextMenu = (
+    e: React.MouseEvent,
+    connId: string,
+    dbIndex: number,
+    readOnly: boolean,
+  ) => {
     e.preventDefault();
     e.stopPropagation();
     setCtxMenu({
@@ -322,14 +473,22 @@ export function Sidebar() {
       items: [
         {
           label: t("sidebar.ctxRedisBrowser"),
+          icon: <KeyRound className="h-3.5 w-3.5" />,
           onClick: () => openRedisTab(connId, dbIndex, "browser"),
         },
         {
           label: t("sidebar.ctxRedisConsole"),
+          icon: <Terminal className="h-3.5 w-3.5" />,
           onClick: () => openRedisTab(connId, dbIndex, "console"),
         },
         {
+          label: t("sidebar.ctxRedisInfo"),
+          icon: <Activity className="h-3.5 w-3.5" />,
+          onClick: () => openRedisTab(connId, dbIndex, "info"),
+        },
+        {
           label: t("sidebar.actionRefresh"),
+          icon: <RefreshCw className="h-3.5 w-3.5" />,
           dividerBefore: true,
           onClick: () => {
             void loadRedisDatabases(connId);
@@ -337,7 +496,9 @@ export function Sidebar() {
         },
         {
           label: t("sidebar.ctxFlushDb"),
+          icon: <Trash2 className="h-3.5 w-3.5" />,
           danger: true,
+          disabled: readOnly,
           dividerBefore: true,
           onClick: () => setPendingDialog({ kind: "redis_flush", connId, db: dbIndex }),
         },
@@ -348,12 +509,15 @@ export function Sidebar() {
   const openDbContextMenu = (
     e: React.MouseEvent,
     connId: string,
+    dbType: string,
+    readOnly: boolean,
     db: string,
-    isPostgres: boolean,
     schema?: string,
   ) => {
     e.preventDefault();
     e.stopPropagation();
+    const isPostgres = dbType === "postgres";
+    const isSqlite = dbType === "sqlite";
     const cacheKey = dbCacheKey(connId, db, schema);
     const nodeKey = schema ? `sch:${cacheKey}` : `db:${cacheKey}`;
     setCtxMenu({
@@ -363,30 +527,55 @@ export function Sidebar() {
         ...(isPostgres && !schema
           ? [
               {
+                label: t("sidebar.ctxNewSchema"),
+                icon: <Layers className="h-3.5 w-3.5" />,
+                disabled: readOnly,
+                onClick: () => setPendingDialog({ kind: "create_schema", connId, db }),
+              },
+              {
                 label: t("sidebar.actionNewQuery"),
+                icon: <FileCode2 className="h-3.5 w-3.5" />,
                 onClick: () => openQueryTab({ connectionId: connId, database: db }),
               },
               {
-                label: t("sidebar.actionRefresh"),
+                label: t("sidebar.ctxCopyName"),
+                icon: <Copy className="h-3.5 w-3.5" />,
                 dividerBefore: true,
+                onClick: () => copyWithToast(db),
+              },
+              {
+                label: t("sidebar.actionRefresh"),
+                icon: <RefreshCw className="h-3.5 w-3.5" />,
                 onClick: () => {
                   void withLoading(nodeKey, async () => {
                     await loadSchemas(connId, db);
                   });
                 },
               },
+              {
+                label: t("sidebar.ctxDropDatabase"),
+                icon: <Trash2 className="h-3.5 w-3.5" />,
+                danger: true,
+                disabled: readOnly || isProtectedDb(dbType, db),
+                dividerBefore: true,
+                onClick: () => setPendingDialog({ kind: "drop_db", connId, db }),
+              },
             ]
           : [
               {
                 label: t("sidebar.ctxNewTable"),
+                icon: <Plus className="h-3.5 w-3.5" />,
+                disabled: readOnly,
                 onClick: () => openCreateTableTab(connId, db, schema),
               },
               {
                 label: t("sidebar.actionNewQuery"),
+                icon: <FileCode2 className="h-3.5 w-3.5" />,
                 onClick: () => openQueryTab({ connectionId: connId, database: db, schema }),
               },
               {
                 label: t("sidebar.ctxExportSqlDump"),
+                icon: <Download className="h-3.5 w-3.5" />,
                 dividerBefore: true,
                 onClick: () => {
                   const objs = objectsByDb[cacheKey];
@@ -401,6 +590,8 @@ export function Sidebar() {
               },
               {
                 label: t("sidebar.ctxImportSqlFile"),
+                icon: <Upload className="h-3.5 w-3.5" />,
+                disabled: readOnly,
                 onClick: () =>
                   openImportModal({
                     kind: "sql_file",
@@ -411,6 +602,7 @@ export function Sidebar() {
               },
               {
                 label: t("sidebar.ctxCompareSchema"),
+                icon: <GitCompareArrows className="h-3.5 w-3.5" />,
                 onClick: () =>
                   openSchemaDiffTab({
                     connectionId: connId,
@@ -420,17 +612,48 @@ export function Sidebar() {
               },
               {
                 label: t("sidebar.ctxErDiagram"),
+                icon: <GitFork className="h-3.5 w-3.5" />,
                 onClick: () => openErDiagramTab(connId, db, schema),
               },
               {
-                label: t("sidebar.actionRefresh"),
+                label: t("sidebar.ctxCopyName"),
+                icon: <Copy className="h-3.5 w-3.5" />,
                 dividerBefore: true,
+                onClick: () => copyWithToast(schema ?? db),
+              },
+              {
+                label: t("sidebar.actionRefresh"),
+                icon: <RefreshCw className="h-3.5 w-3.5" />,
                 onClick: () => {
                   void withLoading(nodeKey, async () => {
                     await loadDatabaseObjects(connId, db, schema);
                   });
                 },
               },
+              ...(isPostgres && schema
+                ? [
+                    {
+                      label: t("sidebar.ctxDropSchema"),
+                      icon: <Trash2 className="h-3.5 w-3.5" />,
+                      danger: true,
+                      disabled: readOnly || isProtectedPgSchema(schema),
+                      dividerBefore: true,
+                      onClick: () =>
+                        setPendingDialog({ kind: "drop_schema", connId, db, schema }),
+                    },
+                  ]
+                : !isSqlite
+                  ? [
+                      {
+                        label: t("sidebar.ctxDropDatabase"),
+                        icon: <Trash2 className="h-3.5 w-3.5" />,
+                        danger: true,
+                        disabled: readOnly || isProtectedDb(dbType, db),
+                        dividerBefore: true,
+                        onClick: () => setPendingDialog({ kind: "drop_db", connId, db }),
+                      },
+                    ]
+                  : []),
             ]),
       ],
     });
@@ -440,6 +663,7 @@ export function Sidebar() {
     e: React.MouseEvent,
     connId: string,
     dbType: string,
+    readOnly: boolean,
     db: string,
     table: string,
     isView: boolean,
@@ -450,6 +674,7 @@ export function Sidebar() {
     const items: ContextMenuItem[] = [
       {
         label: t("sidebar.ctxOpenData"),
+        icon: isView ? <Eye className="h-3.5 w-3.5" /> : <Table2 className="h-3.5 w-3.5" />,
         onClick: () => {
           void openTableTab(connId, db, table, schema);
         },
@@ -458,6 +683,8 @@ export function Sidebar() {
         ? [
             {
               label: t("sidebar.ctxDesignTable"),
+              icon: <Pencil className="h-3.5 w-3.5" />,
+              disabled: readOnly,
               onClick: () => {
                 void openDesignTableTab(connId, db, table, schema);
               },
@@ -466,12 +693,14 @@ export function Sidebar() {
         : []),
       {
         label: t("sidebar.actionShowDdl"),
+        icon: <FileCode2 className="h-3.5 w-3.5" />,
         onClick: () => {
           void openDdlTab(connId, db, table, schema);
         },
       },
       {
         label: t("sidebar.actionNewQuery"),
+        icon: <Search className="h-3.5 w-3.5" />,
         onClick: () => {
           openQueryTab({
             connectionId: connId,
@@ -482,7 +711,33 @@ export function Sidebar() {
         },
       },
       {
+        label: t("sidebar.ctxSelectCount"),
+        icon: <Hash className="h-3.5 w-3.5" />,
+        onClick: () => {
+          openQueryTab({
+            connectionId: connId,
+            database: db,
+            schema,
+            initialSql: buildSelectCountSql(dbType, table, schema),
+          });
+        },
+      },
+      {
+        label: t("sidebar.ctxAiAssist"),
+        icon: <Bot className="h-3.5 w-3.5" />,
+        onClick: () =>
+          openAiAssistantModal({
+            task: "generate_sql",
+            connectionId: connId,
+            database: db,
+            schema,
+            dbType,
+            defaultPrompt: `Table: ${schema ? `${schema}.` : ""}${table} `,
+          }),
+      },
+      {
         label: t("sidebar.ctxExportData"),
+        icon: <Download className="h-3.5 w-3.5" />,
         dividerBefore: true,
         onClick: () =>
           openExportModal({
@@ -497,6 +752,8 @@ export function Sidebar() {
         ? [
             {
               label: t("sidebar.ctxImportData"),
+              icon: <Upload className="h-3.5 w-3.5" />,
+              disabled: readOnly,
               onClick: () =>
                 openImportModal({
                   kind: "table",
@@ -508,6 +765,8 @@ export function Sidebar() {
             },
             {
               label: t("sidebar.ctxMockData"),
+              icon: <Sparkles className="h-3.5 w-3.5" />,
+              disabled: readOnly,
               onClick: () =>
                 openMockDataModal({
                   connectionId: connId,
@@ -518,35 +777,56 @@ export function Sidebar() {
             },
           ]
         : []),
+      {
+        label: t("sidebar.ctxCopyName"),
+        icon: <Copy className="h-3.5 w-3.5" />,
+        dividerBefore: true,
+        onClick: () => copyWithToast(table),
+      },
+      {
+        label: t("sidebar.ctxCopyFullName"),
+        icon: <Copy className="h-3.5 w-3.5" />,
+        onClick: () => copyWithToast(qualifiedTableName(dbType, db, table, schema)),
+      },
     ];
 
     if (!isView) {
       items.push(
         {
           label: t("sidebar.ctxDuplicate"),
+          icon: <Copy className="h-3.5 w-3.5" />,
+          disabled: readOnly,
           dividerBefore: true,
           onClick: () => setPendingDialog({ kind: "duplicate", connId, db, schema, table }),
         },
         {
           label: t("sidebar.ctxRename"),
+          icon: <Pencil className="h-3.5 w-3.5" />,
+          disabled: readOnly,
           onClick: () => setPendingDialog({ kind: "rename", connId, db, schema, table }),
         },
         {
           label: t("sidebar.ctxTruncate"),
+          icon: <Trash2 className="h-3.5 w-3.5" />,
           danger: true,
+          disabled: readOnly,
           dividerBefore: true,
           onClick: () => setPendingDialog({ kind: "truncate", connId, db, schema, table }),
         },
         {
           label: t("sidebar.ctxDropTable"),
+          icon: <Trash2 className="h-3.5 w-3.5" />,
           danger: true,
+          disabled: readOnly,
           onClick: () => setPendingDialog({ kind: "drop_table", connId, db, schema, table }),
         },
       );
     } else {
       items.push({
         label: t("sidebar.ctxDropView"),
+        icon: <Trash2 className="h-3.5 w-3.5" />,
         danger: true,
+        disabled: readOnly,
         dividerBefore: true,
         onClick: () => setPendingDialog({ kind: "drop_view", connId, db, schema, table }),
       });
@@ -555,16 +835,110 @@ export function Sidebar() {
     setCtxMenu({ x: e.clientX, y: e.clientY, items });
   };
 
+  const openColumnContextMenu = (
+    e: React.MouseEvent,
+    connId: string,
+    dbType: string,
+    readOnly: boolean,
+    db: string,
+    table: string,
+    column: string,
+    schema?: string,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setCtxMenu({
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        {
+          label: t("sidebar.ctxCopyName"),
+          icon: <Copy className="h-3.5 w-3.5" />,
+          onClick: () => copyWithToast(column),
+        },
+        {
+          label: t("sidebar.ctxQueryDistinct"),
+          icon: <Search className="h-3.5 w-3.5" />,
+          onClick: () =>
+            openQueryTab({
+              connectionId: connId,
+              database: db,
+              schema,
+              initialSql: buildDistinctSql(dbType, table, column, schema),
+            }),
+        },
+        {
+          label: t("sidebar.ctxDesignTable"),
+          icon: <Pencil className="h-3.5 w-3.5" />,
+          disabled: readOnly,
+          dividerBefore: true,
+          onClick: () => {
+            void openDesignTableTab(connId, db, table, schema);
+          },
+        },
+      ],
+    });
+  };
+
+  const openIndexContextMenu = (
+    e: React.MouseEvent,
+    connId: string,
+    readOnly: boolean,
+    db: string,
+    table: string,
+    indexName: string,
+    schema?: string,
+  ) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setCtxMenu({
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        {
+          label: t("sidebar.ctxCopyName"),
+          icon: <Copy className="h-3.5 w-3.5" />,
+          onClick: () => copyWithToast(indexName),
+        },
+        {
+          label: t("sidebar.ctxDesignTable"),
+          icon: <Pencil className="h-3.5 w-3.5" />,
+          disabled: readOnly,
+          dividerBefore: true,
+          onClick: () => {
+            void openDesignTableTab(connId, db, table, schema);
+          },
+        },
+      ],
+    });
+  };
+
+  const openRoutineContextMenu = (e: React.MouseEvent, name: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setCtxMenu({
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        {
+          label: t("sidebar.ctxCopyName"),
+          icon: <Copy className="h-3.5 w-3.5" />,
+          onClick: () => copyWithToast(name),
+        },
+      ],
+    });
+  };
+
   const renderObjectFolders = (
     connId: string,
     dbType: string,
+    readOnly: boolean,
     db: string,
     schema?: string,
   ) => {
     const scopeKey = dbCacheKey(connId, db, schema);
     const objs = objectsByDb[scopeKey];
     if (!objs) return null;
-    const isPostgres = dbType === "postgres";
     const isSqlite = dbType === "sqlite";
     const tablesFolderKey = `folder:t:${scopeKey}`;
     const viewsFolderKey = `folder:v:${scopeKey}`;
@@ -583,7 +957,7 @@ export function Sidebar() {
           className="dbcat-row-hover flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs"
           style={{ color: "var(--text-secondary)" }}
           onClick={() => toggleNode(tablesFolderKey)}
-          onContextMenu={(e) => openDbContextMenu(e, connId, db, isPostgres, schema)}
+          onContextMenu={(e) => openDbContextMenu(e, connId, dbType, readOnly, db, schema)}
         >
           {isTablesOpen ? (
             <ChevronDown className="h-3 w-3 opacity-60" />
@@ -618,7 +992,7 @@ export function Sidebar() {
                         void openTableTab(connId, db, tbl.name, schema);
                       }}
                       onContextMenu={(e) =>
-                        openTableContextMenu(e, connId, dbType, db, tbl.name, false, schema)
+                        openTableContextMenu(e, connId, dbType, readOnly, db, tbl.name, false, schema)
                       }
                     >
                       <button
@@ -663,7 +1037,22 @@ export function Sidebar() {
                               {t("sidebar.columns")}
                             </div>
                             {cols.map((col) => (
-                              <div key={col.name} className="flex items-center gap-1.5 px-1.5 py-0.5">
+                              <div
+                                key={col.name}
+                                className="dbcat-row-hover flex items-center gap-1.5 rounded px-1.5 py-0.5"
+                                onContextMenu={(e) =>
+                                  openColumnContextMenu(
+                                    e,
+                                    connId,
+                                    dbType,
+                                    readOnly,
+                                    db,
+                                    tbl.name,
+                                    col.name,
+                                    schema,
+                                  )
+                                }
+                              >
                                 {col.column_key === "PRI" && (
                                   <KeyRound
                                     className="h-3 w-3 shrink-0"
@@ -690,7 +1079,21 @@ export function Sidebar() {
                               {t("sidebar.indexes")}
                             </div>
                             {idxs.map((idx) => (
-                              <div key={idx.name} className="flex items-center gap-1.5 px-1.5 py-0.5">
+                              <div
+                                key={idx.name}
+                                className="dbcat-row-hover flex items-center gap-1.5 rounded px-1.5 py-0.5"
+                                onContextMenu={(e) =>
+                                  openIndexContextMenu(
+                                    e,
+                                    connId,
+                                    readOnly,
+                                    db,
+                                    tbl.name,
+                                    idx.name,
+                                    schema,
+                                  )
+                                }
+                              >
                                 <span className="truncate">{idx.name}</span>
                                 <span
                                   className="ml-auto shrink-0 text-[10px]"
@@ -740,7 +1143,7 @@ export function Sidebar() {
                       void openTableTab(connId, db, v.name, schema);
                     }}
                     onContextMenu={(e) =>
-                      openTableContextMenu(e, connId, dbType, db, v.name, true, schema)
+                      openTableContextMenu(e, connId, dbType, readOnly, db, v.name, true, schema)
                     }
                   >
                     <Eye className="h-3 w-3 shrink-0 opacity-70" />
@@ -776,7 +1179,8 @@ export function Sidebar() {
                 {objs.routines.map((r) => (
                   <li
                     key={`${r.routine_type}:${r.name}`}
-                    className="flex items-center gap-1.5 px-1.5 py-0.5 font-mono text-xs"
+                    className="dbcat-row-hover flex items-center gap-1.5 rounded px-1.5 py-0.5 font-mono text-xs"
+                    onContextMenu={(e) => openRoutineContextMenu(e, r.name)}
                   >
                     <span className="truncate">{r.name}</span>
                     <span className="ml-auto text-[10px]" style={{ color: "var(--text-muted)" }}>
@@ -865,7 +1269,10 @@ export function Sidebar() {
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-1.5 pb-3 text-[13px]">
+      <div
+        className="flex-1 overflow-y-auto px-1.5 pb-3 text-[13px]"
+        onContextMenu={openSidebarBlankContextMenu}
+      >
         {filtered.length === 0 ? (
           <div
             className="mx-1 mt-6 flex flex-col items-center rounded-lg border border-dashed px-4 py-6 text-center"
@@ -1039,7 +1446,9 @@ export function Sidebar() {
                           <div
                             className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1"
                             onClick={() => openRedisTab(conn.id, rdb.index, "browser")}
-                            onContextMenu={(e) => openRedisDbContextMenu(e, conn.id, rdb.index)}
+                            onContextMenu={(e) =>
+                              openRedisDbContextMenu(e, conn.id, rdb.index, conn.read_only)
+                            }
                           >
                             <DbEngineIcon dbType="redis" size={14} className="shrink-0" />
                             <span className="truncate font-mono text-xs">{rdb.name}</span>
@@ -1080,7 +1489,9 @@ export function Sidebar() {
                               onClick={() => {
                                 void handleToggleDb(conn.id, db, isPostgres);
                               }}
-                              onContextMenu={(e) => openDbContextMenu(e, conn.id, db, isPostgres)}
+                              onContextMenu={(e) =>
+                                openDbContextMenu(e, conn.id, conn.db_type, conn.read_only, db)
+                              }
                             >
                               {isDbLoading ? (
                                 <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
@@ -1153,7 +1564,14 @@ export function Sidebar() {
                                           void handleToggleSchema(conn.id, db, sch);
                                         }}
                                         onContextMenu={(e) =>
-                                          openDbContextMenu(e, conn.id, db, true, sch)
+                                          openDbContextMenu(
+                                            e,
+                                            conn.id,
+                                            conn.db_type,
+                                            conn.read_only,
+                                            db,
+                                            sch,
+                                          )
                                         }
                                       >
                                         {isSchLoading ? (
@@ -1209,7 +1627,13 @@ export function Sidebar() {
                                         </div>
                                       </div>
                                       {isSchOpen &&
-                                        renderObjectFolders(conn.id, conn.db_type, db, sch)}
+                                        renderObjectFolders(
+                                          conn.id,
+                                          conn.db_type,
+                                          conn.read_only,
+                                          db,
+                                          sch,
+                                        )}
                                     </li>
                                   );
                                 })}
@@ -1218,7 +1642,7 @@ export function Sidebar() {
 
                             {isDbOpen &&
                               !isPostgres &&
-                              renderObjectFolders(conn.id, conn.db_type, db)}
+                              renderObjectFolders(conn.id, conn.db_type, conn.read_only, db)}
                           </li>
                         );
                       })}
@@ -1256,6 +1680,101 @@ export function Sidebar() {
           onCancel={() => setPendingDialog(null)}
           onConfirm={async () => {
             await deleteConnectionAction(pendingDialog.connId);
+            setPendingDialog(null);
+          }}
+        />
+      )}
+
+      {pendingDialog?.kind === "create_db" && (
+        <ActionDialog
+          title={t("dialog.createDbTitle")}
+          inputLabel={t("dialog.createDbNameLabel")}
+          selectLabel={
+            pendingDialog.dbType === "postgres"
+              ? t("dialog.createDbEncodingLabel")
+              : t("dialog.createDbCharsetLabel")
+          }
+          selectOptions={
+            pendingDialog.dbType === "postgres"
+              ? [
+                  { value: "UTF8", label: "UTF8" },
+                  { value: "", label: t("dialog.createDbDefaultOption") },
+                ]
+              : [
+                  { value: "utf8mb4", label: "utf8mb4" },
+                  { value: "utf8mb3", label: "utf8mb3" },
+                  { value: "latin1", label: "latin1" },
+                  { value: "", label: t("dialog.createDbDefaultOption") },
+                ]
+          }
+          initialSelect={pendingDialog.dbType === "postgres" ? "UTF8" : "utf8mb4"}
+          onCancel={() => setPendingDialog(null)}
+          onConfirm={async (dbName, _checked, selectedCharset) => {
+            const ok = await createDatabaseAction(
+              pendingDialog.connId,
+              dbName,
+              selectedCharset || null,
+            );
+            if (ok) {
+              setExpanded((prev) => ({ ...prev, [`conn:${pendingDialog.connId}`]: true }));
+            }
+            setPendingDialog(null);
+          }}
+        />
+      )}
+
+      {pendingDialog?.kind === "drop_db" && (
+        <ActionDialog
+          title={t("dialog.dropDbTitle")}
+          description={t("dialog.dropDbDesc", { name: pendingDialog.db })}
+          confirmMatchText={pendingDialog.db}
+          confirmMatchPlaceholder={pendingDialog.db}
+          danger
+          onCancel={() => setPendingDialog(null)}
+          onConfirm={async () => {
+            await dropDatabaseAction(pendingDialog.connId, pendingDialog.db);
+            setPendingDialog(null);
+          }}
+        />
+      )}
+
+      {pendingDialog?.kind === "create_schema" && (
+        <ActionDialog
+          title={t("dialog.createSchemaTitle")}
+          inputLabel={t("dialog.createSchemaNameLabel")}
+          onCancel={() => setPendingDialog(null)}
+          onConfirm={async (schemaName) => {
+            const ok = await createSchemaAction(
+              pendingDialog.connId,
+              pendingDialog.db,
+              schemaName,
+            );
+            if (ok) {
+              setExpanded((prev) => ({
+                ...prev,
+                [`db:${dbCacheKey(pendingDialog.connId, pendingDialog.db)}`]: true,
+              }));
+            }
+            setPendingDialog(null);
+          }}
+        />
+      )}
+
+      {pendingDialog?.kind === "drop_schema" && (
+        <ActionDialog
+          title={t("dialog.dropSchemaTitle")}
+          description={t("dialog.dropSchemaDesc", { name: pendingDialog.schema })}
+          checkboxLabel={t("dialog.dropSchemaCascade")}
+          initialChecked={false}
+          danger
+          onCancel={() => setPendingDialog(null)}
+          onConfirm={async (_val, cascade) => {
+            await dropSchemaAction(
+              pendingDialog.connId,
+              pendingDialog.db,
+              pendingDialog.schema,
+              cascade,
+            );
             setPendingDialog(null);
           }}
         />

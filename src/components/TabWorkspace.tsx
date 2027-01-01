@@ -3,6 +3,7 @@ import {
   BookMarked,
   Bot,
   Code2,
+  Copy,
   Database,
   Download,
   FileCode2,
@@ -25,6 +26,7 @@ import {
   Wrench,
   X,
 } from "lucide-react";
+import { ContextMenu, type ContextMenuItem } from "@/components/ContextMenu";
 import { DataGrid } from "@/components/DataGrid";
 import { DbCatLogo } from "@/components/DbCatLogo";
 import { DB_ENGINE_LIST, DbEngineIcon, DbEnginePill } from "@/components/DbEngineIcon";
@@ -1376,8 +1378,74 @@ export function TabWorkspace() {
   const activeTabId = useWorkbenchStore((s) => s.activeTabId);
   const setActiveTab = useWorkbenchStore((s) => s.setActiveTab);
   const closeTab = useWorkbenchStore((s) => s.closeTab);
+  const closeOtherTabs = useWorkbenchStore((s) => s.closeOtherTabs);
+  const closeTabsToRight = useWorkbenchStore((s) => s.closeTabsToRight);
+  const closeAllTabs = useWorkbenchStore((s) => s.closeAllTabs);
+  const duplicateTab = useWorkbenchStore((s) => s.duplicateTab);
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
   const connections = useWorkbenchStore((s) => s.connections);
+  const pushToast = useWorkbenchStore((s) => s.pushToast);
+
+  const [tabCtxMenu, setTabCtxMenu] = useState<{
+    x: number;
+    y: number;
+    items: ContextMenuItem[];
+  } | null>(null);
+
+  const openTabContextMenu = (e: React.MouseEvent, tab: WorkbenchTab, idx: number) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const isLast = idx >= tabs.length - 1;
+    const items: ContextMenuItem[] = [];
+    if (tab.type === "query") {
+      items.push(
+        {
+          label: t("tabs.ctxDuplicate"),
+          icon: <FileCode2 className="h-3.5 w-3.5" />,
+          onClick: () => duplicateTab(tab.id),
+        },
+        {
+          label: t("tabs.ctxCopySql"),
+          icon: <Copy className="h-3.5 w-3.5" />,
+          disabled: !tab.sql.trim(),
+          onClick: () => {
+            void navigator.clipboard
+              .writeText(tab.sql)
+              .then(() => {
+                const preview = tab.sql.length > 42 ? `${tab.sql.slice(0, 42)}…` : tab.sql;
+                pushToast("info", t("toast.copied", { text: preview }), 2200);
+              })
+              .catch(() => {});
+          },
+        },
+      );
+    }
+    items.push(
+      {
+        label: t("tabs.ctxClose"),
+        icon: <X className="h-3.5 w-3.5" />,
+        dividerBefore: items.length > 0,
+        onClick: () => closeTab(tab.id),
+      },
+      {
+        label: t("tabs.ctxCloseOthers"),
+        disabled: tabs.length <= 1,
+        onClick: () => closeOtherTabs(tab.id),
+      },
+      {
+        label: t("tabs.ctxCloseRight"),
+        disabled: isLast,
+        onClick: () => closeTabsToRight(tab.id),
+      },
+      {
+        label: t("tabs.ctxCloseAll"),
+        danger: true,
+        dividerBefore: true,
+        onClick: () => closeAllTabs(),
+      },
+    );
+    setTabCtxMenu({ x: e.clientX, y: e.clientY, items });
+  };
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
 
@@ -1410,7 +1478,7 @@ export function TabWorkspace() {
           borderColor: "var(--border-subtle)",
         }}
       >
-        {tabs.map((tab) => {
+        {tabs.map((tab, idx) => {
           const isActive = tab.id === activeTab?.id;
           const title = getTabTitle(tab);
           const tabConnId =
@@ -1427,6 +1495,13 @@ export function TabWorkspace() {
             <div
               key={tab.id}
               onClick={() => setActiveTab(tab.id)}
+              onAuxClick={(e) => {
+                if (e.button === 1) {
+                  e.preventDefault();
+                  closeTab(tab.id);
+                }
+              }}
+              onContextMenu={(e) => openTabContextMenu(e, tab, idx)}
               className={`group flex h-full cursor-pointer items-center gap-2 border-r px-3.5 text-[13px] transition-colors ${
                 isActive ? "" : "dbcat-row-hover"
               }`}
@@ -1546,6 +1621,15 @@ export function TabWorkspace() {
           </Suspense>
         ) : null}
       </div>
+
+      {tabCtxMenu && (
+        <ContextMenu
+          x={tabCtxMenu.x}
+          y={tabCtxMenu.y}
+          items={tabCtxMenu.items}
+          onClose={() => setTabCtxMenu(null)}
+        />
+      )}
     </section>
   );
 }

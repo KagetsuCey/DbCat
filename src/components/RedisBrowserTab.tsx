@@ -19,7 +19,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { ActionDialog } from "@/components/ContextMenu";
+import { ActionDialog, ContextMenu, type ContextMenuItem } from "@/components/ContextMenu";
 import { useI18n } from "@/i18n";
 import {
   type RedisCollectionMutation,
@@ -129,6 +129,80 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
   const connections = useWorkbenchStore((s) => s.connections);
   const redisDbsByConn = useWorkbenchStore((s) => s.redisDbsByConn);
   const loadRedisDatabases = useWorkbenchStore((s) => s.loadRedisDatabases);
+  const pushToast = useWorkbenchStore((s) => s.pushToast);
+
+  const [keyCtxMenu, setKeyCtxMenu] = useState<{
+    x: number;
+    y: number;
+    items: ContextMenuItem[];
+  } | null>(null);
+  const [ctxDeleteKey, setCtxDeleteKey] = useState<string | null>(null);
+
+  const quoteRedisArg = (raw: string) =>
+    /[\s"'\\]/.test(raw) ? `"${raw.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"` : raw;
+
+  const buildInspectCmd = (entry: RedisKeyEntry) => {
+    const k = quoteRedisArg(entry.key);
+    switch (entry.key_type.toLowerCase()) {
+      case "hash":
+        return `HGETALL ${k}`;
+      case "list":
+        return `LRANGE ${k} 0 -1`;
+      case "set":
+        return `SMEMBERS ${k}`;
+      case "zset":
+        return `ZRANGE ${k} 0 -1 WITHSCORES`;
+      case "stream":
+        return `XRANGE ${k} - + COUNT 50`;
+      default:
+        return `GET ${k}`;
+    }
+  };
+
+  const openKeyContextMenu = (e: React.MouseEvent, entry: RedisKeyEntry) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const copyStr = (text: string) => {
+      void navigator.clipboard
+        .writeText(text)
+        .then(() => {
+          const preview = text.length > 42 ? `${text.slice(0, 42)}…` : text;
+          pushToast("info", t("toast.copied", { text: preview }), 2200);
+        })
+        .catch(() => {});
+    };
+    setKeyCtxMenu({
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        {
+          label: t("redis.ctxInspect"),
+          icon: <KeyRound className="h-3.5 w-3.5" />,
+          onClick: () => {
+            void loadKeyDetail(entry.key);
+          },
+        },
+        {
+          label: t("redis.ctxCopyKey"),
+          icon: <Copy className="h-3.5 w-3.5" />,
+          onClick: () => copyStr(entry.key),
+        },
+        {
+          label: t("redis.ctxCopyCmd"),
+          icon: <Terminal className="h-3.5 w-3.5" />,
+          onClick: () => copyStr(buildInspectCmd(entry)),
+        },
+        {
+          label: t("redis.ctxDeleteKey"),
+          icon: <Trash2 className="h-3.5 w-3.5" />,
+          danger: true,
+          disabled: readOnly,
+          dividerBefore: true,
+          onClick: () => setCtxDeleteKey(entry.key),
+        },
+      ],
+    });
+  };
 
   const conn = connections.find((c) => c.id === tab.connectionId);
   const readOnly = Boolean(conn?.read_only);
@@ -418,7 +492,8 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
             onClick={() => {
               void loadKeyDetail(child.entry!.key);
             }}
-            className="flex w-full cursor-pointer items-center gap-1.5 rounded px-2 py-1 text-left font-mono text-xs transition-colors hover:bg-white/5"
+            onContextMenu={(e) => openKeyContextMenu(e, child.entry!)}
+            className="dbcat-row-hover flex w-full cursor-pointer items-center gap-1.5 rounded px-2 py-1 text-left font-mono text-xs"
             style={{
               paddingLeft: `${depth * 14 + 8}px`,
               backgroundColor: active ? "var(--accent-soft)" : undefined,
@@ -448,7 +523,7 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
             onClick={() =>
               setExpandedDirs((prev) => ({ ...prev, [child.fullPath]: !isOpen }))
             }
-            className="flex w-full cursor-pointer items-center gap-1.5 rounded px-2 py-1 text-left font-mono text-xs hover:bg-white/5"
+            className="dbcat-row-hover flex w-full cursor-pointer items-center gap-1.5 rounded px-2 py-1 text-left font-mono text-xs"
             style={{
               paddingLeft: `${depth * 14 + 6}px`,
               color: "var(--text-primary)",
@@ -676,7 +751,8 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
                         onClick={() => {
                           void loadKeyDetail(entry.key);
                         }}
-                        className="flex w-full cursor-pointer items-center gap-1.5 rounded px-2 py-1 text-left font-mono text-xs hover:bg-white/5"
+                        onContextMenu={(e) => openKeyContextMenu(e, entry)}
+                        className="dbcat-row-hover flex w-full cursor-pointer items-center gap-1.5 rounded px-2 py-1 text-left font-mono text-xs"
                         style={{
                           backgroundColor: active ? "var(--accent-soft)" : undefined,
                           color: active ? "var(--text-primary)" : "var(--text-secondary)",
@@ -1687,6 +1763,40 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
             } catch (err) {
               setDetailError(formatIpcError(err));
               setDeleteOpen(false);
+            }
+          }}
+        />
+      )}
+
+      {keyCtxMenu && (
+        <ContextMenu
+          x={keyCtxMenu.x}
+          y={keyCtxMenu.y}
+          items={keyCtxMenu.items}
+          onClose={() => setKeyCtxMenu(null)}
+        />
+      )}
+
+      {ctxDeleteKey && (
+        <ActionDialog
+          title={t("redis.deleteKey")}
+          description={t("redis.deleteConfirm", { key: ctxDeleteKey })}
+          danger
+          onCancel={() => setCtxDeleteKey(null)}
+          onConfirm={async () => {
+            const targetKey = ctxDeleteKey;
+            try {
+              await redisDeleteKeys(tab.connectionId, db, [targetKey]);
+              setCtxDeleteKey(null);
+              if (selectedKey === targetKey) {
+                setSelectedKey(null);
+                setDetail(null);
+              }
+              await runScan(true, "0");
+              void loadRedisDatabases(tab.connectionId);
+            } catch (err) {
+              setDetailError(formatIpcError(err));
+              setCtxDeleteKey(null);
             }
           }}
         />

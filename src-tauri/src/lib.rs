@@ -169,6 +169,10 @@ pub fn run() {
             commands::delete_ai_profile,
             commands::test_ai_profile,
             commands::run_ai_assist,
+            commands::create_database,
+            commands::drop_database,
+            commands::create_schema,
+            commands::drop_schema,
         ])
         .setup(move |app| {
             // Programmatically create the main window so WebView2 user data is strictly

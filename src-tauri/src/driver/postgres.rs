@@ -257,6 +257,11 @@ impl PostgresHandle {
         Ok(fresh)
     }
 
+    pub async fn evict_client(&self, database: &str) {
+        let mut guard = self.clients.write().await;
+        guard.remove(database);
+    }
+
     pub async fn disconnect_all(&self) {
         let mut guard = self.clients.write().await;
         guard.clear();
@@ -632,6 +637,161 @@ pub async fn list_schemas(handle: &PostgresHandle, database: &str) -> Result<Vec
         .await
         .map_err(|e| AppError::Driver(format!("Failed to list PostgreSQL schemas: {e}")))?;
     Ok(rows.into_iter().map(|r| r.get::<_, String>(0)).collect())
+}
+
+pub(crate) fn is_protected_pg_db(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "postgres" | "template0" | "template1"
+    )
+}
+
+pub(crate) fn is_protected_pg_schema(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    lower == "public" || lower == "information_schema" || lower.starts_with("pg_")
+}
+
+fn validate_pg_ident_name(name: &str, label: &str) -> Result<String, AppError> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(AppError::InvalidInput(format!("{label} cannot be empty")));
+    }
+    if trimmed.chars().count() > 63 {
+        return Err(AppError::InvalidInput(format!(
+            "{label} cannot exceed 63 characters"
+        )));
+    }
+    if trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(AppError::InvalidInput(format!(
+            "{label} contains disallowed control characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_pg_encoding(val: &str) -> Result<String, AppError> {
+    let trimmed = val.trim();
+    if trimmed.is_empty() || trimmed.len() > 32 {
+        return Err(AppError::InvalidInput("Invalid PostgreSQL encoding".into()));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(AppError::InvalidInput(
+            "Invalid PostgreSQL encoding: only ASCII letters, digits, '_', and '-' are allowed"
+                .into(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn build_create_database_sql(
+    name: &str,
+    encoding: Option<&str>,
+) -> Result<String, AppError> {
+    let db = validate_pg_ident_name(name, "Database name")?;
+    let mut sql = format!("CREATE DATABASE {}", quote_double_ident(&db)?);
+    if let Some(enc) = encoding.map(str::trim).filter(|s| !s.is_empty()) {
+        let valid_enc = validate_pg_encoding(enc)?;
+        sql.push_str(&format!(" WITH ENCODING '{valid_enc}'"));
+    }
+    Ok(sql)
+}
+
+pub(crate) fn build_drop_database_sql(name: &str) -> Result<String, AppError> {
+    let db = validate_pg_ident_name(name, "Database name")?;
+    if is_protected_pg_db(&db) {
+        return Err(AppError::InvalidInput(format!(
+            "Refusing to drop system database '{db}'"
+        )));
+    }
+    Ok(format!("DROP DATABASE {}", quote_double_ident(&db)?))
+}
+
+pub(crate) fn build_create_schema_sql(schema: &str) -> Result<String, AppError> {
+    let sch = validate_pg_ident_name(schema, "Schema name")?;
+    if sch.to_ascii_lowercase().starts_with("pg_") {
+        return Err(AppError::InvalidInput(format!(
+            "Schema name '{sch}' uses reserved 'pg_' prefix"
+        )));
+    }
+    Ok(format!("CREATE SCHEMA {}", quote_double_ident(&sch)?))
+}
+
+pub(crate) fn build_drop_schema_sql(schema: &str, cascade: bool) -> Result<String, AppError> {
+    let sch = validate_pg_ident_name(schema, "Schema name")?;
+    if is_protected_pg_schema(&sch) {
+        return Err(AppError::InvalidInput(format!(
+            "Refusing to drop protected schema '{sch}'"
+        )));
+    }
+    let mode = if cascade { "CASCADE" } else { "RESTRICT" };
+    Ok(format!("DROP SCHEMA {} {mode}", quote_double_ident(&sch)?))
+}
+
+pub async fn create_database(
+    handle: &PostgresHandle,
+    name: &str,
+    encoding: Option<&str>,
+) -> Result<(), AppError> {
+    let sql = build_create_database_sql(name, encoding)?;
+    let client = handle.connect_dedicated(None).await?;
+    client
+        .batch_execute(&sql)
+        .await
+        .map_err(|e| AppError::Driver(format!("Failed to create PostgreSQL database: {e}")))?;
+    Ok(())
+}
+
+pub async fn drop_database(handle: &PostgresHandle, name: &str) -> Result<(), AppError> {
+    let trimmed = name.trim();
+    let sql = build_drop_database_sql(trimmed)?;
+    let admin_db = if !handle.default_db.eq_ignore_ascii_case(trimmed) {
+        handle.default_db.as_str()
+    } else if !trimmed.eq_ignore_ascii_case("postgres") {
+        "postgres"
+    } else {
+        return Err(AppError::InvalidInput(
+            "Cannot drop the active maintenance database".into(),
+        ));
+    };
+    handle.evict_client(trimmed).await;
+    let client = handle.connect_dedicated(Some(admin_db)).await?;
+    client
+        .batch_execute(&sql)
+        .await
+        .map_err(|e| AppError::Driver(format!("Failed to drop PostgreSQL database: {e}")))?;
+    Ok(())
+}
+
+pub async fn create_schema(
+    handle: &PostgresHandle,
+    database: &str,
+    schema: &str,
+) -> Result<(), AppError> {
+    let sql = build_create_schema_sql(schema)?;
+    let client = handle.connect_dedicated(Some(database)).await?;
+    client
+        .batch_execute(&sql)
+        .await
+        .map_err(|e| AppError::Driver(format!("Failed to create PostgreSQL schema: {e}")))?;
+    Ok(())
+}
+
+pub async fn drop_schema(
+    handle: &PostgresHandle,
+    database: &str,
+    schema: &str,
+    cascade: bool,
+) -> Result<(), AppError> {
+    let sql = build_drop_schema_sql(schema, cascade)?;
+    let client = handle.connect_dedicated(Some(database)).await?;
+    client
+        .batch_execute(&sql)
+        .await
+        .map_err(|e| AppError::Driver(format!("Failed to drop PostgreSQL schema: {e}")))?;
+    Ok(())
 }
 
 pub async fn list_database_objects(
@@ -2902,5 +3062,41 @@ mod tests {
             .await;
         handle.disconnect_all().await;
         test_res
+    }
+
+    #[test]
+    fn builds_and_validates_pg_db_and_schema_ddl() {
+        assert_eq!(
+            build_create_database_sql("analytics", Some("UTF8")).unwrap(),
+            "CREATE DATABASE \"analytics\" WITH ENCODING 'UTF8'"
+        );
+        assert_eq!(
+            build_create_database_sql("app\"db", None).unwrap(),
+            "CREATE DATABASE \"app\"\"db\""
+        );
+        assert!(build_create_database_sql("ok", Some("UTF8'; DROP DATABASE x;--")).is_err());
+        assert!(build_create_database_sql("", None).is_err());
+        assert!(build_drop_database_sql("postgres").is_err());
+        assert!(build_drop_database_sql("template0").is_err());
+        assert_eq!(
+            build_drop_database_sql("staging").unwrap(),
+            "DROP DATABASE \"staging\""
+        );
+
+        assert_eq!(
+            build_create_schema_sql("reporting").unwrap(),
+            "CREATE SCHEMA \"reporting\""
+        );
+        assert!(build_create_schema_sql("pg_custom").is_err());
+        assert!(build_drop_schema_sql("public", false).is_err());
+        assert!(build_drop_schema_sql("pg_catalog", true).is_err());
+        assert_eq!(
+            build_drop_schema_sql("reporting", false).unwrap(),
+            "DROP SCHEMA \"reporting\" RESTRICT"
+        );
+        assert_eq!(
+            build_drop_schema_sql("reporting", true).unwrap(),
+            "DROP SCHEMA \"reporting\" CASCADE"
+        );
     }
 }

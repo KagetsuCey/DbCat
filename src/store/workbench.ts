@@ -26,8 +26,12 @@ import {
   cancelQuery,
   clearQueryHistory,
   connectConnection,
+  createDatabase,
+  createSchema,
   deleteConnection,
   disconnectConnection,
+  dropDatabase,
+  dropSchema,
   executeSql,
   explainSql,
   formatIpcError,
@@ -466,6 +470,20 @@ interface WorkbenchState {
   loadSchemas: (connId: string, db: string) => Promise<string[]>;
   loadDatabaseObjects: (connId: string, db: string, schema?: string) => Promise<DatabaseObjects | null>;
   loadTableSchema: (connId: string, db: string, table: string, schema?: string) => Promise<void>;
+  createDatabaseAction: (
+    connId: string,
+    name: string,
+    charset?: string | null,
+    collation?: string | null,
+  ) => Promise<boolean>;
+  dropDatabaseAction: (connId: string, db: string) => Promise<boolean>;
+  createSchemaAction: (connId: string, db: string, schema: string) => Promise<boolean>;
+  dropSchemaAction: (
+    connId: string,
+    db: string,
+    schema: string,
+    cascade: boolean,
+  ) => Promise<boolean>;
 
   openRedisTab: (
     connectionId: string,
@@ -509,6 +527,10 @@ interface WorkbenchState {
 
   openDdlTab: (connectionId: string, database: string, table: string, schema?: string) => Promise<void>;
   closeTab: (id: string) => void;
+  closeOtherTabs: (keepId: string) => void;
+  closeTabsToRight: (id: string) => void;
+  closeAllTabs: () => void;
+  duplicateTab: (id: string) => void;
   setActiveTab: (id: string) => void;
   updateQueryTab: (
     id: string,
@@ -1460,6 +1482,151 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
+  createDatabaseAction: async (connId, name, charset, collation) => {
+    const trimmed = name.trim();
+    if (!trimmed) return false;
+    try {
+      await createDatabase(connId, trimmed, charset ?? null, collation ?? null);
+      await get().loadDatabases(connId);
+      get().addLogKey("info", "logs.dbCreated", { name: trimmed });
+      get().pushToast("success", translate(get().locale, "toast.dbCreated", { name: trimmed }));
+      return true;
+    } catch (err) {
+      const msg = formatIpcError(err);
+      get().addLogKey("error", "logs.actionFailed", { error: msg });
+      get().pushToast("error", msg, 4800);
+      set({ bottomPanelOpen: true, bottomPanelTab: "logs" });
+      return false;
+    }
+  },
+
+  dropDatabaseAction: async (connId, db) => {
+    try {
+      await dropDatabase(connId, db);
+      const exactPrefix = `${connId}::${db}`;
+      const childPrefix = `${connId}::${db}::`;
+      const keepKey = (k: string) => k !== exactPrefix && !k.startsWith(childPrefix);
+      set((state) => {
+        const nextTabs = state.tabs.filter((t) => {
+          if (
+            t.type === "query" ||
+            t.type === "table" ||
+            t.type === "designer" ||
+            t.type === "er_diagram"
+          ) {
+            return !(t.connectionId === connId && t.database === db);
+          }
+          return true;
+        });
+        const finalTabs: WorkbenchTab[] =
+          nextTabs.length > 0 ? nextTabs : [{ id: "welcome", type: "welcome" }];
+        const activeOk = finalTabs.some((t) => t.id === state.activeTabId);
+        return {
+          tabs: finalTabs,
+          activeTabId: activeOk ? state.activeTabId : finalTabs[0].id,
+          schemasByDb: Object.fromEntries(
+            Object.entries(state.schemasByDb).filter(([k]) => keepKey(k)),
+          ),
+          objectsByDb: Object.fromEntries(
+            Object.entries(state.objectsByDb).filter(([k]) => keepKey(k)),
+          ),
+          columnsByTable: Object.fromEntries(
+            Object.entries(state.columnsByTable).filter(([k]) => keepKey(k)),
+          ),
+          indexesByTable: Object.fromEntries(
+            Object.entries(state.indexesByTable).filter(([k]) => keepKey(k)),
+          ),
+        };
+      });
+      await get().loadDatabases(connId);
+      get().addLogKey("info", "logs.dbDropped", { name: db });
+      get().pushToast("info", translate(get().locale, "toast.dbDropped", { name: db }));
+      return true;
+    } catch (err) {
+      const msg = formatIpcError(err);
+      get().addLogKey("error", "logs.actionFailed", { error: msg });
+      get().pushToast("error", msg, 4800);
+      set({ bottomPanelOpen: true, bottomPanelTab: "logs" });
+      return false;
+    }
+  },
+
+  createSchemaAction: async (connId, db, schema) => {
+    const trimmed = schema.trim();
+    if (!trimmed) return false;
+    try {
+      await createSchema(connId, db, trimmed);
+      await get().loadSchemas(connId, db);
+      get().addLogKey("info", "logs.schemaCreated", { name: `${db}.${trimmed}` });
+      get().pushToast(
+        "success",
+        translate(get().locale, "toast.schemaCreated", { name: trimmed }),
+      );
+      return true;
+    } catch (err) {
+      const msg = formatIpcError(err);
+      get().addLogKey("error", "logs.actionFailed", { error: msg });
+      get().pushToast("error", msg, 4800);
+      set({ bottomPanelOpen: true, bottomPanelTab: "logs" });
+      return false;
+    }
+  },
+
+  dropSchemaAction: async (connId, db, schema, cascade) => {
+    try {
+      await dropSchema(connId, db, schema, cascade);
+      const exactPrefix = `${connId}::${db}::${schema}`;
+      const childPrefix = `${exactPrefix}::`;
+      const keepKey = (k: string) => k !== exactPrefix && !k.startsWith(childPrefix);
+      set((state) => {
+        const nextTabs = state.tabs.filter((t) => {
+          if (
+            t.type === "query" ||
+            t.type === "table" ||
+            t.type === "designer" ||
+            t.type === "er_diagram"
+          ) {
+            return !(
+              t.connectionId === connId &&
+              t.database === db &&
+              (t.schema ?? "") === schema
+            );
+          }
+          return true;
+        });
+        const finalTabs: WorkbenchTab[] =
+          nextTabs.length > 0 ? nextTabs : [{ id: "welcome", type: "welcome" }];
+        const activeOk = finalTabs.some((t) => t.id === state.activeTabId);
+        return {
+          tabs: finalTabs,
+          activeTabId: activeOk ? state.activeTabId : finalTabs[0].id,
+          objectsByDb: Object.fromEntries(
+            Object.entries(state.objectsByDb).filter(([k]) => keepKey(k)),
+          ),
+          columnsByTable: Object.fromEntries(
+            Object.entries(state.columnsByTable).filter(([k]) => keepKey(k)),
+          ),
+          indexesByTable: Object.fromEntries(
+            Object.entries(state.indexesByTable).filter(([k]) => keepKey(k)),
+          ),
+        };
+      });
+      await get().loadSchemas(connId, db);
+      get().addLogKey("info", "logs.schemaDropped", { name: `${db}.${schema}` });
+      get().pushToast(
+        "info",
+        translate(get().locale, "toast.schemaDropped", { name: schema }),
+      );
+      return true;
+    } catch (err) {
+      const msg = formatIpcError(err);
+      get().addLogKey("error", "logs.actionFailed", { error: msg });
+      get().pushToast("error", msg, 4800);
+      set({ bottomPanelOpen: true, bottomPanelTab: "logs" });
+      return false;
+    }
+  },
+
   openDdlTab: async (connectionId, database, table, schema) => {
     try {
       const ddl = await getTableDdl(connectionId, database, table, schema ?? null);
@@ -1489,6 +1656,39 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         nextActive = nextTabs[Math.max(0, idx - 1)].id;
       }
       return { tabs: nextTabs, activeTabId: nextActive };
+    });
+  },
+
+  closeOtherTabs: (keepId) => {
+    set((state) => {
+      const keep = state.tabs.find((t) => t.id === keepId);
+      if (!keep) return state;
+      return { tabs: [keep], activeTabId: keep.id };
+    });
+  },
+
+  closeTabsToRight: (id) => {
+    set((state) => {
+      const idx = state.tabs.findIndex((t) => t.id === id);
+      if (idx === -1 || idx === state.tabs.length - 1) return state;
+      const nextTabs = state.tabs.slice(0, idx + 1);
+      const activeOk = nextTabs.some((t) => t.id === state.activeTabId);
+      return { tabs: nextTabs, activeTabId: activeOk ? state.activeTabId : id };
+    });
+  },
+
+  closeAllTabs: () => {
+    set({ tabs: [{ id: "welcome", type: "welcome" }], activeTabId: "welcome" });
+  },
+
+  duplicateTab: (id) => {
+    const src = get().tabs.find((t) => t.id === id);
+    if (!src || src.type !== "query") return;
+    get().openQueryTab({
+      connectionId: src.connectionId,
+      database: src.database,
+      schema: src.schema,
+      initialSql: src.sql,
     });
   },
 
