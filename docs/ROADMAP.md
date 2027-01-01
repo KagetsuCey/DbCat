@@ -87,7 +87,16 @@
 - [x] 10 exposed MCP tools: `list_connections`, `list_databases`, `list_schemas`, `list_objects`, `get_table_schema`, `execute_sql`, `explain_sql`, `compare_schemas`, `get_er_diagram`, `redis_inspect`.
 - [x] Lazy-loaded `McpModal` UI with Start/Stop, config persistence, auto-start on launch, token reveal/copy/rotate, **OAuth 2.1 URL-only / Claude Code / Bearer** client snippets, authorized OAuth client revocation, and live call audit logs.
 
-### Upcoming Milestones
-- **Milestone 5B — AI Provider Foundation**: Multi-provider pure-Rust HTTP/SSE client (OpenAI-compatible / DeepSeek / Ollama / Anthropic / Gemini) with `LocalVault`-encrypted API keys and proxy reuse.
-- **Milestone 5C — Schema-Aware Text-to-SQL & Inline Editor Assistant**: Dialect-aware SQL & Redis command generation, explain/rewrite with Diff preview.
-- **Milestone 5D — Error Diagnostics & `EXPLAIN` Optimization**: One-click SQL error fix diffs and index/query recommendations.
+### Milestone 5B — AI Provider Foundation (Completed)
+- [x] Zero-extra-crate pure-Rust HTTP/HTTPS streaming AI client (`ai.rs`) supporting **OpenAI-compatible** (OpenAI / DeepSeek / Qwen / OpenRouter / vLLM / LM Studio), **Ollama** (local NDJSON), **Anthropic Claude**, and **Google Gemini** (`?alt=sse`).
+- [x] Proxy reuse (`connect_via_proxy`), chunked + `Content-Length` streaming, 4 MB cap, cooperative cancellation via `TransferManager`, and `LocalVault`-encrypted secret storage (`ai.secrets_enc`, stripped from `get_settings`).
+- [x] Lazy-loaded `AiSettingsModal` with presets, keep/replace/clear API key, proxy toggle, and live Test Connection.
+
+### Milestone 5C — Schema-Aware Text-to-SQL & Inline Editor Assistant (Completed)
+- [x] Privacy-first `collect_schema_context` sending **metadata only** (tables/columns/PK/FK/indexes/comments, ranked by keyword relevance, capped at 24 tables / 12 KB — **zero business row data**).
+- [x] Lazy-loaded `AiAssistantModal` with live `"ai-stream"` output, SQL block extraction, Copy SQL, Replace Editor, Append, and Open in Query actions, plus Redis command generation mode.
+
+### Milestone 5D — Error Diagnostics, `EXPLAIN` Optimization & Migration Review (Completed)
+- [x] `QueryTabView` error banner **AI Fix Error** button sending SQL + error details + schema context.
+- [x] `ExplainPanel` **AI Analyze** button diagnosing execution plans & warnings with index/rewrite suggestions.
+- [x] `SchemaDiffTab` **AI Review** button auditing migration SQL for locking, data-loss, and rollback risks.

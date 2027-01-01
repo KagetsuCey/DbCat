@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   ArrowLeftRight,
+  Bot,
   Check,
   Code2,
   Copy,
@@ -697,6 +698,25 @@ export function SchemaDiffTab({ tab }: { tab: SchemaDiffTabState }) {
                 >
                   {copied ? <Check className="h-3.5 w-3.5 text-emerald-400" /> : <Copy className="h-3.5 w-3.5" />}
                   {copied ? t("diff.copied") : t("diff.copySql")}
+                </button>
+                <button
+                  type="button"
+                  disabled={!previewSql}
+                  onClick={() =>
+                    useWorkbenchStore.getState().openAiAssistantModal({
+                      task: "review_migration",
+                      connectionId: tgtConnId || undefined,
+                      database: tgtDb || undefined,
+                      schema: tgtConn?.db_type === "postgres" ? tgtSchema || "public" : undefined,
+                      dbType: tgtConn?.db_type,
+                      sql: previewSql,
+                    })
+                  }
+                  className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 disabled:opacity-40"
+                  style={{ borderColor: "var(--accent)", backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
+                >
+                  <Bot className="h-3.5 w-3.5" />
+                  {t("diff.aiReview")}
                 </button>
                 <button
                   type="button"

@@ -330,6 +330,7 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<HashMap<String, String
     let mut map = state.storage.get_all_settings()?;
     map.remove(crate::mcp::SETTING_MCP_TOKEN_ENC);
     map.remove(crate::mcp::SETTING_MCP_OAUTH_GRANTS_ENC);
+    map.remove(crate::ai::SETTING_AI_SECRETS_ENC);
     Ok(map)
 }
 
@@ -2179,4 +2180,90 @@ pub fn revoke_mcp_oauth_grant(
 pub fn revoke_all_mcp_oauth_grants(state: State<'_, AppState>) -> Result<(), AppError> {
     ensure_unlocked(&state)?;
     state.mcp.revoke_all_oauth_grants()
+}
+
+// ---------- Phase 5B–5D: Built-in AI Assistant ----------
+
+#[tauri::command]
+pub fn list_ai_profiles(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::ai::AiProfileSummary>, AppError> {
+    ensure_unlocked(&state)?;
+    crate::ai::list_ai_profiles(&state.storage, &state.vault)
+}
+
+#[tauri::command]
+pub fn save_ai_profile(
+    state: State<'_, AppState>,
+    input: crate::ai::SaveAiProfileInput,
+) -> Result<crate::ai::AiProfileSummary, AppError> {
+    ensure_unlocked(&state)?;
+    crate::ai::save_ai_profile(&state.storage, &state.vault, input)
+}
+
+#[tauri::command]
+pub fn delete_ai_profile(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
+    crate::ai::delete_ai_profile(&state.storage, &state.vault, &id)
+}
+
+#[tauri::command]
+pub async fn test_ai_profile(
+    state: State<'_, AppState>,
+    profile_id: String,
+) -> Result<crate::ai::AiTestResult, AppError> {
+    ensure_unlocked(&state)?;
+    crate::ai::test_ai_profile(&state.storage, &state.vault, &profile_id).await
+}
+
+#[tauri::command]
+pub async fn run_ai_assist(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: crate::ai::AiAssistRequest,
+    task_id: String,
+) -> Result<crate::ai::AiAssistResponse, AppError> {
+    ensure_unlocked(&state)?;
+    let conn = if let Some(cid) = request
+        .connection_id
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        state.connections.get_connection(cid).await
+    } else {
+        None
+    };
+    let flag = state.transfers.register(task_id.clone()).await;
+    let app_cb = app.clone();
+    let tid = task_id.clone();
+    let res = crate::ai::run_ai_assist(
+        &state.storage,
+        &state.vault,
+        conn.as_ref(),
+        &request,
+        &flag,
+        move |delta| {
+            let _ = app_cb.emit(
+                "ai-stream",
+                crate::ai::AiStreamChunk {
+                    task_id: tid.clone(),
+                    delta: delta.to_string(),
+                    done: false,
+                    error: None,
+                },
+            );
+        },
+    )
+    .await;
+    state.transfers.unregister(&task_id).await;
+    let _ = app.emit(
+        "ai-stream",
+        crate::ai::AiStreamChunk {
+            task_id,
+            delta: String::new(),
+            done: true,
+            error: res.as_ref().err().map(|e| e.to_string()),
+        },
+    );
+    res
 }

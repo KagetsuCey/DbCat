@@ -1,3 +1,4 @@
+mod ai;
 mod commands;
 mod crypto;
 mod driver;
@@ -163,6 +164,11 @@ pub fn run() {
             commands::list_mcp_oauth_grants,
             commands::revoke_mcp_oauth_grant,
             commands::revoke_all_mcp_oauth_grants,
+            commands::list_ai_profiles,
+            commands::save_ai_profile,
+            commands::delete_ai_profile,
+            commands::test_ai_profile,
+            commands::run_ai_assist,
         ])
         .setup(move |app| {
             // Programmatically create the main window so WebView2 user data is strictly

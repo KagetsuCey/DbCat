@@ -1,6 +1,7 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
   BookMarked,
+  Bot,
   Code2,
   Database,
   Download,
@@ -421,6 +422,30 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
 
         <button
           type="button"
+          onClick={() => {
+            useWorkbenchStore.getState().openAiAssistantModal({
+              task: selection.trim() ? "explain_or_rewrite" : "generate_sql",
+              queryTabId: tab.id,
+              connectionId: tab.connectionId,
+              database: tab.database,
+              schema: activeSchema,
+              dbType: selectedConn?.db_type,
+              sql: selection.trim() || tab.sql || undefined,
+            });
+          }}
+          className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
+          style={{
+            borderColor: "var(--accent)",
+            backgroundColor: "var(--accent-soft)",
+            color: "var(--accent)",
+          }}
+        >
+          <Bot className="h-3.5 w-3.5" />
+          {t("query.aiAssist")}
+        </button>
+
+        <button
+          type="button"
           disabled={tab.isRunning || tab.isExplaining || !tab.connectionId || !tab.sql.trim()}
           onClick={() => {
             void explainQueryInTab(tab.id, selection.trim() || undefined);
@@ -642,14 +667,34 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
             </div>
           ) : tab.error ? (
             <div
-              className="m-3 rounded border p-3 font-mono text-xs break-all select-text"
+              className="m-3 space-y-2 rounded border p-3 font-mono text-xs break-all select-text"
               style={{
                 borderColor: "var(--danger)",
                 backgroundColor: "rgba(239, 68, 68, 0.1)",
                 color: "var(--danger)",
               }}
             >
-              {tab.error}
+              <div>{tab.error}</div>
+              <button
+                type="button"
+                onClick={() =>
+                  useWorkbenchStore.getState().openAiAssistantModal({
+                    task: "fix_sql_error",
+                    queryTabId: tab.id,
+                    connectionId: tab.connectionId,
+                    database: tab.database,
+                    schema: activeSchema,
+                    dbType: selectedConn?.db_type,
+                    sql: tab.sql,
+                    errorMessage: tab.error,
+                  })
+                }
+                className="flex cursor-pointer items-center gap-1 rounded px-2.5 py-1 font-sans text-[11px] font-medium"
+                style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+              >
+                <Bot className="h-3.5 w-3.5" />
+                {t("query.aiFixError")}
+              </button>
             </div>
           ) : !tab.response && !tab.explainPlan ? (
             <div
@@ -716,7 +761,25 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
               <div className="min-h-0 flex-1 overflow-hidden">
                 {showingPlan && tab.explainPlan ? (
                   <Suspense fallback={null}>
-                    <ExplainPanel plan={tab.explainPlan} />
+                    <ExplainPanel
+                      plan={tab.explainPlan}
+                      onAiAnalyze={() => {
+                        const txt = tab.explainPlan?.json_plan
+                          ? tab.explainPlan.json_plan
+                          : JSON.stringify(tab.explainPlan?.tabular.rows ?? []);
+                        const warn = (tab.explainPlan?.warnings ?? []).join("\n");
+                        useWorkbenchStore.getState().openAiAssistantModal({
+                          task: "analyze_explain",
+                          queryTabId: tab.id,
+                          connectionId: tab.connectionId,
+                          database: tab.database,
+                          schema: activeSchema,
+                          dbType: selectedConn?.db_type,
+                          sql: tab.sql,
+                          explainText: warn ? `Warnings:\n${warn}\n\nPlan:\n${txt}` : txt,
+                        });
+                      }}
+                    />
                   </Suspense>
                 ) : showingMessages && tab.response ? (
                   <div className="space-y-2 p-4 font-mono text-xs select-text">

@@ -371,6 +371,12 @@ struct StoredOAuthGrant {
     last_used_at: Option<String>,
 }
 
+impl Drop for StoredOAuthGrant {
+    fn drop(&mut self) {
+        self.token.zeroize();
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct McpOAuthGrantSummary {
     pub id: String,
@@ -560,14 +566,14 @@ impl McpServerManager {
     pub fn list_oauth_grants(&self) -> Result<Vec<McpOAuthGrantSummary>, AppError> {
         let grants = self.load_oauth_grants()?;
         Ok(grants
-            .into_iter()
+            .iter()
             .map(|g| McpOAuthGrantSummary {
-                id: g.id,
-                client_id: g.client_id,
-                client_name: g.client_name,
+                id: g.id.clone(),
+                client_id: g.client_id.clone(),
+                client_name: g.client_name.clone(),
                 read_only: g.read_only,
-                created_at: g.created_at,
-                last_used_at: g.last_used_at,
+                created_at: g.created_at.clone(),
+                last_used_at: g.last_used_at.clone(),
             })
             .collect())
     }
@@ -1356,8 +1362,15 @@ async fn handle_oauth_token(
         );
     };
 
-    if let Some(cid) = params.get("client_id").filter(|s| !s.is_empty()) {
-        if !auth_code.client_id.is_empty() && cid != &auth_code.client_id {
+    if !auth_code.client_id.is_empty() {
+        let Some(cid) = params.get("client_id").filter(|s| !s.is_empty()) else {
+            return (
+                400,
+                "Bad Request",
+                json!({"error":"invalid_request","error_description":"Missing client_id"}).to_string(),
+            );
+        };
+        if cid != &auth_code.client_id {
             return (
                 400,
                 "Bad Request",
@@ -1365,14 +1378,19 @@ async fn handle_oauth_token(
             );
         }
     }
-    if let Some(ru) = params.get("redirect_uri").filter(|s| !s.is_empty()) {
-        if ru != &auth_code.redirect_uri {
-            return (
-                400,
-                "Bad Request",
-                json!({"error":"invalid_grant","error_description":"redirect_uri mismatch"}).to_string(),
-            );
-        }
+    let Some(ru) = params.get("redirect_uri").filter(|s| !s.is_empty()) else {
+        return (
+            400,
+            "Bad Request",
+            json!({"error":"invalid_request","error_description":"Missing redirect_uri"}).to_string(),
+        );
+    };
+    if ru != &auth_code.redirect_uri {
+        return (
+            400,
+            "Bad Request",
+            json!({"error":"invalid_grant","error_description":"redirect_uri mismatch"}).to_string(),
+        );
     }
 
     let computed = pkce_s256(verifier);
@@ -1405,6 +1423,9 @@ async fn handle_oauth_token(
             )
         }
     };
+    while grants.len() >= 64 {
+        grants.remove(0);
+    }
     grants.push(grant);
     if let Err(e) = mgr.save_oauth_grants(&grants) {
         return (
@@ -1516,6 +1537,21 @@ async fn handle_http_connection(mgr: McpServerManager, bound_port: u16, mut stre
             return;
         }
         ("POST", "/oauth/register") => {
+            if let Some(orig) = req.header("origin") {
+                if !is_valid_loopback_origin(orig, bound_port) {
+                    let body = json!({"error":"Cross-origin registration forbidden"}).to_string();
+                    write_http_response(
+                        &mut stream,
+                        403,
+                        "Forbidden",
+                        Some("application/json"),
+                        &[],
+                        body.as_bytes(),
+                    )
+                    .await;
+                    return;
+                }
+            }
             let (code, reason, body) = handle_oauth_register(&mgr, &req.body).await;
             write_http_response(
                 &mut stream,
@@ -1557,6 +1593,21 @@ async fn handle_http_connection(mgr: McpServerManager, bound_port: u16, mut stre
             return;
         }
         ("POST", "/oauth/token") => {
+            if let Some(orig) = req.header("origin") {
+                if !is_valid_loopback_origin(orig, bound_port) {
+                    let body = json!({"error":"Cross-origin token request forbidden"}).to_string();
+                    write_http_response(
+                        &mut stream,
+                        403,
+                        "Forbidden",
+                        Some("application/json"),
+                        &[],
+                        body.as_bytes(),
+                    )
+                    .await;
+                    return;
+                }
+            }
             let (code, reason, body) =
                 handle_oauth_token(&mgr, req.header("content-type"), &req.body).await;
             write_http_response(
@@ -2425,12 +2476,21 @@ mod tests {
         .await;
         assert!(asm.starts_with("HTTP/1.1 200") && asm.contains("S256"));
 
-        // 3. Dynamic Client Registration
+        // 3. Dynamic Client Registration (reject cross-origin first)
         let reg_payload = json!({
             "client_name": "Cursor IDE",
             "redirect_uris": ["http://127.0.0.1:54321/callback"]
         })
         .to_string();
+        let bad_reg = send_raw_http(
+            port,
+            &format!(
+                "POST /oauth/register HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reg_payload}",
+                reg_payload.len()
+            ),
+        )
+        .await;
+        assert!(bad_reg.starts_with("HTTP/1.1 403"));
         let reg_resp = send_raw_http(
             port,
             &format!(
@@ -2559,6 +2619,20 @@ mod tests {
         )
         .await;
         assert!(replay.starts_with("HTTP/1.1 400"));
+
+        // Missing redirect_uri on /oauth/token must fail
+        let missing_ru_body = format!(
+            "grant_type=authorization_code&code={code2}&client_id={client_id}&code_verifier={verifier}"
+        );
+        let missing_ru = send_raw_http(
+            port,
+            &format!(
+                "POST /oauth/token HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{missing_ru_body}",
+                missing_ru_body.len()
+            ),
+        )
+        .await;
+        assert!(missing_ru.starts_with("HTTP/1.1 400"));
 
         // 8. Call /mcp using OAuth token -> 200
         let (c_call, call_body) = post_mcp(

@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { AlertTriangle, Check, Copy } from "lucide-react";
+import { AlertTriangle, Bot, Check, Copy } from "lucide-react";
 import { useI18n } from "@/i18n";
 import type { CellValue, ExplainPlanResponse } from "@/lib/ipc";
 
@@ -30,7 +30,13 @@ function accessTypeBadgeColor(val: string): { bg: string; fg: string } {
   return { bg: "var(--bg-elevated)", fg: "var(--text-primary)" };
 }
 
-export function ExplainPanel({ plan }: { plan: ExplainPlanResponse }) {
+export function ExplainPanel({
+  plan,
+  onAiAnalyze,
+}: {
+  plan: ExplainPlanResponse;
+  onAiAnalyze?: () => void;
+}) {
   const { t } = useI18n();
   const [view, setView] = useState<"tabular" | "json">("tabular");
   const [copied, setCopied] = useState(false);
@@ -80,6 +86,17 @@ export function ExplainPanel({ plan }: { plan: ExplainPlanResponse }) {
         </div>
 
         <div className="flex items-center gap-1">
+          {onAiAnalyze && (
+            <button
+              type="button"
+              onClick={onAiAnalyze}
+              className="ml-1 flex cursor-pointer items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium"
+              style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
+            >
+              <Bot className="h-3 w-3" />
+              {t("explain.aiAnalyze")}
+            </button>
+          )}
           <button
             type="button"
             onClick={() => setView("tabular")}

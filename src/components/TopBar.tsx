@@ -1,6 +1,7 @@
 import {
   Activity,
   BookMarked,
+  Bot,
   Database,
   FilePlus2,
   GitCompareArrows,
@@ -32,6 +33,7 @@ export function TopBar() {
   const openSecurityModal = useWorkbenchStore((s) => s.openSecurityModal);
   const openMcpModal = useWorkbenchStore((s) => s.openMcpModal);
   const mcpRunning = useWorkbenchStore((s) => s.mcpRunning);
+  const openAiAssistantModal = useWorkbenchStore((s) => s.openAiAssistantModal);
   const openCommandPalette = useWorkbenchStore((s) => s.openCommandPalette);
   const openSnippetsModal = useWorkbenchStore((s) => s.openSnippetsModal);
   const openProcesslistModal = useWorkbenchStore((s) => s.openProcesslistModal);
@@ -205,6 +207,16 @@ export function TopBar() {
           }}
         >
           <PanelBottom className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => openAiAssistantModal({ task: "generate_sql" })}
+          title={t("topBar.aiAssistant")}
+          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors"
+          style={{ color: "var(--accent)" }}
+        >
+          <Bot className="h-4 w-4" />
         </button>
 
         <button

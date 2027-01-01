@@ -1624,3 +1624,115 @@ export async function revokeAllMcpOAuthGrants(): Promise<void> {
   requireTauri();
   await invoke<void>("revoke_all_mcp_oauth_grants");
 }
+
+// ---------- Phase 5B–5D: Built-in AI Assistant ----------
+
+export type AiProviderKind = "openai_compatible" | "ollama" | "anthropic" | "gemini";
+
+export type AiTaskKind =
+  | "generate_sql"
+  | "explain_or_rewrite"
+  | "fix_sql_error"
+  | "analyze_explain"
+  | "review_migration"
+  | "generate_redis_cmd";
+
+export interface AiProfileSummary {
+  id: string;
+  name: string;
+  provider: AiProviderKind;
+  base_url: string;
+  model: string;
+  temperature: number;
+  max_tokens: number;
+  timeout_secs: number;
+  is_default: boolean;
+  proxy: ProxyConfig;
+  accept_invalid_certs: boolean;
+  has_api_key: boolean;
+  has_proxy_password: boolean;
+}
+
+export interface SaveAiProfileInput {
+  id?: string | null;
+  name: string;
+  provider: AiProviderKind;
+  base_url: string;
+  model: string;
+  temperature: number;
+  max_tokens: number;
+  timeout_secs: number;
+  is_default: boolean;
+  proxy: ProxyConfig;
+  accept_invalid_certs: boolean;
+  api_key?: string | null;
+  proxy_password?: string | null;
+}
+
+export interface AiAssistRequest {
+  profile_id?: string | null;
+  task: AiTaskKind;
+  prompt: string;
+  locale?: string | null;
+  connection_id?: string | null;
+  database?: string | null;
+  schema?: string | null;
+  db_type?: string | null;
+  sql?: string | null;
+  error_message?: string | null;
+  explain_text?: string | null;
+}
+
+export interface AiStreamChunk {
+  task_id: string;
+  delta: string;
+  done: boolean;
+  error: string | null;
+}
+
+export interface AiAssistResponse {
+  full_text: string;
+  extracted_sql: string | null;
+  included_tables: string[];
+  cancelled: boolean;
+  duration_ms: number;
+}
+
+export interface AiTestResult {
+  reply: string;
+  latency_ms: number;
+}
+
+export async function onAiStream(handler: (chunk: AiStreamChunk) => void): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  const { listen } = await import("@tauri-apps/api/event");
+  return listen<AiStreamChunk>("ai-stream", (event) => handler(event.payload));
+}
+
+export async function listAiProfiles(): Promise<AiProfileSummary[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<AiProfileSummary[]>("list_ai_profiles");
+}
+
+export async function saveAiProfile(input: SaveAiProfileInput): Promise<AiProfileSummary> {
+  requireTauri();
+  return invoke<AiProfileSummary>("save_ai_profile", { input });
+}
+
+export async function deleteAiProfile(id: string): Promise<void> {
+  requireTauri();
+  await invoke<void>("delete_ai_profile", { id });
+}
+
+export async function testAiProfile(profileId: string): Promise<AiTestResult> {
+  requireTauri();
+  return invoke<AiTestResult>("test_ai_profile", { profileId });
+}
+
+export async function runAiAssist(
+  request: AiAssistRequest,
+  taskId: string,
+): Promise<AiAssistResponse> {
+  requireTauri();
+  return invoke<AiAssistResponse>("run_ai_assist", { request, taskId });
+}

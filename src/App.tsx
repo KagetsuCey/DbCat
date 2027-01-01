@@ -36,6 +36,12 @@ const MockDataModal = lazy(() =>
 const McpModal = lazy(() =>
   import("@/components/McpModal").then((m) => ({ default: m.McpModal })),
 );
+const AiSettingsModal = lazy(() =>
+  import("@/components/AiSettingsModal").then((m) => ({ default: m.AiSettingsModal })),
+);
+const AiAssistantModal = lazy(() =>
+  import("@/components/AiAssistantModal").then((m) => ({ default: m.AiAssistantModal })),
+);
 
 export function App() {
   const hydrate = useWorkbenchStore((s) => s.hydrate);
@@ -105,6 +111,8 @@ export function App() {
         <ProcesslistModal />
         <MockDataModal />
         <McpModal />
+        <AiSettingsModal />
+        <AiAssistantModal />
       </Suspense>
       <GlobalContextMenu />
     </div>

@@ -1,6 +1,8 @@
 import { create } from "zustand";
 import { type Locale, type MessageKey, detectDefaultLocale, translate } from "@/i18n";
 import {
+  type AiProfileSummary,
+  type AiTaskKind,
   type ColumnInfo,
   type ConnectionSummary,
   type DatabaseObjects,
@@ -32,6 +34,7 @@ import {
   getRuntimeInfo,
   getMcpStatus,
   getSettings,
+  listAiProfiles,
   getTableDdl,
   getTableDesign,
   getVaultStatus,
@@ -138,6 +141,19 @@ export interface MockDataModalTarget {
   database: string;
   schema?: string;
   table: string;
+}
+
+export interface AiAssistantContext {
+  task: AiTaskKind;
+  queryTabId?: string;
+  connectionId?: string;
+  database?: string;
+  schema?: string;
+  dbType?: string;
+  sql?: string;
+  errorMessage?: string;
+  explainText?: string;
+  defaultPrompt?: string;
 }
 
 export type WorkbenchTab =
@@ -345,6 +361,9 @@ interface WorkbenchState {
   mockDataModal: MockDataModalTarget | null;
   mcpModalOpen: boolean;
   mcpRunning: boolean;
+  aiSettingsModalOpen: boolean;
+  aiAssistantModal: AiAssistantContext | null;
+  aiProfiles: AiProfileSummary[];
   ncxModalOpen: boolean;
   snippets: SqlSnippet[];
   snippetsModalOpen: boolean;
@@ -386,6 +405,12 @@ interface WorkbenchState {
   closeMcpModal: () => void;
   setMcpRunning: (running: boolean) => void;
   refreshMcpStatus: () => Promise<void>;
+  openAiSettingsModal: () => void;
+  closeAiSettingsModal: () => void;
+  openAiAssistantModal: (ctx: AiAssistantContext) => void;
+  closeAiAssistantModal: () => void;
+  setAiProfiles: (profiles: AiProfileSummary[]) => void;
+  refreshAiProfiles: () => Promise<void>;
   openNcxModal: () => void;
   closeNcxModal: () => void;
   refreshSnippets: () => Promise<void>;
@@ -502,6 +527,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   mockDataModal: null,
   mcpModalOpen: false,
   mcpRunning: false,
+  aiSettingsModalOpen: false,
+  aiAssistantModal: null,
+  aiProfiles: [],
   ncxModalOpen: false,
   snippets: [],
   snippetsModalOpen: false,
@@ -572,6 +600,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }));
       if (!vaultStatus.is_locked) {
         void get().refreshMcpStatus();
+        void get().refreshAiProfiles();
       }
     } catch (err) {
       get().addLogKey("error", "logs.hydrateFailed", { error: formatIpcError(err) });
@@ -589,6 +618,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       ]);
       set({ connections, queryHistory: history, snippets });
       void get().refreshMcpStatus();
+      void get().refreshAiProfiles();
     } catch (err) {
       get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
     }
@@ -668,6 +698,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       set({ mcpRunning: st.running });
     } catch {
       set({ mcpRunning: false });
+    }
+  },
+  openAiSettingsModal: () => set({ aiSettingsModalOpen: true }),
+  closeAiSettingsModal: () => set({ aiSettingsModalOpen: false }),
+  openAiAssistantModal: (ctx) => set({ aiAssistantModal: ctx }),
+  closeAiAssistantModal: () => set({ aiAssistantModal: null }),
+  setAiProfiles: (profiles) => set({ aiProfiles: profiles }),
+  refreshAiProfiles: async () => {
+    try {
+      const list = await listAiProfiles();
+      set({ aiProfiles: list });
+    } catch {
+      // ignore when locked
     }
   },
   openNcxModal: () => set({ ncxModalOpen: true }),

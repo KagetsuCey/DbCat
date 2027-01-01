@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
   BookMarked,
+  Bot,
   Database,
   Eye,
   FilePlus2,
@@ -47,6 +48,8 @@ export function CommandPalette() {
   const openErDiagramTab = useWorkbenchStore((s) => s.openErDiagramTab);
   const openNcxModal = useWorkbenchStore((s) => s.openNcxModal);
   const openMcpModal = useWorkbenchStore((s) => s.openMcpModal);
+  const openAiAssistantModal = useWorkbenchStore((s) => s.openAiAssistantModal);
+  const openAiSettingsModal = useWorkbenchStore((s) => s.openAiSettingsModal);
   const openSecurityModal = useWorkbenchStore((s) => s.openSecurityModal);
   const toggleTheme = useWorkbenchStore((s) => s.toggleTheme);
   const toggleLocale = useWorkbenchStore((s) => s.toggleLocale);
@@ -130,6 +133,20 @@ export function CommandPalette() {
         label: t("palette.actionImportNcx"),
         icon: <FolderInput className="h-3.5 w-3.5" />,
         run: () => openNcxModal(),
+      },
+      {
+        id: "act-ai-assistant",
+        category: t("palette.catActions"),
+        label: t("palette.actionAiAssistant"),
+        icon: <Bot className="h-3.5 w-3.5" />,
+        run: () => openAiAssistantModal({ task: "generate_sql" }),
+      },
+      {
+        id: "act-ai-settings",
+        category: t("palette.catActions"),
+        label: t("palette.actionAiSettings"),
+        icon: <Bot className="h-3.5 w-3.5" />,
+        run: () => openAiSettingsModal(),
       },
       {
         id: "act-mcp",
@@ -263,6 +280,8 @@ export function CommandPalette() {
     openErDiagramTab,
     openNcxModal,
     openMcpModal,
+    openAiAssistantModal,
+    openAiSettingsModal,
     openSecurityModal,
     toggleTheme,
     toggleLocale,
