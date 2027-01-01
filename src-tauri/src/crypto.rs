@@ -3,14 +3,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
-use argon2::Argon2;
+use argon2::{Algorithm, Argon2, Params, Version};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use chacha20poly1305::aead::rand_core::RngCore;
 use chacha20poly1305::aead::{Aead, KeyInit, OsRng};
 use chacha20poly1305::{AeadCore, ChaCha20Poly1305, Key, Nonce};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::AppError;
 
@@ -19,6 +19,9 @@ const VAULT_MODE_PORTABLE: &str = "portable";
 const VAULT_MODE_MASTER: &str = "master_password";
 const ENVELOPE_PREFIX: &str = "v1:";
 const MIN_MASTER_PASSWORD_LEN: usize = 6;
+const ARGON2_M_COST_KIB: u32 = 19_456;
+const ARGON2_T_COST: u32 = 2;
+const ARGON2_P_COST: u32 = 1;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VaultStatus {
@@ -35,6 +38,12 @@ enum VaultKeyFile {
     MasterPassword {
         version: u32,
         kdf: String,
+        #[serde(default)]
+        m_cost_kib: Option<u32>,
+        #[serde(default)]
+        t_cost: Option<u32>,
+        #[serde(default)]
+        p_cost: Option<u32>,
         salt_b64: String,
         nonce_b64: String,
         wrapped_key_b64: String,
@@ -110,10 +119,24 @@ fn write_key_file(key_path: &Path, file: &VaultKeyFile, create_only: bool) -> Re
     Ok(())
 }
 
-fn derive_kek(password: &str, salt: &[u8; 16]) -> Result<[u8; 32], AppError> {
-    let mut kek = [0u8; 32];
-    Argon2::default()
-        .hash_password_into(password.as_bytes(), salt, &mut kek)
+fn derive_kek(
+    password: &str,
+    salt: &[u8; 16],
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<Zeroizing<[u8; 32]>, AppError> {
+    if !(8_192..=1_048_576).contains(&m_cost_kib)
+        || !(1..=16).contains(&t_cost)
+        || !(1..=16).contains(&p_cost)
+    {
+        return Err(AppError::Crypto("Invalid Argon2id parameters".into()));
+    }
+    let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32))
+        .map_err(|e| AppError::Crypto(format!("Invalid Argon2id parameters: {e}")))?;
+    let mut kek = Zeroizing::new([0u8; 32]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(password.as_bytes(), salt, kek.as_mut())
         .map_err(|e| AppError::Crypto(format!("Key derivation failed: {e}")))?;
     Ok(kek)
 }
@@ -126,9 +149,8 @@ fn wrap_dek(dek: &[u8; 32], password: &str) -> Result<VaultKeyFile, AppError> {
     }
     let mut salt = [0u8; 16];
     OsRng.fill_bytes(&mut salt);
-    let mut kek = derive_kek(password, &salt)?;
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&kek));
-    kek.zeroize();
+    let kek = derive_kek(password, &salt, ARGON2_M_COST_KIB, ARGON2_T_COST, ARGON2_P_COST)?;
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(kek.as_ref()));
 
     let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
     let wrapped = cipher
@@ -138,16 +160,22 @@ fn wrap_dek(dek: &[u8; 32], password: &str) -> Result<VaultKeyFile, AppError> {
     Ok(VaultKeyFile::MasterPassword {
         version: VAULT_VERSION,
         kdf: "argon2id".into(),
+        m_cost_kib: Some(ARGON2_M_COST_KIB),
+        t_cost: Some(ARGON2_T_COST),
+        p_cost: Some(ARGON2_P_COST),
         salt_b64: BASE64.encode(salt),
         nonce_b64: BASE64.encode(nonce.as_slice()),
         wrapped_key_b64: BASE64.encode(wrapped),
     })
 }
 
-fn unwrap_dek(file: &VaultKeyFile, password: &str) -> Result<[u8; 32], AppError> {
+fn unwrap_dek(file: &VaultKeyFile, password: &str) -> Result<Zeroizing<[u8; 32]>, AppError> {
     let VaultKeyFile::MasterPassword {
         version,
         kdf,
+        m_cost_kib,
+        t_cost,
+        p_cost,
         salt_b64,
         nonce_b64,
         wrapped_key_b64,
@@ -182,19 +210,22 @@ fn unwrap_dek(file: &VaultKeyFile, password: &str) -> Result<[u8; 32], AppError>
         .decode(wrapped_key_b64.trim())
         .map_err(|e| AppError::Crypto(format!("Invalid wrapped key encoding: {e}")))?;
 
-    let mut kek = derive_kek(password, &salt)?;
-    let cipher = ChaCha20Poly1305::new(Key::from_slice(&kek));
-    kek.zeroize();
+    let m = m_cost_kib.unwrap_or(ARGON2_M_COST_KIB);
+    let t = t_cost.unwrap_or(ARGON2_T_COST);
+    let p = p_cost.unwrap_or(ARGON2_P_COST);
+    let kek = derive_kek(password, &salt, m, t, p)?;
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(kek.as_ref()));
 
-    let mut plain = cipher
-        .decrypt(Nonce::from_slice(&nonce_vec), wrapped_vec.as_ref())
-        .map_err(|_| AppError::Crypto("Incorrect master password".into()))?;
+    let plain = Zeroizing::new(
+        cipher
+            .decrypt(Nonce::from_slice(&nonce_vec), wrapped_vec.as_ref())
+            .map_err(|_| AppError::Crypto("Incorrect master password".into()))?,
+    );
     let dek: [u8; 32] = plain
         .as_slice()
         .try_into()
         .map_err(|_| AppError::Crypto("Unwrapped key must be 32 bytes".into()))?;
-    plain.zeroize();
-    Ok(dek)
+    Ok(Zeroizing::new(dek))
 }
 
 impl LocalVault {
@@ -279,22 +310,49 @@ impl LocalVault {
     }
 
     pub fn unlock(&self, master_password: &str) -> Result<(), AppError> {
+        let file = {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| AppError::Crypto("Vault lock poisoned".into()))?;
+            if guard.key_bytes.is_some() {
+                return Ok(());
+            }
+            guard
+                .wrapped_file
+                .clone()
+                .ok_or_else(|| AppError::Crypto("Missing wrapped vault key".into()))?
+        };
+        // Run slow Argon2id KDF outside the RwLock so readers/status checks never stall.
+        let dek = unwrap_dek(&file, master_password)?;
         let mut guard = self
             .inner
             .write()
             .map_err(|_| AppError::Crypto("Vault lock poisoned".into()))?;
-        if guard.key_bytes.is_some() {
-            return Ok(());
+        if guard.key_bytes.is_none() {
+            guard.key_bytes = Some(*dek);
         }
-        let Some(ref file) = guard.wrapped_file else {
-            return Err(AppError::Crypto("Missing wrapped vault key".into()));
-        };
-        let dek = unwrap_dek(file, master_password)?;
-        guard.key_bytes = Some(dek);
         Ok(())
     }
 
     pub fn enable_master_password(&self, new_password: &str) -> Result<(), AppError> {
+        let dek = {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| AppError::Crypto("Vault lock poisoned".into()))?;
+            if guard.mode == VAULT_MODE_MASTER {
+                return Err(AppError::InvalidInput(
+                    "Master password is already enabled".into(),
+                ));
+            }
+            Zeroizing::new(
+                guard
+                    .key_bytes
+                    .ok_or_else(|| AppError::Crypto("Vault is locked".into()))?,
+            )
+        };
+        let wrapped = wrap_dek(&dek, new_password)?;
         let mut guard = self
             .inner
             .write()
@@ -304,12 +362,6 @@ impl LocalVault {
                 "Master password is already enabled".into(),
             ));
         }
-        let mut dek = guard
-            .key_bytes
-            .ok_or_else(|| AppError::Crypto("Vault is locked".into()))?;
-        let wrapped = wrap_dek(&dek, new_password);
-        dek.zeroize();
-        let wrapped = wrapped?;
         write_key_file(&guard.key_path, &wrapped, false)?;
         guard.mode = VAULT_MODE_MASTER.into();
         guard.wrapped_file = Some(wrapped);
@@ -321,52 +373,57 @@ impl LocalVault {
         current_password: &str,
         new_password: &str,
     ) -> Result<(), AppError> {
+        let existing = {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| AppError::Crypto("Vault lock poisoned".into()))?;
+            guard.wrapped_file.clone().ok_or_else(|| {
+                AppError::InvalidInput("Master password mode is not enabled".into())
+            })?
+        };
+        let dek = unwrap_dek(&existing, current_password)?;
+        let wrapped = wrap_dek(&dek, new_password)?;
         let mut guard = self
             .inner
             .write()
             .map_err(|_| AppError::Crypto("Vault lock poisoned".into()))?;
-        let Some(ref existing) = guard.wrapped_file else {
-            return Err(AppError::InvalidInput(
-                "Master password mode is not enabled".into(),
-            ));
-        };
-        let mut dek = unwrap_dek(existing, current_password)?;
-        let wrapped = wrap_dek(&dek, new_password)?;
         write_key_file(&guard.key_path, &wrapped, false)?;
-        guard.key_bytes = Some(dek);
-        dek.zeroize();
+        guard.key_bytes = Some(*dek);
         guard.wrapped_file = Some(wrapped);
         Ok(())
     }
 
     pub fn disable_master_password(&self, current_password: &str) -> Result<(), AppError> {
+        let existing = {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| AppError::Crypto("Vault lock poisoned".into()))?;
+            guard.wrapped_file.clone().ok_or_else(|| {
+                AppError::InvalidInput("Master password mode is not enabled".into())
+            })?
+        };
+        let dek = unwrap_dek(&existing, current_password)?;
+        let key_b64 = Zeroizing::new(BASE64.encode(*dek));
+        let mut file = VaultKeyFile::Portable {
+            version: VAULT_VERSION,
+            key_b64: key_b64.to_string(),
+        };
         let mut guard = self
             .inner
             .write()
             .map_err(|_| AppError::Crypto("Vault lock poisoned".into()))?;
-        let Some(ref existing) = guard.wrapped_file else {
-            return Err(AppError::InvalidInput(
-                "Master password mode is not enabled".into(),
-            ));
-        };
-        let mut dek = unwrap_dek(existing, current_password)?;
-        let mut key_b64 = BASE64.encode(dek);
-        let file = VaultKeyFile::Portable {
-            version: VAULT_VERSION,
-            key_b64: key_b64.clone(),
-        };
-        key_b64.zeroize();
         let write_res = write_key_file(&guard.key_path, &file, false);
-        if let VaultKeyFile::Portable { mut key_b64, .. } = file {
+        if let VaultKeyFile::Portable {
+            ref mut key_b64, ..
+        } = file
+        {
             key_b64.zeroize();
         }
-        if let Err(err) = write_res {
-            dek.zeroize();
-            return Err(err);
-        }
+        write_res?;
         guard.mode = VAULT_MODE_PORTABLE.into();
-        guard.key_bytes = Some(dek);
-        dek.zeroize();
+        guard.key_bytes = Some(*dek);
         guard.wrapped_file = None;
         Ok(())
     }

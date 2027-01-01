@@ -9,7 +9,8 @@ use mysql_async::{
 
 use crate::driver::ddl;
 use crate::driver::sql_split::{
-    is_read_only_statement, leading_keyword_upper, quote_mysql_ident, split_sql_statements,
+    is_read_only_statement_with_opts, leading_keyword_upper, quote_mysql_ident,
+    split_sql_statements, SqlLexOptions,
 };
 use crate::driver::{
     CellValue, ColumnDesign, ColumnInfo, ColumnMeta, ConnectionConfig, DatabaseObjects,
@@ -953,8 +954,9 @@ where
     }
 
     if read_only {
+        let lex = SqlLexOptions::for_db_type(crate::driver::DbType::Mysql);
         for stmt in statements {
-            if !is_read_only_statement(stmt) {
+            if !is_read_only_statement_with_opts(stmt, lex) {
                 return Err(AppError::Driver(
                     "Blocked by Read-Only mode: only SELECT/SHOW/DESCRIBE/EXPLAIN statements are allowed".into(),
                 ));
@@ -969,26 +971,37 @@ where
 
     on_thread_id(conn.id());
 
+    let run_res = async {
+        if read_only {
+            let _ = conn.query_drop("SET SESSION TRANSACTION READ ONLY").await;
+        }
+
+        if let Some(db) = database.filter(|s| !s.trim().is_empty()) {
+            let use_sql = format!("USE {}", quote_mysql_ident(db)?);
+            conn.query_drop(use_sql)
+                .await
+                .map_err(|e| AppError::Driver(format!("Failed to select database '{db}': {e}")))?;
+        }
+
+        let limit = max_rows.unwrap_or(DEFAULT_MAX_ROWS).clamp(1, HARD_MAX_ROWS);
+        let mut results = Vec::with_capacity(statements.len());
+
+        for (idx, stmt) in statements.iter().enumerate() {
+            let res = run_single_query(&mut conn, stmt, idx, limit).await?;
+            results.push(res);
+        }
+
+        Ok(results)
+    }
+    .await;
+
+    // Always restore READ WRITE before returning the pooled connection so shared pools
+    // (e.g. users::run_read_query passing read_only=true) are never poisoned with Error 1792.
     if read_only {
-        let _ = conn.query_drop("SET SESSION TRANSACTION READ ONLY").await;
+        let _ = conn.query_drop("SET SESSION TRANSACTION READ WRITE").await;
     }
 
-    if let Some(db) = database.filter(|s| !s.trim().is_empty()) {
-        let use_sql = format!("USE {}", quote_mysql_ident(db)?);
-        conn.query_drop(use_sql)
-            .await
-            .map_err(|e| AppError::Driver(format!("Failed to select database '{db}': {e}")))?;
-    }
-
-    let limit = max_rows.unwrap_or(DEFAULT_MAX_ROWS).clamp(1, HARD_MAX_ROWS);
-    let mut results = Vec::with_capacity(statements.len());
-
-    for (idx, stmt) in statements.iter().enumerate() {
-        let res = run_single_query(&mut conn, stmt, idx, limit).await?;
-        results.push(res);
-    }
-
-    Ok(results)
+    run_res
 }
 
 fn cell_as_opt_string(cell: &CellValue) -> Option<String> {
@@ -1018,7 +1031,8 @@ pub async fn explain_query(
         ));
     }
     let stmt = stmts[0].trim();
-    if read_only && !is_read_only_statement(stmt) {
+    let lex = SqlLexOptions::for_db_type(crate::driver::DbType::Mysql);
+    if read_only && !is_read_only_statement_with_opts(stmt, lex) {
         return Err(AppError::InvalidInput(
             "Read-only connection cannot explain non-read statements".into(),
         ));
@@ -1106,6 +1120,10 @@ pub async fn explain_query(
                 warnings.push(format!("Using temporary table on `{tbl}`"));
             }
         }
+    }
+
+    if read_only {
+        let _ = conn.query_drop("SET SESSION TRANSACTION READ WRITE").await;
     }
 
     Ok(ExplainPlanResponse {
@@ -1231,12 +1249,6 @@ async fn collect_query_result<P: mysql_async::prelude::Protocol>(
         {
             if rows.len() >= max_rows {
                 truncated = true;
-                while query_result
-                    .next()
-                    .await
-                    .map_err(|e| AppError::Driver(format!("Failed draining result: {e}")))?
-                    .is_some()
-                {}
                 break;
             }
             let raw_values = row.unwrap();
@@ -1824,7 +1836,7 @@ mod tests {
             // Query cancellation via KILL QUERY
             let cancel_qid = format!("cancel-{}", Uuid::new_v4().simple());
             let mgr_bg = manager.clone();
-            let cid_bg = base_cfg.id.clone();
+            let cfg_bg = std::sync::Arc::new(base_cfg.clone());
             let qid_bg = cancel_qid.clone();
             let pool_bg = pool.clone();
             let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
@@ -1835,7 +1847,8 @@ mod tests {
                         .register_running_query(
                             qid_bg,
                             crate::driver::manager::CancelHandle::Mysql {
-                                connection_id: cid_bg,
+                                config: cfg_bg,
+                                local_port: None,
                                 thread_id: tid,
                             },
                         )

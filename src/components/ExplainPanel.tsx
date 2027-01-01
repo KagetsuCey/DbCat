@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { AlertTriangle, Bot, Check, Copy } from "lucide-react";
 import { useI18n } from "@/i18n";
+import { copyTextSafe } from "@/lib/format";
 import type { CellValue, ExplainPlanResponse } from "@/lib/ipc";
 
 function cellText(cell: CellValue): string {
@@ -54,7 +55,8 @@ export function ExplainPanel({
 
   const handleCopy = async () => {
     if (!formattedJson) return;
-    await navigator.clipboard.writeText(formattedJson);
+    const ok = await copyTextSafe(formattedJson);
+    if (!ok) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 1500);
   };

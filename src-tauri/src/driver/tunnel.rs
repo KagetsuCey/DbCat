@@ -1,26 +1,108 @@
-use std::sync::Arc;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use russh::client::{self, Handle, Handler};
-use russh::keys::{load_secret_key, PrivateKeyWithHashAlg};
+use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg};
 use tokio::net::TcpListener;
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::driver::proxy;
 use crate::driver::{ConnectionConfig, SshAuthType};
 use crate::error::AppError;
 
-struct ClientHandler;
+const MAX_FORWARD_CONNS: usize = 64;
+const DIRECT_TCPIP_TIMEOUT: Duration = Duration::from_secs(15);
+
+static KNOWN_HOSTS_PATH: OnceLock<PathBuf> = OnceLock::new();
+static KNOWN_HOSTS_LOCK: OnceLock<std::sync::Mutex<BTreeMap<String, String>>> = OnceLock::new();
+
+/// Configures the portable JSON file used for TOFU SSH host-key verification.
+pub fn init_known_hosts_path(path: PathBuf) {
+    let _ = KNOWN_HOSTS_PATH.set(path);
+}
+
+fn known_hosts_store() -> &'static std::sync::Mutex<BTreeMap<String, String>> {
+    KNOWN_HOSTS_LOCK.get_or_init(|| {
+        let initial = KNOWN_HOSTS_PATH
+            .get()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .and_then(|raw| serde_json::from_str::<BTreeMap<String, String>>(&raw).ok())
+            .unwrap_or_default();
+        std::sync::Mutex::new(initial)
+    })
+}
+
+fn persist_known_hosts(path: &Path, map: &BTreeMap<String, String>) {
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(map) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, json.as_bytes()).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+/// Trust-On-First-Use (TOFU) host key check. Returns `Ok(())` when newly recorded or matched,
+/// and `Err` when the server presents a changed fingerprint (possible MITM).
+fn verify_or_record_host_key(
+    endpoint: &str,
+    fingerprint: &str,
+    path_override: Option<&Path>,
+) -> Result<(), String> {
+    let mut map = known_hosts_store()
+        .lock()
+        .map_err(|_| "SSH known_hosts lock poisoned".to_string())?;
+    if let Some(existing) = map.get(endpoint) {
+        if existing == fingerprint {
+            return Ok(());
+        }
+        return Err(format!(
+            "SSH host key mismatch for {endpoint}: expected {existing}, got {fingerprint}. Refusing connection (possible MITM). Remove entry from ssh_known_hosts.json if the server was intentionally reprovisioned."
+        ));
+    }
+    map.insert(endpoint.to_string(), fingerprint.to_string());
+    if let Some(p) = path_override.or_else(|| KNOWN_HOSTS_PATH.get().map(PathBuf::as_path)) {
+        persist_known_hosts(p, &map);
+    }
+    Ok(())
+}
+
+struct ClientHandler {
+    endpoint: String,
+    mismatch_error: Arc<std::sync::Mutex<Option<String>>>,
+}
 
 impl Handler for ClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(
         &mut self,
-        _server_public_key: &russh::keys::PublicKeyOrCertificate,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        Ok(true)
+        let fp = match server_public_key {
+            russh::keys::PublicKeyOrCertificate::PublicKey { key: pk, .. } => {
+                pk.fingerprint(HashAlg::Sha256).to_string()
+            }
+            russh::keys::PublicKeyOrCertificate::Certificate(cert) => {
+                cert.public_key().fingerprint(HashAlg::Sha256).to_string()
+            }
+        };
+        match verify_or_record_host_key(&self.endpoint, &fp, None) {
+            Ok(()) => Ok(true),
+            Err(msg) => {
+                tracing::warn!("{msg}");
+                if let Ok(mut guard) = self.mismatch_error.lock() {
+                    *guard = Some(msg);
+                }
+                Ok(false)
+            }
+        }
     }
 }
 
@@ -69,6 +151,22 @@ async fn establish_ssh_session(
     ssh_cfg.keepalive_interval = Some(Duration::from_secs(30));
     let ssh_cfg = Arc::new(ssh_cfg);
 
+    let endpoint = format!("{}:{}", ssh.host.trim().to_ascii_lowercase(), ssh.port);
+    let mismatch_error: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let handler = ClientHandler {
+        endpoint,
+        mismatch_error: mismatch_error.clone(),
+    };
+
+    let map_conn_err = |prefix: &str, e: russh::Error| {
+        if let Ok(guard) = mismatch_error.lock() {
+            if let Some(ref msg) = *guard {
+                return AppError::Driver(msg.clone());
+            }
+        }
+        AppError::Driver(format!("{prefix}: {e}"))
+    };
+
     let mut session = if config.options.proxy.enabled {
         let proxied = proxy::connect_via_proxy(
             &config.options.proxy,
@@ -80,19 +178,19 @@ async fn establish_ssh_session(
         .await?;
         tokio::time::timeout(
             timeout,
-            client::connect_stream(ssh_cfg, proxied, ClientHandler),
+            client::connect_stream(ssh_cfg, proxied, handler),
         )
         .await
         .map_err(|_| AppError::Driver(format!("SSH handshake timed out after {}s", timeout.as_secs())))?
-        .map_err(|e| AppError::Driver(format!("SSH connection over proxy failed: {e}")))?
+        .map_err(|e| map_conn_err("SSH connection over proxy failed", e))?
     } else {
         let addr = (ssh.host.trim(), ssh.port);
-        tokio::time::timeout(timeout, client::connect(ssh_cfg, addr, ClientHandler))
+        tokio::time::timeout(timeout, client::connect(ssh_cfg, addr, handler))
             .await
             .map_err(|_| {
                 AppError::Driver(format!("SSH connection timed out after {}s", timeout.as_secs()))
             })?
-            .map_err(|e| AppError::Driver(format!("SSH connection failed: {e}")))?
+            .map_err(|e| map_conn_err("SSH connection failed", e))?
     };
 
     let auth_res = match ssh.auth_type {
@@ -182,6 +280,7 @@ pub async fn start_forwarder(config: &ConnectionConfig) -> Result<Option<TunnelH
 
     if use_ssh {
         let session = establish_ssh_session(config, timeout).await?;
+        let sem = Arc::new(Semaphore::new(MAX_FORWARD_CONNS));
         let task = tokio::spawn(async move {
             let mut relays = JoinSet::new();
             loop {
@@ -194,21 +293,35 @@ pub async fn start_forwarder(config: &ConnectionConfig) -> Result<Option<TunnelH
                     Some(_) = relays.join_next(), if !relays.is_empty() => {}
                     accepted = listener.accept() => {
                         let Ok((mut inbound, _)) = accepted else { break; };
+                        let Ok(permit) = sem.clone().try_acquire_owned() else {
+                            continue;
+                        };
                         let _ = inbound.set_nodelay(true);
                         let sess = session.clone();
                         let host = target_host.clone();
                         let err_ref = err_slot.clone();
                         relays.spawn(async move {
-                            match sess
-                                .channel_open_direct_tcpip(host, target_port as u32, "127.0.0.1", 0)
-                                .await
-                            {
-                                Ok(channel) => {
+                            let _permit = permit;
+                            let open_res = tokio::time::timeout(
+                                DIRECT_TCPIP_TIMEOUT,
+                                sess.channel_open_direct_tcpip(host, target_port as u32, "127.0.0.1", 0),
+                            )
+                            .await;
+                            match open_res {
+                                Ok(Ok(channel)) => {
                                     let mut stream = channel.into_stream();
                                     let _ = tokio::io::copy_bidirectional(&mut inbound, &mut stream).await;
                                 }
-                                Err(e) => {
+                                Ok(Err(e)) => {
                                     let msg = format!("SSH tunnel forward failed: {e}");
+                                    tracing::warn!("{msg}");
+                                    let mut guard = err_ref.lock().await;
+                                    if guard.is_none() {
+                                        *guard = Some(msg);
+                                    }
+                                }
+                                Err(_) => {
+                                    let msg = "SSH tunnel direct-tcpip timed out".to_string();
                                     tracing::warn!("{msg}");
                                     let mut guard = err_ref.lock().await;
                                     if guard.is_none() {
@@ -231,6 +344,7 @@ pub async fn start_forwarder(config: &ConnectionConfig) -> Result<Option<TunnelH
     } else {
         let proxy_cfg = config.options.proxy.clone();
         let proxy_password = config.proxy_password.clone();
+        let sem = Arc::new(Semaphore::new(MAX_FORWARD_CONNS));
         let task = tokio::spawn(async move {
             let mut relays = JoinSet::new();
             loop {
@@ -242,12 +356,16 @@ pub async fn start_forwarder(config: &ConnectionConfig) -> Result<Option<TunnelH
                     Some(_) = relays.join_next(), if !relays.is_empty() => {}
                     accepted = listener.accept() => {
                         let Ok((mut inbound, _)) = accepted else { break; };
+                        let Ok(permit) = sem.clone().try_acquire_owned() else {
+                            continue;
+                        };
                         let _ = inbound.set_nodelay(true);
                         let pcfg = proxy_cfg.clone();
                         let ppw = proxy_password.clone();
                         let host = target_host.clone();
                         let err_ref = err_slot.clone();
                         relays.spawn(async move {
+                            let _permit = permit;
                             match proxy::connect_via_proxy(
                                 &pcfg,
                                 ppw.as_deref(),
@@ -281,5 +399,24 @@ pub async fn start_forwarder(config: &ConnectionConfig) -> Result<Option<TunnelH
             task,
             last_error,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use uuid::Uuid;
+
+    #[test]
+    fn tofu_known_hosts_accepts_first_use_and_rejects_mismatch() {
+        let dir = std::env::temp_dir().join(format!("dbcat-tofu-{}", Uuid::new_v4()));
+        let file = dir.join("ssh_known_hosts.json");
+        let ep = format!("test-host-{}:22", Uuid::new_v4());
+        assert!(verify_or_record_host_key(&ep, "SHA256:abc", Some(&file)).is_ok());
+        assert!(verify_or_record_host_key(&ep, "SHA256:abc", Some(&file)).is_ok());
+        let err = verify_or_record_host_key(&ep, "SHA256:MITM", Some(&file)).unwrap_err();
+        assert!(err.contains("mismatch"));
+        assert!(file.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

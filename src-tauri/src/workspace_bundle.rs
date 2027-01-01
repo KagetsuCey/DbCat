@@ -2,7 +2,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
-use argon2::Argon2;
+use argon2::{Algorithm, Argon2, Params, Version};
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use chacha20poly1305::aead::rand_core::RngCore;
@@ -10,10 +10,10 @@ use chacha20poly1305::aead::{Aead, KeyInit, OsRng};
 use chacha20poly1305::{AeadCore, ChaCha20Poly1305, Key, Nonce};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::LocalVault;
-use crate::driver::DbType;
+use crate::driver::{ConnectionOptions, DbType};
 use crate::error::AppError;
 use crate::storage::{
     ConnectionGroup, LocalStorage, PasswordUpdate, SqlSnippet, TaskProfile, UpsertConnectionRecord,
@@ -24,6 +24,9 @@ const BUNDLE_FORMAT: &str = "dbcat-workspace-bundle";
 const BUNDLE_VERSION: u32 = 1;
 const MAX_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
 const MIN_PASSPHRASE_LEN: usize = 6;
+const BUNDLE_ARGON2_M_COST_KIB: u32 = 19_456;
+const BUNDLE_ARGON2_T_COST: u32 = 2;
+const BUNDLE_ARGON2_P_COST: u32 = 1;
 
 pub const ALLOWED_EXPORT_SETTING_KEYS: &[&str] = &[
     "theme",
@@ -149,6 +152,12 @@ struct BundleEnvelope {
     payload: Option<BundlePayload>,
     #[serde(skip_serializing_if = "Option::is_none")]
     kdf: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    m_cost_kib: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    t_cost: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    p_cost: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     salt_b64: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -157,10 +166,24 @@ struct BundleEnvelope {
     ciphertext_b64: Option<String>,
 }
 
-fn derive_bundle_key(passphrase: &str, salt: &[u8; 16]) -> Result<[u8; 32], AppError> {
-    let mut key = [0u8; 32];
-    Argon2::default()
-        .hash_password_into(passphrase.as_bytes(), salt, &mut key)
+fn derive_bundle_key(
+    passphrase: &str,
+    salt: &[u8; 16],
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> Result<Zeroizing<[u8; 32]>, AppError> {
+    if !(8_192..=1_048_576).contains(&m_cost_kib)
+        || !(1..=16).contains(&t_cost)
+        || !(1..=16).contains(&p_cost)
+    {
+        return Err(AppError::Crypto("Invalid bundle Argon2id parameters".into()));
+    }
+    let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32))
+        .map_err(|e| AppError::Crypto(format!("Invalid bundle Argon2id parameters: {e}")))?;
+    let mut key = Zeroizing::new([0u8; 32]);
+    Argon2::new(Algorithm::Argon2id, Version::V0x13, params)
+        .hash_password_into(passphrase.as_bytes(), salt, key.as_mut())
         .map_err(|e| AppError::Crypto(format!("Bundle key derivation failed: {e}")))?;
     Ok(key)
 }
@@ -174,9 +197,14 @@ fn encrypt_payload_bytes(mut plaintext: Vec<u8>, mut passphrase: String) -> Resu
         }
         let mut salt = [0u8; 16];
         OsRng.fill_bytes(&mut salt);
-        let mut key = derive_bundle_key(&passphrase, &salt)?;
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
-        key.zeroize();
+        let key = derive_bundle_key(
+            &passphrase,
+            &salt,
+            BUNDLE_ARGON2_M_COST_KIB,
+            BUNDLE_ARGON2_T_COST,
+            BUNDLE_ARGON2_P_COST,
+        )?;
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
         let nonce = ChaCha20Poly1305::generate_nonce(&mut OsRng);
         let ct = cipher
             .encrypt(&nonce, plaintext.as_ref())
@@ -188,6 +216,9 @@ fn encrypt_payload_bytes(mut plaintext: Vec<u8>, mut passphrase: String) -> Resu
             exported_at: Some(Utc::now().to_rfc3339()),
             payload: None,
             kdf: Some("argon2id".into()),
+            m_cost_kib: Some(BUNDLE_ARGON2_M_COST_KIB),
+            t_cost: Some(BUNDLE_ARGON2_T_COST),
+            p_cost: Some(BUNDLE_ARGON2_P_COST),
             salt_b64: Some(BASE64.encode(salt)),
             nonce_b64: Some(BASE64.encode(nonce.as_slice())),
             ciphertext_b64: Some(BASE64.encode(ct)),
@@ -224,9 +255,11 @@ fn decrypt_payload_bytes(env: &BundleEnvelope, mut passphrase: String) -> Result
             .decode(env.ciphertext_b64.as_deref().unwrap_or(""))
             .map_err(|_| AppError::Crypto("Corrupted bundle ciphertext".into()))?;
 
-        let mut key = derive_bundle_key(&passphrase, &salt)?;
-        let cipher = ChaCha20Poly1305::new(Key::from_slice(&key));
-        key.zeroize();
+        let m = env.m_cost_kib.unwrap_or(BUNDLE_ARGON2_M_COST_KIB);
+        let t = env.t_cost.unwrap_or(BUNDLE_ARGON2_T_COST);
+        let p = env.p_cost.unwrap_or(BUNDLE_ARGON2_P_COST);
+        let key = derive_bundle_key(&passphrase, &salt, m, t, p)?;
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
 
         cipher
             .decrypt(Nonce::from_slice(&nonce_vec), ct.as_ref())
@@ -416,6 +449,9 @@ pub async fn export_bundle(
             exported_at: Some(payload.exported_at.clone()),
             payload: Some(payload),
             kdf: None,
+            m_cost_kib: None,
+            t_cost: None,
+            p_cost: None,
             salt_b64: None,
             nonce_b64: None,
             ciphertext_b64: None,
@@ -424,13 +460,16 @@ pub async fn export_bundle(
 
     let mut json_bytes = serde_json::to_vec_pretty(&envelope)
         .map_err(|e| AppError::Storage(format!("Failed to serialize bundle: {e}")))?;
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    {
+    let bytes_written = json_bytes.len() as u64;
+    let out_buf = out_path.to_path_buf();
+    let out_display = out_buf.to_string_lossy().into_owned();
+    let write_res = tokio::task::spawn_blocking(move || -> Result<(), AppError> {
         use std::io::Write;
+        if let Some(parent) = out_buf.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
         let mut opts_fs = fs::OpenOptions::new();
         opts_fs.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -438,15 +477,18 @@ pub async fn export_bundle(
             use std::os::unix::fs::OpenOptionsExt;
             opts_fs.mode(0o600);
         }
-        let mut f = opts_fs.open(out_path)?;
+        let mut f = opts_fs.open(&out_buf)?;
         f.write_all(&json_bytes)?;
         f.sync_all()?;
-    }
-    let bytes_written = json_bytes.len() as u64;
-    json_bytes.zeroize();
+        json_bytes.zeroize();
+        Ok(())
+    })
+    .await
+    .map_err(|e| AppError::Storage(format!("Bundle write worker failed: {e}")))?;
+    write_res?;
 
     Ok(WorkspaceBundleExportResult {
-        output_path: out_path.to_string_lossy().into_owned(),
+        output_path: out_display,
         mode,
         bytes_written,
         groups_count,
@@ -461,7 +503,10 @@ pub async fn preview_bundle(
     input_path: &str,
     passphrase: Option<String>,
 ) -> Result<WorkspaceBundlePreview, AppError> {
-    let env = read_envelope(Path::new(input_path.trim()))?;
+    let owned_path = input_path.trim().to_string();
+    let env = tokio::task::spawn_blocking(move || read_envelope(Path::new(&owned_path)))
+        .await
+        .map_err(|e| AppError::Storage(format!("Bundle read worker failed: {e}")))??;
     let payload = resolve_payload(&env, passphrase).await?;
     Ok(WorkspaceBundlePreview {
         mode: env.mode,
@@ -487,7 +532,10 @@ pub async fn import_bundle(
             opts.conflict_strategy
         )));
     }
-    let env = read_envelope(Path::new(opts.input_path.trim()))?;
+    let owned_path = opts.input_path.trim().to_string();
+    let env = tokio::task::spawn_blocking(move || read_envelope(Path::new(&owned_path)))
+        .await
+        .map_err(|e| AppError::Storage(format!("Bundle read worker failed: {e}")))??;
     let payload = resolve_payload(&env, opts.passphrase.clone()).await?;
 
     let overwrite = strategy == "overwrite";
@@ -531,7 +579,24 @@ pub async fn import_bundle(
     }
 
     for c in &payload.connections {
-        let _ = DbType::from_str_name(&c.db_type)?;
+        let db_type = DbType::from_str_name(&c.db_type)?;
+        if c.id.trim().is_empty() || c.name.trim().is_empty() || c.host.trim().is_empty() {
+            return Err(AppError::InvalidInput(
+                "Connection id, name, and host cannot be empty in bundle".into(),
+            ));
+        }
+        if c.host.contains('\0') {
+            return Err(AppError::InvalidInput(format!(
+                "Invalid host for connection '{}'",
+                c.name
+            )));
+        }
+        if db_type != DbType::Sqlite && !(1..=65535).contains(&c.port) {
+            return Err(AppError::InvalidInput(format!(
+                "Invalid port {} for connection '{}'",
+                c.port, c.name
+            )));
+        }
         if !(0..=65535).contains(&c.port) {
             return Err(AppError::InvalidInput(format!(
                 "Invalid port {} for connection '{}'",
@@ -556,6 +621,13 @@ pub async fn import_bundle(
                 c.name
             )));
         }
+        // Validate typed ConnectionOptions shape as well.
+        let _: ConnectionOptions = serde_json::from_value(parsed_opts).map_err(|e| {
+            AppError::InvalidInput(format!(
+                "Invalid ConnectionOptions for connection '{}': {e}",
+                c.name
+            ))
+        })?;
         if existing_conn_ids.contains(&c.id) && !overwrite {
             skipped += 1;
             continue;
@@ -617,12 +689,25 @@ pub async fn import_bundle(
             skipped += 1;
             continue;
         }
+        // Strip output_path from imported task profiles so untrusted bundles cannot pre-seed
+        // arbitrary filesystem write targets.
+        let sanitized_config = if let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&tp.config_json) {
+            if let Some(obj) = val.as_object_mut() {
+                obj.remove("output_path");
+            }
+            serde_json::to_string(&val).unwrap_or_else(|_| "{}".into())
+        } else {
+            return Err(AppError::InvalidInput(format!(
+                "Invalid config_json in task profile '{}'",
+                tp.name
+            )));
+        };
         storage.save_task_profile(&UpsertTaskProfileRecord {
             id: tp.id.clone(),
             name: tp.name.clone(),
             kind: tp.kind.clone(),
             description: tp.description.clone(),
-            config_json: tp.config_json.clone(),
+            config_json: sanitized_config,
         })?;
         task_profiles_imported += 1;
     }

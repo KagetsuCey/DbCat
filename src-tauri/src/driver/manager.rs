@@ -32,6 +32,8 @@ pub struct ActiveConnection {
     pub backend: DriverBackend,
     pub read_only: bool,
     pub db_type: DbType,
+    pub(crate) config: Arc<ConnectionConfig>,
+    pub(crate) local_port: Option<u16>,
     pub(crate) tunnel: Option<Arc<Mutex<Option<TunnelHandle>>>>,
 }
 
@@ -71,7 +73,8 @@ impl ActiveConnection {
 #[derive(Clone)]
 pub enum CancelHandle {
     Mysql {
-        connection_id: String,
+        config: Arc<ConnectionConfig>,
+        local_port: Option<u16>,
         thread_id: u32,
     },
     Postgres {
@@ -225,6 +228,8 @@ impl ConnectionManager {
                     backend,
                     read_only: config.read_only,
                     db_type: config.db_type,
+                    config: Arc::new(config.clone()),
+                    local_port,
                     tunnel,
                 },
             )
@@ -272,24 +277,27 @@ impl ConnectionManager {
 
         match running {
             CancelHandle::Mysql {
-                connection_id,
+                config,
+                local_port,
                 thread_id,
             } => {
-                let active = self
-                    .get_connection(&connection_id)
-                    .await
-                    .ok_or_else(|| AppError::NotFound("Connection is no longer active".into()))?;
-                let DriverBackend::Mysql(pool) = active.backend else {
-                    return Ok(false);
+                // Open a dedicated 1-shot cancel connection so cancelling works even when
+                // all 4 connections in the main pool are busy running slow queries.
+                let pool = mysql::create_pool(&config, 1, local_port)?;
+                let cancel_fut = async {
+                    let mut conn = pool.get_conn().await.map_err(|e| {
+                        AppError::Driver(format!("Failed to open cancel connection: {e}"))
+                    })?;
+                    let kill_sql = format!("KILL QUERY {thread_id}");
+                    conn.query_drop(kill_sql)
+                        .await
+                        .map_err(|e| AppError::Driver(format!("Failed to cancel query: {e}")))
                 };
-                let mut conn = pool
-                    .get_conn()
+                let res = tokio::time::timeout(Duration::from_secs(5), cancel_fut)
                     .await
-                    .map_err(|e| AppError::Driver(format!("Failed to open cancel connection: {e}")))?;
-                let kill_sql = format!("KILL QUERY {thread_id}");
-                conn.query_drop(kill_sql)
-                    .await
-                    .map_err(|e| AppError::Driver(format!("Failed to cancel query: {e}")))?;
+                    .map_err(|_| AppError::Driver("Query cancellation timed out after 5s".into()))?;
+                let _ = pool.disconnect().await;
+                res?;
                 Ok(true)
             }
             CancelHandle::Postgres {

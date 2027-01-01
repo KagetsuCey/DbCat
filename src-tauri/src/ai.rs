@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::ServerName;
@@ -300,7 +300,7 @@ pub fn save_ai_profile(
     }
     validate_model_name(&input.model)?;
     let parsed = parse_http_url(input.base_url.trim())?;
-    let _ = parsed;
+    let next_origin = (parsed.use_tls, parsed.host.to_ascii_lowercase(), parsed.port);
 
     let mut profiles = load_profiles(storage);
     let mut secrets = load_secrets(storage, vault)?;
@@ -308,6 +308,44 @@ pub fn save_ai_profile(
         .id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
+
+    if let Some(existing) = profiles.iter().find(|p| p.id == id) {
+        if let Ok(prev_parsed) = parse_http_url(&existing.base_url) {
+            let prev_origin = (
+                prev_parsed.use_tls,
+                prev_parsed.host.to_ascii_lowercase(),
+                prev_parsed.port,
+            );
+            let existing_has_key = secrets
+                .get(&id)
+                .and_then(|s| s.api_key.as_deref())
+                .is_some_and(|k| !k.is_empty());
+            if prev_origin != next_origin && existing_has_key && input.api_key.is_none() {
+                return Err(AppError::InvalidInput(
+                    "Endpoint origin changed; please re-enter or clear the API key".into(),
+                ));
+            }
+        }
+        let prev_proxy_ep = (
+            existing.proxy.proxy_type,
+            existing.proxy.host.trim().to_ascii_lowercase(),
+            existing.proxy.port,
+        );
+        let next_proxy_ep = (
+            input.proxy.proxy_type,
+            input.proxy.host.trim().to_ascii_lowercase(),
+            input.proxy.port,
+        );
+        let existing_has_ppw = secrets
+            .get(&id)
+            .and_then(|s| s.proxy_password.as_deref())
+            .is_some_and(|k| !k.is_empty());
+        if prev_proxy_ep != next_proxy_ep && existing_has_ppw && input.proxy_password.is_none() {
+            return Err(AppError::InvalidInput(
+                "Proxy endpoint changed; please re-enter or clear the proxy password".into(),
+            ));
+        }
+    }
 
     let make_default = input.is_default || profiles.is_empty();
     if make_default {
@@ -478,8 +516,10 @@ pub fn parse_http_url(raw: &str) -> Result<ParsedUrl, AppError> {
         (authority.to_string(), default_port)
     };
 
-    if host.is_empty() {
-        return Err(AppError::InvalidInput("URL host cannot be empty".into()));
+    if host.is_empty() || port == 0 {
+        return Err(AppError::InvalidInput(
+            "URL host and non-zero port are required".into(),
+        ));
     }
     Ok(ParsedUrl {
         use_tls,
@@ -491,24 +531,30 @@ pub fn parse_http_url(raw: &str) -> Result<ParsedUrl, AppError> {
 
 #[allow(deprecated)]
 fn build_tls_connector(accept_invalid: bool) -> Result<TlsConnector, AppError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let cfg = if accept_invalid {
-        ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| AppError::Driver(format!("AI TLS init failed: {e}")))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification(provider)))
-            .with_no_client_auth()
-    } else {
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| AppError::Driver(format!("AI TLS init failed: {e}")))?
-            .with_root_certificates(root_store)
-            .with_no_client_auth()
-    };
-    Ok(TlsConnector::from(Arc::new(cfg)))
+    static VERIFIED: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
+    static INSECURE: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
+    let slot = if accept_invalid { &INSECURE } else { &VERIFIED };
+    let res = slot.get_or_init(|| {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let cfg = if accept_invalid {
+            ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("AI TLS init failed: {e}"))?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoCertificateVerification(provider)))
+                .with_no_client_auth()
+        } else {
+            let mut root_store = RootCertStore::empty();
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("AI TLS init failed: {e}"))?
+                .with_root_certificates(root_store)
+                .with_no_client_auth()
+        };
+        Ok(TlsConnector::from(Arc::new(cfg)))
+    });
+    res.clone().map_err(AppError::Driver)
 }
 
 async fn open_http_stream(
@@ -517,7 +563,13 @@ async fn open_http_stream(
     secrets: &AiProfileSecrets,
     timeout: Duration,
 ) -> Result<BoxedStream, AppError> {
-    let raw: BoxedStream = if profile.proxy.enabled && !profile.proxy.host.trim().is_empty() {
+    let raw: BoxedStream = if profile.proxy.enabled {
+        // Fail closed when proxy is enabled without a host instead of leaking traffic directly.
+        if profile.proxy.host.trim().is_empty() {
+            return Err(AppError::InvalidInput(
+                "AI proxy is enabled but proxy host is empty".into(),
+            ));
+        }
         connect_via_proxy(
             &profile.proxy,
             secrets.proxy_password.as_deref(),
@@ -558,35 +610,42 @@ fn validate_header_value(val: &str, label: &str) -> Result<(), AppError> {
 }
 
 fn join_endpoint(base: &str, suffix: &str) -> String {
-    format!("{}{}", base.trim_end_matches('/'), suffix)
+    if let Some((path_part, query_part)) = base.split_once('?') {
+        format!(
+            "{}{}?{}",
+            path_part.trim_end_matches('/'),
+            suffix,
+            query_part
+        )
+    } else {
+        format!("{}{}", base.trim_end_matches('/'), suffix)
+    }
 }
 
 type HttpRequestSpec = (String, Vec<(String, String)>, String);
 
 fn normalize_chat_history(raw: &[AiChatMessage]) -> Vec<AiChatMessage> {
     const MAX_HISTORY_TURNS: usize = 20;
-    let filtered: Vec<AiChatMessage> = raw
-        .iter()
-        .filter_map(|m| {
-            let role = m.role.trim().to_ascii_lowercase();
-            if role != "user" && role != "assistant" {
-                return None;
-            }
-            let content = m.content.trim();
-            if content.is_empty() {
-                return None;
-            }
-            Some(AiChatMessage {
-                role,
-                content: content.to_string(),
-            })
-        })
-        .collect();
-    if filtered.len() > MAX_HISTORY_TURNS {
-        filtered[filtered.len() - MAX_HISTORY_TURNS..].to_vec()
-    } else {
-        filtered
+    let mut kept: Vec<AiChatMessage> = Vec::with_capacity(MAX_HISTORY_TURNS);
+    for m in raw.iter().rev() {
+        let role = m.role.trim().to_ascii_lowercase();
+        if role != "user" && role != "assistant" {
+            continue;
+        }
+        let content = m.content.trim();
+        if content.is_empty() {
+            continue;
+        }
+        kept.push(AiChatMessage {
+            role,
+            content: content.to_string(),
+        });
+        if kept.len() >= MAX_HISTORY_TURNS {
+            break;
+        }
     }
+    kept.reverse();
+    kept
 }
 
 fn normalize_alternating_turns(
@@ -826,16 +885,27 @@ async fn stream_http_completion<F>(
 where
     F: FnMut(&str),
 {
-    let (url, extra_headers, body) =
+    let (url, mut extra_headers, body) =
         build_provider_request(profile, secrets, system_prompt, history, user_prompt, max_tokens)?;
     let parsed = parse_http_url(&url)?;
     let timeout = Duration::from_secs(profile.timeout_secs.clamp(5, 300));
+    let deadline = Instant::now() + timeout;
+    let remaining_time = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+    };
     let mut stream = open_http_stream(&parsed, profile, secrets, timeout).await?;
 
-    let host_hdr = if (parsed.use_tls && parsed.port == 443) || (!parsed.use_tls && parsed.port == 80) {
-        parsed.host.clone()
+    let host_part = if parsed.host.contains(':') && !parsed.host.starts_with('[') {
+        format!("[{}]", parsed.host)
     } else {
-        format!("{}:{}", parsed.host, parsed.port)
+        parsed.host.clone()
+    };
+    let host_hdr = if (parsed.use_tls && parsed.port == 443) || (!parsed.use_tls && parsed.port == 80) {
+        host_part
+    } else {
+        format!("{host_part}:{}", parsed.port)
     };
     let mut req = format!(
         "POST {} HTTP/1.1\r\nHost: {host_hdr}\r\nAccept: text/event-stream, application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
@@ -847,18 +917,26 @@ where
     }
     req.push_str("\r\n");
 
-    stream
-        .write_all(req.as_bytes())
-        .await
-        .map_err(|e| AppError::Driver(format!("AI request write failed: {e}")))?;
-    stream
-        .write_all(body.as_bytes())
-        .await
-        .map_err(|e| AppError::Driver(format!("AI body write failed: {e}")))?;
-    stream
-        .flush()
-        .await
-        .map_err(|e| AppError::Driver(format!("AI request flush failed: {e}")))?;
+    let send_res = async {
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| AppError::Driver(format!("AI request write failed: {e}")))?;
+        stream
+            .write_all(body.as_bytes())
+            .await
+            .map_err(|e| AppError::Driver(format!("AI body write failed: {e}")))?;
+        stream
+            .flush()
+            .await
+            .map_err(|e| AppError::Driver(format!("AI request flush failed: {e}")))
+    }
+    .await;
+    req.zeroize();
+    for (_, v) in &mut extra_headers {
+        v.zeroize();
+    }
+    send_res?;
 
     // Read response headers
     let mut buf = Vec::with_capacity(8192);
@@ -911,10 +989,18 @@ where
 
     let mut full_text = String::new();
     let mut line_bytes: Vec<u8> = Vec::new();
+    let mut non_stream_buf: Vec<u8> = Vec::new();
     let mut total_bytes = 0usize;
     let mut cancelled = false;
+    let is_json_resp = head_str
+        .lines()
+        .any(|l| l.to_ascii_lowercase().starts_with("content-type:") && l.to_ascii_lowercase().contains("application/json"));
 
     let mut feed_bytes = |chunk: &[u8]| {
+        if is_json_resp && non_stream_buf.len() < MAX_RESPONSE_BYTES {
+            let take = chunk.len().min(MAX_RESPONSE_BYTES - non_stream_buf.len());
+            non_stream_buf.extend_from_slice(&chunk[..take]);
+        }
         line_bytes.extend_from_slice(chunk);
         while let Some(pos) = line_bytes.iter().position(|&b| b == b'\n') {
             let line = String::from_utf8_lossy(&line_bytes[..pos]).into_owned();
@@ -942,7 +1028,9 @@ where
                 if raw_body.len() > 1024 {
                     return Err(AppError::Driver("AI chunk header line too large".into()));
                 }
-                let n = tokio::time::timeout(timeout, stream.read(&mut tmp))
+                let rem = remaining_time()
+                    .ok_or_else(|| AppError::Driver("AI stream timed out".into()))?;
+                let n = tokio::time::timeout(rem, stream.read(&mut tmp))
                     .await
                     .map_err(|_| AppError::Driver("AI stream timed out".into()))?
                     .map_err(|e| AppError::Driver(format!("AI stream read failed: {e}")))?;
@@ -974,7 +1062,9 @@ where
                     cancelled = true;
                     break;
                 }
-                let n = tokio::time::timeout(timeout, stream.read(&mut tmp))
+                let rem = remaining_time()
+                    .ok_or_else(|| AppError::Driver("AI stream timed out".into()))?;
+                let n = tokio::time::timeout(rem, stream.read(&mut tmp))
                     .await
                     .map_err(|_| AppError::Driver("AI stream timed out".into()))?
                     .map_err(|e| AppError::Driver(format!("AI stream read failed: {e}")))?;
@@ -1006,7 +1096,9 @@ where
             if total_bytes > MAX_RESPONSE_BYTES {
                 break;
             }
-            let n = tokio::time::timeout(timeout, stream.read(&mut tmp))
+            let rem = remaining_time()
+                .ok_or_else(|| AppError::Driver("AI stream timed out".into()))?;
+            let n = tokio::time::timeout(rem, stream.read(&mut tmp))
                 .await
                 .map_err(|_| AppError::Driver("AI stream timed out".into()))?
                 .map_err(|e| AppError::Driver(format!("AI stream read failed: {e}")))?;
@@ -1018,17 +1110,26 @@ where
         }
     }
 
-    if !cancelled && !line_bytes.is_empty() {
-        let tail = String::from_utf8_lossy(&line_bytes).into_owned();
-        if !tail.trim().is_empty() {
-            if let Some(delta) = parse_stream_line(profile.provider, &tail) {
-                full_text.push_str(&delta);
-                on_delta(&delta);
-            } else if full_text.is_empty() {
-                if let Some(fallback) = parse_non_stream_body(profile.provider, &tail) {
-                    full_text.push_str(&fallback);
-                    on_delta(&fallback);
+    if !cancelled {
+        if !line_bytes.is_empty() {
+            let tail = String::from_utf8_lossy(&line_bytes).into_owned();
+            if !tail.trim().is_empty() {
+                if let Some(delta) = parse_stream_line(profile.provider, &tail) {
+                    full_text.push_str(&delta);
+                    on_delta(&delta);
+                } else if full_text.is_empty() && !is_json_resp {
+                    if let Some(fallback) = parse_non_stream_body(profile.provider, &tail) {
+                        full_text.push_str(&fallback);
+                        on_delta(&fallback);
+                    }
                 }
+            }
+        }
+        if full_text.is_empty() && !non_stream_buf.is_empty() {
+            let body_str = String::from_utf8_lossy(&non_stream_buf);
+            if let Some(fallback) = parse_non_stream_body(profile.provider, &body_str) {
+                full_text.push_str(&fallback);
+                on_delta(&fallback);
             }
         }
     }
@@ -1045,8 +1146,9 @@ fn extract_keywords(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-pub fn format_schema_summary(drafts: &[TableDesignDraft]) -> String {
+pub fn format_schema_summary(drafts: &[TableDesignDraft]) -> (String, Vec<String>) {
     let mut out = String::new();
+    let mut included = Vec::new();
     for t in drafts {
         let mut block = format!("TABLE {}", t.name.trim());
         if !t.comment.trim().is_empty() {
@@ -1099,9 +1201,10 @@ pub fn format_schema_summary(drafts: &[TableDesignDraft]) -> String {
             out.push_str("... (schema truncated)\n");
             break;
         }
+        included.push(t.name.clone());
         out.push_str(&block);
     }
-    out
+    (out, included)
 }
 
 /// Strictly loads schema metadata ONLY — zero business row data is ever queried.
@@ -1261,9 +1364,7 @@ pub async fn collect_schema_context(
         }
     }
 
-    let names: Vec<String> = drafts.iter().map(|d| d.name.clone()).collect();
-    let summary = format_schema_summary(&drafts);
-    Ok((summary, names))
+    Ok(format_schema_summary(&drafts))
 }
 
 pub fn extract_primary_sql_block(markdown: &str) -> Option<String> {
@@ -1547,7 +1648,8 @@ mod tests {
                 on_update: "RESTRICT".into(),
             }],
         };
-        let s = format_schema_summary(&[draft]);
+        let (s, included) = format_schema_summary(&[draft]);
+        assert_eq!(included, vec!["orders"]);
         assert!(s.contains("TABLE orders -- Customer orders"));
         assert!(s.contains("id bigint [PK,AI]"));
         assert!(s.contains("-> FK (user_id) REFERENCES users (id)"));

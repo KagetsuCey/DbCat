@@ -84,6 +84,9 @@ export function UsersPrivilegesModal() {
     setGrants([]);
     setPreviewSqls([]);
     setShowCreate(false);
+    setNewUser("");
+    setNewPass("");
+    setAlterPass("");
     setError(null);
     void loadUsers();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -94,9 +97,17 @@ export function UsersPrivilegesModal() {
       setGrants([]);
       return;
     }
+    let cancelled = false;
     void listDbUserGrants(connId, selected.name, selected.host, privDb || null)
-      .then(setGrants)
-      .catch((err) => setError(formatIpcError(err)));
+      .then((list) => {
+        if (!cancelled) setGrants(list);
+      })
+      .catch((err) => {
+        if (!cancelled) setError(formatIpcError(err));
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [connId, selected, privDb]);
 
   useEffect(() => {

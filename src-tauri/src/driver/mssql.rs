@@ -5,7 +5,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, NaiveDate, NaiveDateTime, NaiveTime};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -114,6 +114,11 @@ fn normalize_schema(schema: Option<&str>) -> &str {
 /// Checks whether a T-SQL statement is strictly read-only.
 pub fn is_read_only_tsql(sql: &str) -> bool {
     let stripped = strip_sql_comments(sql);
+    // Reject multi-statement batches inside a single statement check so `SELECT 1; DROP TABLE t`
+    // can never bypass read-only mode.
+    if has_semicolon_outside_quotes(&stripped) {
+        return false;
+    }
     let mut iter = stripped.split_whitespace();
     let Some(first) = iter.next() else {
         return true;
@@ -133,6 +138,8 @@ pub fn is_read_only_tsql(sql: &str) -> bool {
                 "TRUNCATE",
                 "EXEC",
                 "EXECUTE",
+                "SP_EXECUTESQL",
+                "XP_CMDSHELL",
                 "INTO",
                 "KILL",
                 "DBCC",
@@ -146,6 +153,7 @@ pub fn is_read_only_tsql(sql: &str) -> bool {
                 "BULK",
                 "OPENROWSET",
                 "OPENDATASOURCE",
+                "OPENQUERY",
                 "WAITFOR",
                 "WRITETEXT",
                 "UPDATETEXT",
@@ -157,6 +165,9 @@ pub fn is_read_only_tsql(sql: &str) -> bool {
                 "COMMIT",
                 "ROLLBACK",
                 "SAVE",
+                "PRINT",
+                "RAISERROR",
+                "THROW",
             ] {
                 if kw == "INTO" {
                     if matches!(head.as_str(), "SELECT" | "WITH")
@@ -170,9 +181,67 @@ pub fn is_read_only_tsql(sql: &str) -> bool {
             }
             true
         }
-        "SHOW" | "VALUES" => true,
         _ => false,
     }
+}
+
+fn has_semicolon_outside_quotes(sql: &str) -> bool {
+    let chars: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_bracket = false;
+    while i < chars.len() {
+        let ch = chars[i];
+        let next = chars.get(i + 1).copied();
+        if in_single {
+            if ch == '\'' {
+                if next == Some('\'') {
+                    i += 2;
+                    continue;
+                }
+                in_single = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                if next == Some('"') {
+                    i += 2;
+                    continue;
+                }
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+        if in_bracket {
+            if ch == ']' {
+                if next == Some(']') {
+                    i += 2;
+                    continue;
+                }
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '[' => in_bracket = true,
+            ';' => {
+                // Allow a single trailing semicolon with only whitespace after it.
+                if chars[i + 1..].iter().any(|c| !c.is_whitespace()) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 fn strip_sql_comments(sql: &str) -> String {
@@ -987,10 +1056,12 @@ enum TdsType {
     DateTime2N(u8),
     DateTimeOffsetN(u8),
     FixedChar,
+    ByteLenVarChar,
     VarChar { is_plp: bool },
     FixedNChar,
     NVarChar { is_plp: bool },
     FixedBinary,
+    ByteLenVarBinary,
     VarBinary { is_plp: bool },
     Xml,
     Text,
@@ -1026,14 +1097,14 @@ impl TdsType {
             Self::DateTime2N(s) => format!("datetime2({s})"),
             Self::DateTimeOffsetN(s) => format!("datetimeoffset({s})"),
             Self::FixedChar => "char".into(),
+            Self::ByteLenVarChar | Self::VarChar { is_plp: false } => "varchar".into(),
             Self::VarChar { is_plp: true } => "varchar(max)".into(),
-            Self::VarChar { .. } => "varchar".into(),
             Self::FixedNChar => "nchar".into(),
             Self::NVarChar { is_plp: true } => "nvarchar(max)".into(),
             Self::NVarChar { .. } => "nvarchar".into(),
             Self::FixedBinary => "binary".into(),
+            Self::ByteLenVarBinary | Self::VarBinary { is_plp: false } => "varbinary".into(),
             Self::VarBinary { is_plp: true } => "varbinary(max)".into(),
-            Self::VarBinary { .. } => "varbinary".into(),
             Self::Xml => "xml".into(),
             Self::Text => "text".into(),
             Self::NText => "ntext".into(),
@@ -1212,6 +1283,9 @@ fn decode_date(raw: &[u8]) -> Option<NaiveDate> {
 }
 
 fn decode_time(raw: &[u8], scale: u8) -> Option<String> {
+    if raw.len() > 8 {
+        return None;
+    }
     let mut ticks: u64 = 0;
     for (idx, &b) in raw.iter().enumerate() {
         ticks |= (b as u64) << (idx * 8);
@@ -1283,11 +1357,11 @@ fn decode_col_type(cur: &mut Cursor<'_>) -> Result<TdsType, AppError> {
         0x2B => TdsType::DateTimeOffsetN(cur.read_u8()?),
         0x2F | 0x27 => {
             let _max_len = cur.read_u8()?;
-            TdsType::VarChar { is_plp: false }
+            TdsType::ByteLenVarChar
         }
         0x2D | 0x25 => {
             let _max_len = cur.read_u8()?;
-            TdsType::VarBinary { is_plp: false }
+            TdsType::ByteLenVarBinary
         }
         0xA5 => {
             let max_len = cur.read_u16_le()?;
@@ -1597,6 +1671,24 @@ fn decode_value(cur: &mut Cursor<'_>, ty: &TdsType) -> Result<CellValue, AppErro
                     );
                     CellValue::DateTime(dt.to_rfc3339())
                 }
+            }
+        }
+        TdsType::ByteLenVarChar => {
+            let len = cur.read_u8()? as usize;
+            if len == 0 {
+                CellValue::Null
+            } else {
+                let raw = cur.read_bytes(len)?;
+                CellValue::Text(String::from_utf8_lossy(raw).into_owned())
+            }
+        }
+        TdsType::ByteLenVarBinary => {
+            let len = cur.read_u8()? as usize;
+            if len == 0 {
+                CellValue::Null
+            } else {
+                let raw = cur.read_bytes(len)?;
+                CellValue::Bytes(hex::encode(raw))
             }
         }
         TdsType::FixedChar | TdsType::VarChar { is_plp: false } => {
@@ -1977,15 +2069,25 @@ impl TdsClient {
                         active_affected = row_count;
                     }
                     if status & 0x0001 == 0 {
-                        // Final DONE or DONEPROC closes active resultset
+                        // Final DONE or DONEPROC closes active resultset (or emits affected_rows for DML).
                         if tok != TOK_DONEINPROC || active_cols.is_some() {
-                            flush_active(
-                                &mut active_cols,
-                                &mut active_rows,
-                                &mut active_truncated,
-                                &mut active_affected,
-                                &mut resp.result_sets,
-                            );
+                            if active_cols.is_some() {
+                                flush_active(
+                                    &mut active_cols,
+                                    &mut active_rows,
+                                    &mut active_truncated,
+                                    &mut active_affected,
+                                    &mut resp.result_sets,
+                                );
+                            } else if status & 0x0010 != 0 && active_affected > 0 {
+                                resp.result_sets.push(RawResultSet {
+                                    columns: Vec::new(),
+                                    rows: Vec::new(),
+                                    affected_rows: active_affected,
+                                    truncated: false,
+                                });
+                                active_affected = 0;
+                            }
                         }
                     }
                 }
@@ -2086,8 +2188,15 @@ async fn open_tds_client(
         config.host.trim()
     };
     let connect_port = local_port.unwrap_or(config.port);
-    let tcp = TcpStream::connect((connect_host, connect_port))
+    let timeout_dur = Duration::from_secs(config.options.connect_timeout_secs.clamp(2, 120));
+    let tcp = tokio::time::timeout(timeout_dur, TcpStream::connect((connect_host, connect_port)))
         .await
+        .map_err(|_| {
+            AppError::Driver(format!(
+                "MSSQL TCP connect timed out after {}s ({connect_host}:{connect_port})",
+                timeout_dur.as_secs()
+            ))
+        })?
         .map_err(|e| {
             AppError::Driver(format!(
                 "MSSQL TCP connect failed ({connect_host}:{connect_port}): {e}"

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import { CheckCircle2, Download, Loader2, X } from "lucide-react";
 import { useI18n } from "@/i18n";
+import { formatBytes } from "@/lib/format";
 import {
   type ExportFormat,
   type TransferProgress,
@@ -15,12 +16,6 @@ import {
   onTransferProgress,
 } from "@/lib/ipc";
 import { useWorkbenchStore } from "@/store/workbench";
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
 
 function defaultExt(format: ExportFormat): string {
   switch (format) {
@@ -109,13 +104,16 @@ export function ExportModal() {
 
   useEffect(() => {
     if (!activeTaskId) return;
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void onTransferProgress((p) => {
       if (p.task_id === activeTaskId) setProgress(p);
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unlisten = fn;
     });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, [activeTaskId]);
@@ -237,6 +235,7 @@ export function ExportModal() {
       setResultMsg({ ok: false, text: formatIpcError(err) });
     } finally {
       setBusy(false);
+      setActiveTaskId(null);
     }
   };
 

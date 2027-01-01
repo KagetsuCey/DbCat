@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import {
   Bot,
@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { ActionDialog } from "@/components/ContextMenu";
 import { useI18n } from "@/i18n";
+import { copyTextSafe } from "@/lib/format";
 import {
   type IndexInfo,
   formatIpcError,
@@ -248,9 +249,11 @@ export function MongoBrowserTab({ tab }: { tab: MongoTab }) {
     }
   };
 
+  const docLoadSeqRef = useRef(0);
   const loadDocuments = useCallback(
     async (nextSkip = skip) => {
       if (!tab.collection) return;
+      const seq = ++docLoadSeqRef.current;
       setIsLoading(true);
       setError(null);
       try {
@@ -264,15 +267,17 @@ export function MongoBrowserTab({ tab }: { tab: MongoTab }) {
           skip: nextSkip,
           limit,
         });
+        if (docLoadSeqRef.current !== seq) return;
         setRawDocs(res.documents_json);
         setTotalCount(res.total_count);
         setHasMore(res.has_more);
         setDurationMs(res.duration_ms);
         setSkip(nextSkip);
       } catch (err) {
+        if (docLoadSeqRef.current !== seq) return;
         setError(formatIpcError(err));
       } finally {
-        setIsLoading(false);
+        if (docLoadSeqRef.current === seq) setIsLoading(false);
       }
     },
     [tab.connectionId, tab.database, tab.collection, filterJson, sortJson, projectionJson, skip, limit],
@@ -283,7 +288,7 @@ export function MongoBrowserTab({ tab }: { tab: MongoTab }) {
       void loadDocuments(0);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tab.connectionId, tab.database, tab.collection]);
+  }, [view, tab.connectionId, tab.database, tab.collection]);
 
   const parsedDocs = useMemo(() => parseDocs(rawDocs), [rawDocs]);
   const tableColumns = useMemo(() => {
@@ -640,8 +645,9 @@ export function MongoBrowserTab({ tab }: { tab: MongoTab }) {
                         <button
                           type="button"
                           onClick={() => {
-                            void navigator.clipboard.writeText(d.rawJson);
-                            pushToast("info", t("mongo.copiedToast"));
+                            void copyTextSafe(d.rawJson).then((ok) => {
+                              if (ok) pushToast("info", t("mongo.copiedToast"));
+                            });
                           }}
                           className="dbcat-icon-btn rounded p-1"
                           title="Copy"

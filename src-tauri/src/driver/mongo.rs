@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
@@ -335,12 +335,14 @@ fn decode_doc_at(
     if start + 5 > data.len() {
         return Err(AppError::Driver("Truncated BSON document header".into()));
     }
-    let len = i32::from_le_bytes([
+    let raw_len = i32::from_le_bytes([
         data[start],
         data[start + 1],
         data[start + 2],
         data[start + 3],
-    ]) as usize;
+    ]);
+    let len = usize::try_from(raw_len)
+        .map_err(|_| AppError::Driver("Negative BSON document length".into()))?;
     let end = start.checked_add(len).ok_or_else(|| AppError::Driver("BSON length overflow".into()))?;
     if len < 5 || end > data.len() || data[end - 1] != 0 {
         return Err(AppError::Driver("Invalid BSON document length or terminator".into()));
@@ -368,18 +370,23 @@ fn decode_doc_at(
                 if pos + 4 > end {
                     return Err(AppError::Driver("Truncated BSON string len".into()));
                 }
-                let slen = i32::from_le_bytes([
+                let raw_slen = i32::from_le_bytes([
                     data[pos],
                     data[pos + 1],
                     data[pos + 2],
                     data[pos + 3],
-                ]) as usize;
+                ]);
+                let slen = usize::try_from(raw_slen)
+                    .map_err(|_| AppError::Driver("Negative BSON string length".into()))?;
                 pos += 4;
-                if slen == 0 || pos + slen > end {
+                let s_end = pos
+                    .checked_add(slen)
+                    .ok_or_else(|| AppError::Driver("BSON string length overflow".into()))?;
+                if slen == 0 || s_end > end {
                     return Err(AppError::Driver("Invalid BSON string length".into()));
                 }
-                let s = String::from_utf8_lossy(&data[pos..pos + slen - 1]).into_owned();
-                pos += slen;
+                let s = String::from_utf8_lossy(&data[pos..s_end - 1]).into_owned();
+                pos = s_end;
                 BsonValue::String(s)
             }
             0x03 => {
@@ -396,19 +403,24 @@ fn decode_doc_at(
                 if pos + 5 > end {
                     return Err(AppError::Driver("Truncated BSON binary".into()));
                 }
-                let blen = i32::from_le_bytes([
+                let raw_blen = i32::from_le_bytes([
                     data[pos],
                     data[pos + 1],
                     data[pos + 2],
                     data[pos + 3],
-                ]) as usize;
+                ]);
+                let blen = usize::try_from(raw_blen)
+                    .map_err(|_| AppError::Driver("Negative BSON binary length".into()))?;
                 let subtype = data[pos + 4];
                 pos += 5;
-                if pos + blen > end {
+                let b_end = pos
+                    .checked_add(blen)
+                    .ok_or_else(|| AppError::Driver("BSON binary length overflow".into()))?;
+                if b_end > end {
                     return Err(AppError::Driver("Invalid BSON binary length".into()));
                 }
-                let bytes = data[pos..pos + blen].to_vec();
-                pos += blen;
+                let bytes = data[pos..b_end].to_vec();
+                pos = b_end;
                 BsonValue::Binary {
                     subtype,
                     data: bytes,
@@ -1313,13 +1325,21 @@ impl MongoClient {
                 if pos + 4 > payload.len() {
                     return Err(AppError::Driver("Truncated OP_MSG section 1".into()));
                 }
-                let seq_len = i32::from_le_bytes([
+                let raw_seq_len = i32::from_le_bytes([
                     payload[pos],
                     payload[pos + 1],
                     payload[pos + 2],
                     payload[pos + 3],
-                ]) as usize;
-                pos += seq_len;
+                ]);
+                let seq_len = usize::try_from(raw_seq_len)
+                    .map_err(|_| AppError::Driver("Negative OP_MSG section 1 length".into()))?;
+                let next_pos = pos
+                    .checked_add(seq_len)
+                    .ok_or_else(|| AppError::Driver("OP_MSG section 1 length overflow".into()))?;
+                if seq_len < 4 || next_pos > payload.len() {
+                    return Err(AppError::Driver("Invalid OP_MSG section 1 length".into()));
+                }
+                pos = next_pos;
             } else {
                 return Err(AppError::Driver(format!(
                     "Unsupported OP_MSG section kind: {kind}"
@@ -1510,8 +1530,15 @@ async fn open_mongo_client(
         config.host.trim()
     };
     let connect_port = local_port.unwrap_or(config.port);
-    let tcp = TcpStream::connect((connect_host, connect_port))
+    let timeout_dur = Duration::from_secs(config.options.connect_timeout_secs.clamp(2, 120));
+    let tcp = tokio::time::timeout(timeout_dur, TcpStream::connect((connect_host, connect_port)))
         .await
+        .map_err(|_| {
+            AppError::Driver(format!(
+                "MongoDB TCP connect timed out after {}s ({connect_host}:{connect_port})",
+                timeout_dur.as_secs()
+            ))
+        })?
         .map_err(|e| {
             AppError::Driver(format!(
                 "MongoDB TCP connect failed ({connect_host}:{connect_port}): {e}"
@@ -1527,15 +1554,31 @@ async fn open_mongo_client(
             let server_name = ServerName::try_from(sni_host.to_string()).map_err(|_| {
                 AppError::InvalidInput(format!("Invalid TLS server name: {sni_host}"))
             })?;
-            match connector.connect(server_name, tcp).await {
-                Ok(tls) => MongoStream::Tls(Box::new(tls)),
-                Err(err) => {
-                    if config.options.tls_mode == TlsMode::Required {
+            match tokio::time::timeout(timeout_dur, connector.connect(server_name, tcp)).await {
+                Ok(Ok(tls)) => MongoStream::Tls(Box::new(tls)),
+                Err(_) => {
+                    return Err(AppError::Driver(format!(
+                        "MongoDB TLS handshake timed out after {}s",
+                        timeout_dur.as_secs()
+                    )));
+                }
+                Ok(Err(err)) => {
+                    let err_msg = err.to_string().to_ascii_lowercase();
+                    let is_cert_error = err_msg.contains("certificate")
+                        || err_msg.contains("unknown issuer")
+                        || err_msg.contains("invalid peer")
+                        || err_msg.contains("expired")
+                        || err_msg.contains("self-signed");
+                    if config.options.tls_mode == TlsMode::Required || is_cert_error {
                         return Err(AppError::Driver(format!("MongoDB TLS handshake failed: {err}")));
                     }
-                    let retry_tcp = TcpStream::connect((connect_host, connect_port))
-                        .await
-                        .map_err(|e| AppError::Driver(format!("MongoDB reconnect failed: {e}")))?;
+                    let retry_tcp = tokio::time::timeout(
+                        timeout_dur,
+                        TcpStream::connect((connect_host, connect_port)),
+                    )
+                    .await
+                    .map_err(|_| AppError::Driver("MongoDB reconnect timed out".into()))?
+                    .map_err(|e| AppError::Driver(format!("MongoDB reconnect failed: {e}")))?;
                     let _ = retry_tcp.set_nodelay(true);
                     MongoStream::Plain(retry_tcp)
                 }
@@ -1607,12 +1650,21 @@ impl MongoHandle {
             .check_command(db, cmd_entries.clone())
             .await;
         if res.is_err() {
-            // Reconnect on any transport/framing error (i.e. not a MongoDB server error reply).
+            // Reconnect and retry only for idempotent read commands; never silently replay writes.
+            let is_write = cmd_entries.first().is_some_and(|(k, _)| {
+                matches!(
+                    k.to_ascii_lowercase().as_str(),
+                    "insert" | "update" | "delete" | "findandmodify" | "create" | "drop" | "dropdatabase"
+                )
+            });
             if let Err(ref e) = res {
                 let s = e.to_string();
                 if !s.contains("MongoDB error ") {
                     if let Some(mut old) = guard.take() {
                         old.close().await;
+                    }
+                    if is_write {
+                        return res;
                     }
                     let mut fresh = open_mongo_client(&self.config, self.local_port).await?;
                     let retry = fresh.check_command(db, cmd_entries).await;
@@ -1963,6 +2015,16 @@ pub async fn browse_table(
 
     let mut filter_entries = Vec::new();
     for f in filters {
+        let col = f.column.trim();
+        if col.is_empty()
+            || col.starts_with('$')
+            || col.contains(".$")
+            || col.contains('\0')
+        {
+            return Err(AppError::InvalidInput(format!(
+                "Invalid MongoDB filter field name: '{col}'"
+            )));
+        }
         let val = f.value.as_deref().unwrap_or("");
         let cond = match f.op {
             FilterOp::IsNull => BsonValue::Null,
@@ -1982,7 +2044,7 @@ pub async fn browse_table(
                 options: "i".into(),
             },
         };
-        filter_entries.push((f.column.clone(), cond));
+        filter_entries.push((col.to_string(), cond));
     }
 
     let mut cmd = vec![
@@ -1992,6 +2054,12 @@ pub async fn browse_table(
         ("limit".into(), BsonValue::Int32(safe_size as i32)),
     ];
     if let Some(s) = sort {
+        let scol = s.column.trim();
+        if scol.is_empty() || scol.starts_with('$') || scol.contains(".$") || scol.contains('\0') {
+            return Err(AppError::InvalidInput(format!(
+                "Invalid MongoDB sort field name: '{scol}'"
+            )));
+        }
         let dir = match s.direction {
             SortDirection::Asc => 1,
             SortDirection::Desc => -1,
@@ -2392,6 +2460,16 @@ pub async fn run_command(
             }
         }
     }
+    if lower_cmd == "validate" && read_only {
+        let has_repair = entries
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("repair") && matches!(v, BsonValue::Bool(true)));
+        if has_repair {
+            return Err(AppError::InvalidInput(
+                "validate with repair:true is blocked on read-only MongoDB connection".into(),
+            ));
+        }
+    }
     if lower_cmd == "explain" && read_only {
         if let Some((_, BsonValue::Document(inner))) = entries.iter().find(|(k, _)| k == "explain") {
             for (k, v) in inner {
@@ -2405,9 +2483,14 @@ pub async fn run_command(
                             ));
                         }
                     }
+                } else if lk == "out" && lk != "ok" {
+                    return Err(AppError::InvalidInput(
+                        "EXPLAIN on mapReduce with 'out' is blocked on read-only MongoDB connection"
+                            .into(),
+                    ));
                 } else if matches!(
                     lk.as_str(),
-                    "insert" | "update" | "delete" | "findandmodify" | "drop" | "dropdatabase"
+                    "insert" | "update" | "delete" | "findandmodify" | "drop" | "dropdatabase" | "mapreduce"
                 ) {
                     return Err(AppError::InvalidInput(format!(
                         "EXPLAIN on write command '{k}' is blocked on read-only MongoDB connection"
@@ -2662,27 +2745,46 @@ pub async fn export_collection(
     }
     let filter_doc = parse_json_doc(filter_json.unwrap_or(""), "filter")?;
     let started = Instant::now();
-    let file = std::fs::File::create(output_path)?;
-    let mut writer = std::io::BufWriter::new(file);
-    let mut skip = 0i64;
+    let out_buf = output_path.to_path_buf();
+    let is_json = fmt == "json";
+    let mut writer = tokio::task::spawn_blocking(move || -> Result<std::io::BufWriter<std::fs::File>, AppError> {
+        let file = std::fs::File::create(&out_buf)?;
+        let mut w = std::io::BufWriter::new(file);
+        if is_json {
+            w.write_all(b"[\n")?;
+        }
+        Ok(w)
+    })
+    .await
+    .map_err(|e| AppError::Storage(format!("Mongo export init failed: {e}")))??;
+
+    let mut last_id: Option<BsonValue> = None;
     let mut row_count = 0u64;
     let batch_size = 500i32;
 
-    if fmt == "json" {
-        writer.write_all(b"[\n")?;
-    }
     loop {
+        // Keyset pagination on _id avoids O(N^2) skip scans on large collections.
+        let effective_filter = match last_id.clone() {
+            Some(prev_id) if !filter_doc.is_empty() => vec![(
+                "$and".to_string(),
+                BsonValue::Array(vec![
+                    BsonValue::Document(filter_doc.clone()),
+                    doc(vec![("_id", doc(vec![("$gt", prev_id)]))]),
+                ]),
+            )],
+            Some(prev_id) => vec![("_id".to_string(), doc(vec![("$gt", prev_id)]))],
+            None => filter_doc.clone(),
+        };
         let resp = handle
             .run_checked(
                 &db,
                 vec![
                     ("find".into(), BsonValue::String(coll.clone())),
-                    ("filter".into(), BsonValue::Document(filter_doc.clone())),
+                    ("filter".into(), BsonValue::Document(effective_filter)),
                     (
                         "sort".into(),
                         BsonValue::Document(vec![("_id".into(), BsonValue::Int32(1))]),
                     ),
-                    ("skip".into(), BsonValue::Int64(skip)),
                     ("limit".into(), BsonValue::Int32(batch_size)),
                 ],
             )
@@ -2694,30 +2796,49 @@ pub async fn export_collection(
         if batch.is_empty() {
             break;
         }
+        let mut buf = Vec::with_capacity(batch.len() * 128);
+        let batch_len = batch.len();
+        let mut batch_last_id: Option<BsonValue> = None;
         for d in batch {
+            if let Some(id_val) = d.get("_id") {
+                batch_last_id = Some(id_val.clone());
+            }
             let ext = bson_to_extjson(d);
             let line = serde_json::to_string(&ext).unwrap_or_default();
-            if fmt == "json" {
+            if is_json {
                 if row_count > 0 {
-                    writer.write_all(b",\n")?;
+                    buf.extend_from_slice(b",\n");
                 }
-                writer.write_all(line.as_bytes())?;
+                buf.extend_from_slice(line.as_bytes());
             } else {
-                writer.write_all(line.as_bytes())?;
-                writer.write_all(b"\n")?;
+                buf.extend_from_slice(line.as_bytes());
+                buf.push(b'\n');
             }
             row_count += 1;
         }
-        if batch.len() < batch_size as usize {
+        writer = tokio::task::spawn_blocking(move || -> Result<std::io::BufWriter<std::fs::File>, AppError> {
+            writer.write_all(&buf)?;
+            Ok(writer)
+        })
+        .await
+        .map_err(|e| AppError::Storage(format!("Mongo export write failed: {e}")))??;
+
+        if batch_len < batch_size as usize || batch_last_id.is_none() {
             break;
         }
-        skip += batch.len() as i64;
+        last_id = batch_last_id;
     }
-    if fmt == "json" {
-        writer.write_all(b"\n]\n")?;
-    }
-    writer.flush()?;
-    let bytes_processed = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+
+    let meta_path = output_path.to_path_buf();
+    let bytes_processed = tokio::task::spawn_blocking(move || -> Result<u64, AppError> {
+        if is_json {
+            writer.write_all(b"\n]\n")?;
+        }
+        writer.flush()?;
+        Ok(std::fs::metadata(&meta_path).map(|m| m.len()).unwrap_or(0))
+    })
+    .await
+    .map_err(|e| AppError::Storage(format!("Mongo export finalize failed: {e}")))??;
     Ok(MongoTransferResult {
         row_count,
         bytes_processed,
@@ -2740,20 +2861,26 @@ pub async fn import_collection(
     }
     let db = validate_mongo_db_name(database)?;
     let coll = validate_mongo_name(collection, "collection name")?;
-    let meta = std::fs::metadata(input_path)
-        .map_err(|e| AppError::InvalidInput(format!("Failed to read import file: {e}")))?;
-    if !meta.is_file() {
-        return Err(AppError::InvalidInput(
-            "Import path must be a regular file".into(),
-        ));
-    }
-    if meta.len() > 64 * 1024 * 1024 {
-        return Err(AppError::InvalidInput(
-            "MongoDB import file exceeds 64 MB limit".into(),
-        ));
-    }
+    let in_path = input_path.to_path_buf();
+    let (raw, file_bytes) = tokio::task::spawn_blocking(move || -> Result<(String, u64), AppError> {
+        let meta = std::fs::metadata(&in_path)
+            .map_err(|e| AppError::InvalidInput(format!("Failed to read import file: {e}")))?;
+        if !meta.is_file() {
+            return Err(AppError::InvalidInput(
+                "Import path must be a regular file".into(),
+            ));
+        }
+        let len = meta.len();
+        if len > 64 * 1024 * 1024 {
+            return Err(AppError::InvalidInput(
+                "MongoDB import file exceeds 64 MB limit".into(),
+            ));
+        }
+        Ok((std::fs::read_to_string(&in_path)?, len))
+    })
+    .await
+    .map_err(|e| AppError::Storage(format!("Mongo import read failed: {e}")))??;
     let fmt = format.trim().to_ascii_lowercase();
-    let raw = std::fs::read_to_string(input_path)?;
     let started = Instant::now();
     let mut docs: Vec<BsonValue> = Vec::new();
     match fmt.as_str() {
@@ -2882,7 +3009,7 @@ pub async fn import_collection(
 
     Ok(MongoTransferResult {
         row_count,
-        bytes_processed: meta.len(),
+        bytes_processed: file_bytes,
         duration_ms: started.elapsed().as_millis() as u64,
     })
 }

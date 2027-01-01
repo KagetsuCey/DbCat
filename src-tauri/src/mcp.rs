@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{watch, Mutex, RwLock};
+use tokio::sync::{watch, Mutex, RwLock, Semaphore};
 use uuid::Uuid;
 use zeroize::Zeroize;
 
@@ -23,7 +23,9 @@ use crate::driver::mysql;
 use crate::driver::postgres;
 use crate::driver::redis;
 use crate::driver::schema_diff::{self, SchemaDiffOptions, SchemaEndpoint};
-use crate::driver::sql_split::{analyze_destructive_statements, split_sql_statements_with_options};
+use crate::driver::sql_split::{
+    analyze_destructive_statements_with_opts, split_sql_statements_with_lex, SqlLexOptions,
+};
 use crate::driver::sqlite;
 use crate::driver::{ConnectionConfig, ConnectionOptions, DbType};
 use crate::error::AppError;
@@ -36,6 +38,8 @@ pub const SETTING_MCP_OAUTH_GRANTS_ENC: &str = "mcp.oauth_grants_enc";
 const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 1024 * 1024;
+const MAX_CHUNK_HEADER_BYTES: usize = 128;
+const MAX_CONCURRENT_CONNS: usize = 64;
 const MAX_AUDIT_LOGS: usize = 100;
 const MAX_OAUTH_CLIENTS: usize = 64;
 const MAX_PENDING_CONSENTS: usize = 32;
@@ -43,6 +47,7 @@ const MAX_PENDING_CODES: usize = 32;
 const CONSENT_TTL: Duration = Duration::from_secs(300);
 const AUTH_CODE_TTL: Duration = Duration::from_secs(60);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
+const TOTAL_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 const ALLOWED_CUSTOM_SCHEMES: &[&str] = &[
     "cursor://",
@@ -228,6 +233,7 @@ pub fn is_allowed_redirect_uri(uri: &str) -> bool {
     let trimmed = uri.trim();
     if trimmed.is_empty()
         || trimmed.contains('#')
+        || trimmed.contains('\\')
         || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return false;
@@ -235,17 +241,50 @@ pub fn is_allowed_redirect_uri(uri: &str) -> bool {
     let lower = trimmed.to_ascii_lowercase();
     if let Some(rest) = lower.strip_prefix("http://") {
         let authority = rest.split(['/', '?']).next().unwrap_or("");
-        let host_only = if authority.starts_with('[') {
-            authority
-                .find(']')
-                .map(|i| &authority[..=i])
-                .unwrap_or(authority)
+        if authority.is_empty() || authority.contains('@') {
+            return false;
+        }
+        let (host_only, port_opt) = if authority.starts_with('[') {
+            let Some(i) = authority.find(']') else {
+                return false;
+            };
+            let h = &authority[..=i];
+            let tail = &authority[i + 1..];
+            if tail.is_empty() {
+                (h, None)
+            } else if let Some(p) = tail.strip_prefix(':') {
+                (h, Some(p))
+            } else {
+                return false;
+            }
+        } else if let Some((h, p)) = authority.split_once(':') {
+            if p.contains(':') {
+                return false;
+            }
+            (h, Some(p))
         } else {
-            authority.split(':').next().unwrap_or(authority)
+            (authority, None)
         };
+        if let Some(p_str) = port_opt {
+            if p_str.parse::<u16>().map_or(true, |p| p == 0) {
+                return false;
+            }
+        }
         return matches!(host_only, "127.0.0.1" | "localhost" | "[::1]");
     }
     ALLOWED_CUSTOM_SCHEMES.iter().any(|s| lower.starts_with(s))
+}
+
+fn is_valid_pkce_challenge(s: &str) -> bool {
+    (43..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn is_valid_pkce_verifier(s: &str) -> bool {
+    (43..=128).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~'))
 }
 
 fn is_valid_loopback_origin(origin: &str, bound_port: u16) -> bool {
@@ -318,6 +357,8 @@ pub struct McpStatus {
     pub config: McpConfig,
     pub has_token: bool,
     pub token_preview: String,
+    #[serde(default)]
+    pub oauth_pairing_code: Option<String>,
     pub request_count: u64,
     pub last_error: Option<String>,
 }
@@ -407,6 +448,10 @@ struct McpInner {
     connections: ConnectionManager,
     running: Mutex<Option<RunningServer>>,
     config_cache: RwLock<McpConfig>,
+    token_cache: RwLock<Option<String>>,
+    oauth_grants_lock: std::sync::Mutex<()>,
+    oauth_grants_cache: RwLock<Option<Vec<StoredOAuthGrant>>>,
+    oauth_pairing_code: RwLock<Option<String>>,
     last_error: RwLock<Option<String>>,
     audit_logs: Mutex<VecDeque<McpAuditEntry>>,
     oauth_clients: Mutex<HashMap<String, OAuthClient>>,
@@ -451,16 +496,46 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn generate_pairing_code() -> String {
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let bytes = Uuid::new_v4().into_bytes();
+    bytes[..8]
+        .iter()
+        .map(|b| ALPHABET[(*b as usize) % ALPHABET.len()] as char)
+        .collect()
+}
+
 fn is_valid_loopback_host(host_header: &str) -> bool {
     let trimmed = host_header.trim().to_ascii_lowercase();
-    let host_only = if trimmed.starts_with('[') {
-        trimmed
-            .find(']')
-            .map(|i| &trimmed[..=i])
-            .unwrap_or(&trimmed)
+    if trimmed.is_empty() || trimmed.contains('@') || trimmed.contains('/') || trimmed.contains('\\') {
+        return false;
+    }
+    let (host_only, port_opt) = if trimmed.starts_with('[') {
+        let Some(i) = trimmed.find(']') else {
+            return false;
+        };
+        let h = &trimmed[..=i];
+        let tail = &trimmed[i + 1..];
+        if tail.is_empty() {
+            (h, None)
+        } else if let Some(p) = tail.strip_prefix(':') {
+            (h, Some(p))
+        } else {
+            return false;
+        }
+    } else if let Some((h, p)) = trimmed.split_once(':') {
+        if p.contains(':') {
+            return false;
+        }
+        (h, Some(p))
     } else {
-        trimmed.split(':').next().unwrap_or(&trimmed)
+        (trimmed.as_str(), None)
     };
+    if let Some(p_str) = port_opt {
+        if p_str.parse::<u16>().map_or(true, |p| p == 0) {
+            return false;
+        }
+    }
     matches!(host_only, "127.0.0.1" | "localhost" | "[::1]")
 }
 
@@ -495,6 +570,10 @@ impl McpServerManager {
                 connections,
                 running: Mutex::new(None),
                 config_cache: RwLock::new(initial_cfg),
+                token_cache: RwLock::new(None),
+                oauth_grants_lock: std::sync::Mutex::new(()),
+                oauth_grants_cache: RwLock::new(None),
+                oauth_pairing_code: RwLock::new(None),
                 last_error: RwLock::new(None),
                 audit_logs: Mutex::new(VecDeque::with_capacity(MAX_AUDIT_LOGS)),
                 oauth_clients: Mutex::new(HashMap::new()),
@@ -510,14 +589,28 @@ impl McpServerManager {
         load_config_from_storage(&self.inner.storage)
     }
 
+    pub async fn reload_config(&self) {
+        let latest = load_config_from_storage(&self.inner.storage);
+        *self.inner.config_cache.write().await = latest;
+    }
+
     pub fn ensure_token(&self) -> Result<String, AppError> {
         if self.inner.vault.status().is_locked {
             return Err(AppError::Crypto("Vault is locked".into()));
         }
-        let settings = self.inner.storage.get_all_settings()?;
-        if let Some(enc) = settings.get(SETTING_MCP_TOKEN_ENC) {
-            if let Ok(tok) = self.inner.vault.decrypt_secret(enc) {
+        if let Ok(guard) = self.inner.token_cache.try_read() {
+            if let Some(ref cached) = *guard {
+                if !cached.is_empty() {
+                    return Ok(cached.clone());
+                }
+            }
+        }
+        if let Some(enc) = self.inner.storage.get_setting(SETTING_MCP_TOKEN_ENC)? {
+            if let Ok(tok) = self.inner.vault.decrypt_secret(&enc) {
                 if !tok.is_empty() {
+                    if let Ok(mut guard) = self.inner.token_cache.try_write() {
+                        *guard = Some(tok.clone());
+                    }
                     return Ok(tok);
                 }
             }
@@ -525,6 +618,9 @@ impl McpServerManager {
         let token = generate_token();
         let enc = self.inner.vault.encrypt_secret(&token)?;
         self.inner.storage.set_setting(SETTING_MCP_TOKEN_ENC, &enc)?;
+        if let Ok(mut guard) = self.inner.token_cache.try_write() {
+            *guard = Some(token.clone());
+        }
         Ok(token)
     }
 
@@ -535,21 +631,36 @@ impl McpServerManager {
         let token = generate_token();
         let enc = self.inner.vault.encrypt_secret(&token)?;
         self.inner.storage.set_setting(SETTING_MCP_TOKEN_ENC, &enc)?;
+        if let Ok(mut guard) = self.inner.token_cache.try_write() {
+            *guard = Some(token.clone());
+        }
         Ok(token)
     }
 
-    fn load_oauth_grants(&self) -> Result<Vec<StoredOAuthGrant>, AppError> {
+    fn load_oauth_grants_uncached(&self) -> Result<Vec<StoredOAuthGrant>, AppError> {
         if self.inner.vault.status().is_locked {
             return Err(AppError::Crypto("Vault is locked".into()));
         }
-        let settings = self.inner.storage.get_all_settings()?;
-        let Some(enc) = settings.get(SETTING_MCP_OAUTH_GRANTS_ENC) else {
+        let Some(enc) = self.inner.storage.get_setting(SETTING_MCP_OAUTH_GRANTS_ENC)? else {
             return Ok(Vec::new());
         };
-        let mut raw = self.inner.vault.decrypt_secret(enc)?;
+        let mut raw = self.inner.vault.decrypt_secret(&enc)?;
         let parsed = serde_json::from_str::<Vec<StoredOAuthGrant>>(&raw).unwrap_or_default();
         raw.zeroize();
         Ok(parsed)
+    }
+
+    fn load_oauth_grants(&self) -> Result<Vec<StoredOAuthGrant>, AppError> {
+        if let Ok(guard) = self.inner.oauth_grants_cache.try_read() {
+            if let Some(ref cached) = *guard {
+                return Ok(cached.clone());
+            }
+        }
+        let loaded = self.load_oauth_grants_uncached()?;
+        if let Ok(mut guard) = self.inner.oauth_grants_cache.try_write() {
+            *guard = Some(loaded.clone());
+        }
+        Ok(loaded)
     }
 
     fn save_oauth_grants(&self, grants: &[StoredOAuthGrant]) -> Result<(), AppError> {
@@ -563,6 +674,9 @@ impl McpServerManager {
         self.inner
             .storage
             .set_setting(SETTING_MCP_OAUTH_GRANTS_ENC, &enc)?;
+        if let Ok(mut guard) = self.inner.oauth_grants_cache.try_write() {
+            *guard = Some(grants.to_vec());
+        }
         Ok(())
     }
 
@@ -582,7 +696,12 @@ impl McpServerManager {
     }
 
     pub fn revoke_oauth_grant(&self, id: &str) -> Result<bool, AppError> {
-        let mut grants = self.load_oauth_grants()?;
+        let _guard = self
+            .inner
+            .oauth_grants_lock
+            .lock()
+            .map_err(|_| AppError::Storage("OAuth grants lock poisoned".into()))?;
+        let mut grants = self.load_oauth_grants_uncached()?;
         let before = grants.len();
         grants.retain(|g| g.id != id);
         let removed = grants.len() != before;
@@ -593,6 +712,11 @@ impl McpServerManager {
     }
 
     pub fn revoke_all_oauth_grants(&self) -> Result<(), AppError> {
+        let _guard = self
+            .inner
+            .oauth_grants_lock
+            .lock()
+            .map_err(|_| AppError::Storage("OAuth grants lock poisoned".into()))?;
         self.save_oauth_grants(&[])
     }
 
@@ -613,12 +737,18 @@ impl McpServerManager {
             }
             None => (false, String::new()),
         };
+        let oauth_pairing_code = if running {
+            self.inner.oauth_pairing_code.read().await.clone()
+        } else {
+            None
+        };
         McpStatus {
             running,
             endpoint_url: format!("http://127.0.0.1:{bound_port}/mcp"),
             config: cfg,
             has_token,
             token_preview,
+            oauth_pairing_code,
             request_count: self.inner.request_count.load(Ordering::Relaxed),
             last_error: self.inner.last_error.read().await.clone(),
         }
@@ -628,9 +758,17 @@ impl McpServerManager {
         if self.inner.vault.status().is_locked {
             return None;
         }
-        let settings = self.inner.storage.get_all_settings().ok()?;
-        let enc = settings.get(SETTING_MCP_TOKEN_ENC)?;
-        self.inner.vault.decrypt_secret(enc).ok()
+        if let Ok(guard) = self.inner.token_cache.try_read() {
+            if let Some(ref cached) = *guard {
+                return Some(cached.clone());
+            }
+        }
+        let enc = self.inner.storage.get_setting(SETTING_MCP_TOKEN_ENC).ok()??;
+        let tok = self.inner.vault.decrypt_secret(&enc).ok()?;
+        if let Ok(mut guard) = self.inner.token_cache.try_write() {
+            *guard = Some(tok.clone());
+        }
+        Some(tok)
     }
 
     pub async fn update_config(&self, next: McpConfig) -> Result<McpStatus, AppError> {
@@ -675,8 +813,10 @@ impl McpServerManager {
             .port();
 
         *self.inner.last_error.write().await = None;
+        *self.inner.oauth_pairing_code.write().await = Some(generate_pairing_code());
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let mgr = self.clone();
+        let conn_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
 
         let join_handle = tokio::spawn(async move {
             loop {
@@ -689,8 +829,13 @@ impl McpServerManager {
                     accept_res = listener.accept() => {
                         match accept_res {
                             Ok((stream, _addr)) => {
+                                let Ok(permit) = conn_sem.clone().try_acquire_owned() else {
+                                    drop(stream);
+                                    continue;
+                                };
                                 let conn_mgr = mgr.clone();
                                 tokio::spawn(async move {
+                                    let _permit = permit;
                                     let _ = handle_http_connection(conn_mgr, bound_port, stream).await;
                                 });
                             }
@@ -715,6 +860,7 @@ impl McpServerManager {
 
     pub async fn stop(&self) {
         let srv = self.inner.running.lock().await.take();
+        *self.inner.oauth_pairing_code.write().await = None;
         if let Some(s) = srv {
             let _ = s.shutdown_tx.send(true);
             let _ = tokio::time::timeout(Duration::from_secs(2), s.join_handle).await;
@@ -739,7 +885,7 @@ impl McpServerManager {
         guard.push_front(entry);
     }
 
-    fn verify_request_auth(&self, auth_header: Option<&str>) -> Option<AuthContext> {
+    async fn verify_request_auth(&self, auth_header: Option<&str>) -> Option<AuthContext> {
         if self.inner.vault.status().is_locked {
             return None;
         }
@@ -752,7 +898,7 @@ impl McpServerManager {
             return None;
         }
 
-        // 1. Static Bearer token
+        // 1. Static Bearer token (cached in memory after first decrypt)
         if let Some(mut expected) = self.ensure_token_if_unlocked() {
             let ok = constant_time_eq(presented.as_bytes(), expected.as_bytes());
             expected.zeroize();
@@ -764,8 +910,9 @@ impl McpServerManager {
             }
         }
 
-        // 2. OAuth 2.1 issued grants
-        let mut grants = self.load_oauth_grants().ok()?;
+        // 2. OAuth 2.1 issued grants (serialized read-modify-write prevents resurrecting revoked grants)
+        let _grants_guard = self.inner.oauth_grants_lock.lock().ok()?;
+        let mut grants = self.load_oauth_grants_uncached().ok()?;
         let mut matched_idx = None;
         for (i, g) in grants.iter().enumerate() {
             if constant_time_eq(presented.as_bytes(), g.token.as_bytes()) {
@@ -863,6 +1010,15 @@ impl HttpRequest {
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, &'static str)> {
+    let deadline = Instant::now() + TOTAL_REQUEST_TIMEOUT;
+    let rem_timeout = || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .map(|d| d.min(READ_TIMEOUT))
+            .ok_or((408, "Request Timeout"))
+    };
+
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 2048];
     let header_end = loop {
@@ -872,7 +1028,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, 
         if buf.len() >= MAX_HEADER_BYTES {
             return Err((431, "Header Too Large"));
         }
-        let n = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut tmp))
+        let n = tokio::time::timeout(rem_timeout()?, stream.read(&mut tmp))
             .await
             .map_err(|_| (408, "Request Timeout"))?
             .map_err(|_| (400, "Bad Request"))?;
@@ -913,10 +1069,10 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, 
                 if let Some(pos) = body.windows(2).position(|w| w == b"\r\n") {
                     break pos;
                 }
-                if body.len() > MAX_BODY_BYTES {
-                    return Err((413, "Payload Too Large"));
+                if body.len() > MAX_CHUNK_HEADER_BYTES {
+                    return Err((400, "Chunk Header Too Large"));
                 }
-                let n = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut tmp))
+                let n = tokio::time::timeout(rem_timeout()?, stream.read(&mut tmp))
                     .await
                     .map_err(|_| (408, "Request Timeout"))?
                     .map_err(|_| (400, "Bad Request"))?;
@@ -934,11 +1090,18 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, 
             if chunk_size == 0 {
                 break;
             }
-            if decoded.len() + chunk_size > MAX_BODY_BYTES {
+            let total_after = decoded
+                .len()
+                .checked_add(chunk_size)
+                .ok_or((413, "Payload Too Large"))?;
+            if total_after > MAX_BODY_BYTES {
                 return Err((413, "Payload Too Large"));
             }
-            while body.len() < chunk_size + 2 {
-                let n = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut tmp))
+            let needed = chunk_size
+                .checked_add(2)
+                .ok_or((413, "Payload Too Large"))?;
+            while body.len() < needed {
+                let n = tokio::time::timeout(rem_timeout()?, stream.read(&mut tmp))
                     .await
                     .map_err(|_| (408, "Request Timeout"))?
                     .map_err(|_| (400, "Bad Request"))?;
@@ -947,8 +1110,11 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, 
                 }
                 body.extend_from_slice(&tmp[..n]);
             }
+            if &body[chunk_size..needed] != b"\r\n" {
+                return Err((400, "Malformed Chunk Terminator"));
+            }
             decoded.extend_from_slice(&body[..chunk_size]);
-            body.drain(..chunk_size + 2);
+            body.drain(..needed);
         }
         body = decoded;
     } else if let Some((_, cl_raw)) = headers.iter().find(|(k, _)| k == "content-length") {
@@ -957,7 +1123,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, 
             return Err((413, "Payload Too Large"));
         }
         while body.len() < content_len {
-            let n = tokio::time::timeout(READ_TIMEOUT, stream.read(&mut tmp))
+            let n = tokio::time::timeout(rem_timeout()?, stream.read(&mut tmp))
                 .await
                 .map_err(|_| (408, "Request Timeout"))?
                 .map_err(|_| (400, "Bad Request"))?;
@@ -1016,7 +1182,7 @@ fn render_consent_html(consent_id: &str, csrf_token: &str, client_name: &str, re
         "Grant read-only access to this client (recommended)."
     };
     format!(
-        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DbCat MCP Authorization</title><style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif}}.card{{width:100%;max-width:440px;background:#111827;border:1px solid #334155;border-radius:14px;padding:28px;box-shadow:0 20px 50px rgba(0,0,0,.45)}}h1{{margin:0 0 6px;font-size:19px}}p{{margin:0 0 18px;font-size:13px;color:#94a3b8;line-height:1.5}}.box{{background:#0b1120;border:1px solid #1e293b;border-radius:8px;padding:12px 14px;margin-bottom:16px;font-size:12px}}.label{{color:#64748b;font-size:11px;margin-bottom:2px}}.mono{{font-family:ui-monospace,Consolas,monospace;word-break:break-all}}.opt{{display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:20px;color:#cbd5e1}}.row{{display:flex;gap:10px;justify-content:flex-end}}button{{cursor:pointer;border:none;border-radius:8px;padding:9px 18px;font-size:13px;font-weight:600}}.deny{{background:#1e293b;color:#cbd5e1}}.allow{{background:#38bdf8;color:#0b1220}}</style></head><body><div class="card"><h1>Authorize MCP Client</h1><p>An external AI client is requesting access to your local DbCat database workbench. No database passwords will ever be shared.</p><div class="box"><div class="label">Client Name</div><div style="font-weight:600;margin-bottom:10px">{safe_client}</div><div class="label">Callback URI</div><div class="mono">{safe_redirect}</div></div><form method="POST" action="/oauth/authorize"><input type="hidden" name="consent_id" value="{consent_id}"><input type="hidden" name="csrf_token" value="{csrf_token}"><label class="opt"><input type="checkbox" name="read_only" value="1" {ro_checked}><span>{ro_note}</span></label><div class="row"><button class="deny" type="submit" name="decision" value="deny">Deny</button><button class="allow" type="submit" name="decision" value="approve">Allow Access</button></div></form></div></body></html>"#
+        r#"<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>DbCat MCP Authorization</title><style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#0b1120;color:#e2e8f0;font-family:system-ui,-apple-system,sans-serif}}.card{{width:100%;max-width:440px;background:#111827;border:1px solid #334155;border-radius:14px;padding:28px;box-shadow:0 20px 50px rgba(0,0,0,.45)}}h1{{margin:0 0 6px;font-size:19px}}p{{margin:0 0 18px;font-size:13px;color:#94a3b8;line-height:1.5}}.box{{background:#0b1120;border:1px solid #1e293b;border-radius:8px;padding:12px 14px;margin-bottom:16px;font-size:12px}}.label{{color:#64748b;font-size:11px;margin-bottom:2px}}.mono{{font-family:ui-monospace,Consolas,monospace;word-break:break-all}}.inp{{width:100%;box-sizing:border-box;background:#0b1120;border:1px solid #334155;border-radius:8px;padding:8px 10px;color:#e2e8f0;font-family:ui-monospace,Consolas,monospace;font-size:14px;letter-spacing:2px;margin-bottom:14px;text-transform:uppercase}}.opt{{display:flex;align-items:center;gap:8px;font-size:13px;margin-bottom:20px;color:#cbd5e1}}.row{{display:flex;gap:10px;justify-content:flex-end}}button{{cursor:pointer;border:none;border-radius:8px;padding:9px 18px;font-size:13px;font-weight:600}}.deny{{background:#1e293b;color:#cbd5e1}}.allow{{background:#38bdf8;color:#0b1220}}</style></head><body><div class="card"><h1>Authorize MCP Client</h1><p>An external AI client is requesting access to your local DbCat database workbench. No database passwords will ever be shared.</p><div class="box"><div class="label">Client Name</div><div style="font-weight:600;margin-bottom:10px">{safe_client}</div><div class="label">Callback URI</div><div class="mono">{safe_redirect}</div></div><form method="POST" action="/oauth/authorize"><input type="hidden" name="consent_id" value="{consent_id}"><input type="hidden" name="csrf_token" value="{csrf_token}"><div class="label" style="margin-bottom:6px">Pairing Code (from DbCat MCP settings)</div><input class="inp" type="text" name="pairing_code" autocomplete="off" placeholder="8-CHAR CODE" required><label class="opt"><input type="checkbox" name="read_only" value="1" {ro_checked}><span>{ro_note}</span></label><div class="row"><button class="deny" type="submit" name="decision" value="deny">Deny</button><button class="allow" type="submit" name="decision" value="approve">Allow Access</button></div></form></div></body></html>"#
     )
 }
 
@@ -1140,12 +1306,15 @@ async fn handle_oauth_authorize_get(
             render_error_html("PKCE code_challenge_method=S256 is required."),
         );
     }
-    let Some(code_challenge) = params.get("code_challenge").filter(|s| s.len() >= 32) else {
+    let Some(code_challenge) = params
+        .get("code_challenge")
+        .filter(|s| is_valid_pkce_challenge(s))
+    else {
         return (
             400,
             "Bad Request",
             html_sec,
-            render_error_html("Missing or invalid PKCE code_challenge."),
+            render_error_html("Missing or invalid PKCE code_challenge (RFC 7636: 43-128 base64url chars)."),
         );
     };
     let Some(redirect_uri) = params.get("redirect_uri").filter(|u| is_allowed_redirect_uri(u))
@@ -1158,24 +1327,33 @@ async fn handle_oauth_authorize_get(
         );
     };
 
-    let client_id = params.get("client_id").cloned().unwrap_or_default();
+    let Some(client_id) = params.get("client_id").filter(|s| !s.trim().is_empty()).cloned() else {
+        return (
+            400,
+            "Bad Request",
+            html_sec,
+            render_error_html("A registered client_id is required."),
+        );
+    };
     let client_name = {
         let clients = mgr.inner.oauth_clients.lock().await;
-        if let Some(c) = clients.get(&client_id) {
-            if !c.redirect_uris.iter().any(|u| u == redirect_uri) {
-                return (
-                    400,
-                    "Bad Request",
-                    html_sec,
-                    render_error_html("redirect_uri does not match registered client."),
-                );
-            }
-            c.client_name.clone()
-        } else if !client_id.is_empty() {
-            client_id.chars().take(60).collect()
-        } else {
-            "MCP Client".into()
+        let Some(c) = clients.get(&client_id) else {
+            return (
+                400,
+                "Bad Request",
+                html_sec,
+                render_error_html("Unknown or unregistered client_id."),
+            );
+        };
+        if !c.redirect_uris.iter().any(|u| u == redirect_uri) {
+            return (
+                400,
+                "Bad Request",
+                html_sec,
+                render_error_html("redirect_uri does not match registered client."),
+            );
         }
+        c.client_name.clone()
     };
 
     let consent_id = Uuid::new_v4().simple().to_string();
@@ -1271,6 +1449,28 @@ async fn handle_oauth_authorize_post(
         }
         let loc = append_query_params(&consent.redirect_uri, &q);
         return (302, "Found", vec![("Location".into(), loc)], String::new());
+    }
+
+    let provided_code = form
+        .get("pairing_code")
+        .map(|s| s.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let expected_code = mgr.inner.oauth_pairing_code.read().await.clone();
+    let Some(expected) = expected_code else {
+        return (
+            403,
+            "Forbidden",
+            vec![],
+            render_error_html("MCP server pairing code unavailable."),
+        );
+    };
+    if !constant_time_eq(provided_code.as_bytes(), expected.as_bytes()) {
+        return (
+            403,
+            "Forbidden",
+            vec![],
+            render_error_html("Invalid out-of-band pairing code. Check DbCat MCP settings."),
+        );
     }
 
     let server_ro = mgr.inner.config_cache.read().await.read_only;
@@ -1396,6 +1596,14 @@ async fn handle_oauth_token(
         );
     }
 
+    if !is_valid_pkce_verifier(verifier) {
+        return (
+            400,
+            "Bad Request",
+            json!({"error":"invalid_grant","error_description":"Invalid PKCE code_verifier format"}).to_string(),
+        );
+    }
+
     let computed = pkce_s256(verifier);
     if !constant_time_eq(computed.as_bytes(), auth_code.code_challenge.as_bytes()) {
         return (
@@ -1416,26 +1624,40 @@ async fn handle_oauth_token(
         last_used_at: None,
     };
 
-    let mut grants = match mgr.load_oauth_grants() {
-        Ok(g) => g,
-        Err(e) => {
+    {
+        let _grants_guard = mgr
+            .inner
+            .oauth_grants_lock
+            .lock()
+            .map_err(|_| AppError::Storage("OAuth grants lock poisoned".into()));
+        let Ok(_grants_guard) = _grants_guard else {
             return (
-                403,
-                "Forbidden",
-                json!({"error":"server_error","error_description":e.to_string()}).to_string(),
-            )
+                500,
+                "Internal Server Error",
+                json!({"error":"server_error","error_description":"OAuth grants lock poisoned"}).to_string(),
+            );
+        };
+        let mut grants = match mgr.load_oauth_grants_uncached() {
+            Ok(g) => g,
+            Err(e) => {
+                return (
+                    403,
+                    "Forbidden",
+                    json!({"error":"server_error","error_description":e.to_string()}).to_string(),
+                )
+            }
+        };
+        while grants.len() >= 64 {
+            grants.remove(0);
         }
-    };
-    while grants.len() >= 64 {
-        grants.remove(0);
-    }
-    grants.push(grant);
-    if let Err(e) = mgr.save_oauth_grants(&grants) {
-        return (
-            500,
-            "Internal Server Error",
-            json!({"error":"server_error","error_description":e.to_string()}).to_string(),
-        );
+        grants.push(grant);
+        if let Err(e) = mgr.save_oauth_grants(&grants) {
+            return (
+                500,
+                "Internal Server Error",
+                json!({"error":"server_error","error_description":e.to_string()}).to_string(),
+            );
+        }
     }
 
     let scope = if auth_code.read_only {
@@ -1473,21 +1695,32 @@ async fn handle_http_connection(mgr: McpServerManager, bound_port: u16, mut stre
         }
     };
 
-    // Strict loopback Host validation (DNS rebinding defense on ALL endpoints).
-    if let Some(host) = req.header("host") {
-        if !is_valid_loopback_host(host) {
-            let body = json!({ "error": "Invalid Host header" }).to_string();
-            write_http_response(
-                &mut stream,
-                403,
-                "Forbidden",
-                Some("application/json"),
-                &[],
-                body.as_bytes(),
-            )
-            .await;
-            return;
-        }
+    // Strict required loopback Host validation (DNS rebinding defense on ALL endpoints).
+    let Some(host) = req.header("host") else {
+        let body = json!({ "error": "Missing Host header" }).to_string();
+        write_http_response(
+            &mut stream,
+            400,
+            "Bad Request",
+            Some("application/json"),
+            &[],
+            body.as_bytes(),
+        )
+        .await;
+        return;
+    };
+    if !is_valid_loopback_host(host) {
+        let body = json!({ "error": "Invalid Host header" }).to_string();
+        write_http_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            Some("application/json"),
+            &[],
+            body.as_bytes(),
+        )
+        .await;
+        return;
     }
 
     let base_url = format!("http://127.0.0.1:{bound_port}");
@@ -1656,7 +1889,7 @@ async fn handle_http_connection(mgr: McpServerManager, bound_port: u16, mut stre
         return;
     }
 
-    let Some(auth_ctx) = mgr.verify_request_auth(req.header("authorization")) else {
+    let Some(auth_ctx) = mgr.verify_request_auth(req.header("authorization")).await else {
         let www_auth = format!(
             r#"Bearer realm="dbcat-mcp", resource_metadata="{base_url}/.well-known/oauth-protected-resource""#
         );
@@ -2289,12 +2522,15 @@ async fn dispatch_tool(
             let max_rows = requested_rows.clamp(1, cfg.max_rows.clamp(1, 2000));
 
             let conn = mgr.ensure_connection(conn_id).await?;
-            let hash_comments = matches!(conn.db_type, DbType::Mysql | DbType::Mariadb);
-            let stmts = split_sql_statements_with_options(sql, hash_comments);
+            let lex_opts = SqlLexOptions::for_db_type(conn.db_type);
+            let mut stmts = split_sql_statements_with_lex(sql, lex_opts);
+            if conn.db_type == DbType::Mssql {
+                stmts = mssql::split_tsql_batches(&stmts);
+            }
             if stmts.is_empty() {
                 return Err(AppError::InvalidInput("SQL is empty".into()));
             }
-            let destructive = analyze_destructive_statements(&stmts);
+            let destructive = analyze_destructive_statements_with_opts(&stmts, lex_opts);
             if !destructive.is_empty() {
                 return Err(AppError::InvalidInput(format!(
                     "Destructive SQL blocked over MCP ({} statement(s))",
@@ -2697,6 +2933,9 @@ mod tests {
         assert!(!is_allowed_redirect_uri("https://evil.example/callback"));
         assert!(!is_allowed_redirect_uri("http://evil.example:8080/cb"));
         assert!(!is_allowed_redirect_uri("http://127.0.0.1:8080/cb#frag"));
+        assert!(!is_allowed_redirect_uri("http://127.0.0.1:80@evil.com/cb"));
+        assert!(!is_allowed_redirect_uri("http://127.0.0.1\\@evil.com/cb"));
+        assert!(!is_allowed_redirect_uri("http://127.0.0.1:0/cb"));
         assert!(!is_allowed_redirect_uri("javascript:alert(1)"));
     }
 
@@ -2836,8 +3075,10 @@ mod tests {
         let consent_id = extract_hidden_input(&get_resp, "consent_id");
         let csrf_token = extract_hidden_input(&get_resp, "csrf_token");
 
-        // 5. Bad Origin and bad CSRF must be rejected
-        let bad_form = format!("consent_id={consent_id}&csrf_token=wrong&decision=approve");
+        let pairing_code = mgr.status().await.oauth_pairing_code.unwrap();
+
+        // 5. Bad Origin, bad CSRF, and wrong pairing code must be rejected
+        let bad_form = format!("consent_id={consent_id}&csrf_token=wrong&pairing_code={pairing_code}&decision=approve");
         let bad_origin = format!(
             "POST /oauth/authorize HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_form}",
             bad_form.len()
@@ -2850,7 +3091,7 @@ mod tests {
         assert!(send_raw_http(port, &bad_csrf).await.starts_with("HTTP/1.1 403"));
 
         // 6. Approve consent -> 302 with code + state
-        let ok_form = format!("consent_id={consent_id}&csrf_token={csrf_token}&decision=approve&read_only=1");
+        let ok_form = format!("consent_id={consent_id}&csrf_token={csrf_token}&pairing_code={pairing_code}&decision=approve&read_only=1");
         let ok_post = format!(
             "POST /oauth/authorize HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: http://127.0.0.1:{port}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ok_form}",
             ok_form.len()
@@ -2889,7 +3130,7 @@ mod tests {
         let get_resp2 = send_raw_http(port, &auth_get).await;
         let cid2 = extract_hidden_input(&get_resp2, "consent_id");
         let csrf2 = extract_hidden_input(&get_resp2, "csrf_token");
-        let ok_form2 = format!("consent_id={cid2}&csrf_token={csrf2}&decision=approve&read_only=1");
+        let ok_form2 = format!("consent_id={cid2}&csrf_token={csrf2}&pairing_code={pairing_code}&decision=approve&read_only=1");
         let post_resp2 = send_raw_http(
             port,
             &format!(

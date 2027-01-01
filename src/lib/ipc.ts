@@ -769,9 +769,15 @@ export async function tableMaintenance(
   });
 }
 
-export async function analyzeSqlRisks(sql: string): Promise<DestructiveWarning[]> {
+export async function analyzeSqlRisks(
+  sql: string,
+  dbType?: string | null,
+): Promise<DestructiveWarning[]> {
   if (!isTauriRuntime()) return [];
-  return invoke<DestructiveWarning[]>("analyze_sql_risks", { sql });
+  return invoke<DestructiveWarning[]>("analyze_sql_risks", {
+    sql,
+    dbType: dbType ?? null,
+  });
 }
 
 export async function executeSql(params: {
@@ -1862,6 +1868,7 @@ export interface McpStatus {
   config: McpConfig;
   has_token: boolean;
   token_preview: string;
+  oauth_pairing_code?: string | null;
   request_count: number;
   last_error: string | null;
 }

@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -116,31 +116,44 @@ impl ServerCertVerifier for NoCertificateVerification {
 // Keep the pure-Rust `ring` provider intentionally to avoid `aws-lc-rs`/cmake/nasm build requirements.
 #[allow(deprecated)]
 fn build_proxy_tls_connector(accept_invalid_certs: bool) -> Result<TlsConnector, AppError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = if accept_invalid_certs {
-        ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| AppError::Driver(format!("TLS init failed: {e}")))?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(NoCertificateVerification(provider)))
-            .with_no_client_auth()
-    } else {
-        let mut root_store = RootCertStore::empty();
-        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .map_err(|e| AppError::Driver(format!("TLS init failed: {e}")))?
-            .with_root_certificates(root_store)
-            .with_no_client_auth()
-    };
-    Ok(TlsConnector::from(Arc::new(config)))
+    static VERIFIED: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
+    static INSECURE: OnceLock<Result<TlsConnector, String>> = OnceLock::new();
+    let slot = if accept_invalid_certs { &INSECURE } else { &VERIFIED };
+    let res = slot.get_or_init(|| {
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let config = if accept_invalid_certs {
+            ClientConfig::builder_with_provider(provider.clone())
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("TLS init failed: {e}"))?
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(NoCertificateVerification(provider)))
+                .with_no_client_auth()
+        } else {
+            let mut root_store = RootCertStore::empty();
+            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("TLS init failed: {e}"))?
+                .with_root_certificates(root_store)
+                .with_no_client_auth()
+        };
+        Ok(TlsConnector::from(Arc::new(config)))
+    });
+    res.clone().map_err(AppError::Driver)
+}
+
+fn strip_ipv6_brackets(host: &str) -> &str {
+    host.strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host)
 }
 
 fn format_host_port(host: &str, port: u16) -> String {
-    if host.contains(':') && !host.starts_with('[') {
-        format!("[{host}]:{port}")
+    let bare = strip_ipv6_brackets(host);
+    if bare.contains(':') {
+        format!("[{bare}]:{port}")
     } else {
-        format!("{host}:{port}")
+        format!("{bare}:{port}")
     }
 }
 
@@ -150,10 +163,11 @@ pub(crate) fn validate_proxy_host(host: &str, port: u16, label: &str) -> Result<
             "{label} host and port are required"
         )));
     }
-    if host
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_ascii_control())
-    {
+    if host.chars().any(|c| {
+        c.is_whitespace()
+            || c.is_ascii_control()
+            || matches!(c, '@' | '/' | '?' | '#' | '\\')
+    }) {
         return Err(AppError::InvalidInput(format!(
             "{label} host contains invalid characters"
         )));
@@ -196,7 +210,7 @@ pub async fn connect_via_proxy(
             }
             ProxyType::Https => {
                 let connector = build_proxy_tls_connector(proxy.accept_invalid_certs)?;
-                let server_name = ServerName::try_from(host.to_string())
+                let server_name = ServerName::try_from(strip_ipv6_brackets(host).to_string())
                     .map_err(|e| AppError::InvalidInput(format!("Invalid proxy TLS host: {e}")))?;
                 let tls = connector
                     .connect(server_name, tcp)
@@ -256,9 +270,10 @@ where
             ));
         }
         let mut cred = format!("{user}:{pw}");
-        let encoded = BASE64.encode(cred.as_bytes());
+        let mut encoded = BASE64.encode(cred.as_bytes());
         cred.zeroize();
         req.push_str(&format!("Proxy-Authorization: Basic {encoded}\r\n"));
+        encoded.zeroize();
     }
     req.push_str("\r\n");
 
@@ -376,7 +391,7 @@ async fn socks5_handshake(
                 .read_exact(&mut auth_reply)
                 .await
                 .map_err(|e| AppError::Driver(format!("SOCKS5 auth reply failed: {e}")))?;
-            if auth_reply[1] != 0x00 {
+            if auth_reply[0] != 0x01 || auth_reply[1] != 0x00 {
                 return Err(AppError::Driver("SOCKS5 authentication failed".into()));
             }
         }
@@ -394,7 +409,8 @@ async fn socks5_handshake(
 
     // RFC 1928 CONNECT request
     let mut req = vec![0x05, 0x01, 0x00];
-    if let Ok(ip) = target_host.parse::<IpAddr>() {
+    let bare_target = strip_ipv6_brackets(target_host);
+    if let Ok(ip) = bare_target.parse::<IpAddr>() {
         match ip {
             IpAddr::V4(v4) => {
                 req.push(0x01);
@@ -406,12 +422,12 @@ async fn socks5_handshake(
             }
         }
     } else {
-        if target_host.len() > 255 {
+        if bare_target.len() > 255 {
             return Err(AppError::InvalidInput("Target hostname too long".into()));
         }
         req.push(0x03);
-        req.push(target_host.len() as u8);
-        req.extend_from_slice(target_host.as_bytes());
+        req.push(bare_target.len() as u8);
+        req.extend_from_slice(bare_target.as_bytes());
     }
     req.extend_from_slice(&target_port.to_be_bytes());
     stream

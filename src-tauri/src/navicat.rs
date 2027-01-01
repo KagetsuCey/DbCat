@@ -160,11 +160,23 @@ fn map_conn_type(raw: &str) -> (Option<String>, bool, u16) {
 }
 
 const MAX_NCX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_GROUP_DEPTH: usize = 32;
+const MAX_NCX_CONNECTIONS: usize = 2000;
+
+fn sanitize_imported_path(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && !s.contains('\0') && !s.chars().any(|c| c.is_ascii_control()))
+}
 
 /// Parses a Navicat `.ncx` XML connection export file strictly inside Rust.
 pub fn parse_ncx_file(path: &Path) -> Result<Vec<ParsedNcxConnection>, AppError> {
     let meta = fs::metadata(path)
         .map_err(|e| AppError::InvalidInput(format!("Failed to inspect .ncx file: {e}")))?;
+    if !meta.is_file() {
+        return Err(AppError::InvalidInput(
+            "Navicat .ncx path must be a regular file".into(),
+        ));
+    }
     if meta.len() > MAX_NCX_FILE_BYTES {
         return Err(AppError::InvalidInput(
             "Navicat .ncx file exceeds maximum allowed size (16 MB)".into(),
@@ -271,9 +283,12 @@ pub fn parse_ncx_str(xml: &str) -> Result<Vec<ParsedNcxConnection>, AppError> {
             if !db_file_name.is_empty() {
                 host = db_file_name;
             }
+            host = sanitize_imported_path(Some(host)).unwrap_or_default();
             port = Some(0);
             username.clear();
         }
+        ca_cert_path = sanitize_imported_path(ca_cert_path);
+        ssh_key_path = sanitize_imported_path(ssh_key_path);
         let has_password = !raw_pw.is_empty();
         let (password, password_decrypted) = if has_password {
             match try_decrypt_navicat(&raw_pw, prefer_v12) {
@@ -351,6 +366,11 @@ pub fn parse_ncx_str(xml: &str) -> Result<Vec<ParsedNcxConnection>, AppError> {
                         }
                     }
                 } else if tag.eq_ignore_ascii_case("Group") || tag.eq_ignore_ascii_case("Folder") {
+                    if group_stack.len() >= MAX_GROUP_DEPTH {
+                        return Err(AppError::InvalidInput(
+                            "Navicat .ncx group nesting exceeds maximum depth (32)".into(),
+                        ));
+                    }
                     let mut gname = String::new();
                     for attr in e.attributes().flatten() {
                         let k = attr.key.as_ref();
@@ -362,6 +382,11 @@ pub fn parse_ncx_str(xml: &str) -> Result<Vec<ParsedNcxConnection>, AppError> {
                     }
                     group_stack.push(gname);
                 } else if tag.eq_ignore_ascii_case("Connection") {
+                    if out.len() >= MAX_NCX_CONNECTIONS {
+                        return Err(AppError::InvalidInput(
+                            "Navicat .ncx exceeds maximum allowed connections (2000)".into(),
+                        ));
+                    }
                     let joined: Vec<&str> = group_stack
                         .iter()
                         .map(String::as_str)
@@ -379,6 +404,11 @@ pub fn parse_ncx_str(xml: &str) -> Result<Vec<ParsedNcxConnection>, AppError> {
             Ok(Event::Empty(ref e)) => {
                 let tag = e.name().as_ref().to_string();
                 if tag.eq_ignore_ascii_case("Connection") {
+                    if out.len() >= MAX_NCX_CONNECTIONS {
+                        return Err(AppError::InvalidInput(
+                            "Navicat .ncx exceeds maximum allowed connections (2000)".into(),
+                        ));
+                    }
                     let joined: Vec<&str> = group_stack
                         .iter()
                         .map(String::as_str)

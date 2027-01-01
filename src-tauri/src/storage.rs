@@ -11,9 +11,10 @@ use crate::error::AppError;
 const SCHEMA_VERSION: i64 = 2;
 const MAX_SETTING_KEY_LEN: usize = 128;
 const MAX_SETTING_VALUE_LEN: usize = 65_536;
-const MAX_SESSION_VALUE_LEN: usize = 524_288;
+const MAX_SESSION_VALUE_LEN: usize = 768_000;
 const MAX_GROUP_NAME_LEN: usize = 128;
 const MAX_HISTORY_LIMIT: usize = 500;
+const MAX_QUERY_HISTORY_ROWS: i64 = 5_000;
 const MAX_SNIPPET_TITLE_LEN: usize = 200;
 const MAX_SNIPPET_DESC_LEN: usize = 1_000;
 const MAX_SNIPPET_TAGS_LEN: usize = 500;
@@ -188,6 +189,7 @@ impl LocalStorage {
         let conn = Connection::open(db_path)?;
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             PRAGMA busy_timeout = 5000;
              PRAGMA foreign_keys = ON;",
         )?;
 
@@ -220,6 +222,14 @@ impl LocalStorage {
         } else {
             None
         };
+
+        if let Some(ver) = current_version {
+            if ver > SCHEMA_VERSION {
+                return Err(AppError::Storage(format!(
+                    "Database schema version {ver} is newer than supported version {SCHEMA_VERSION}. Please upgrade DbCat."
+                )));
+            }
+        }
 
         // Pre-release policy: discard outdated dev schemas cleanly and recreate from scratch.
         if current_version != Some(SCHEMA_VERSION) {
@@ -315,11 +325,32 @@ impl LocalStorage {
                  duration_ms INTEGER NOT NULL DEFAULT 0,
                  executed_at TEXT NOT NULL,
                  FOREIGN KEY(profile_id) REFERENCES task_profiles(id) ON DELETE CASCADE
-             );",
+             );
+             CREATE INDEX IF NOT EXISTS idx_query_history_conn_time
+                 ON query_history(connection_id, executed_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_query_history_time
+                 ON query_history(executed_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_task_runs_profile_time
+                 ON task_runs(profile_id, executed_at DESC);",
         )?;
 
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let val = conn
+            .query_row(
+                "SELECT value FROM app_settings WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
     }
 
     pub fn get_all_settings(&self) -> Result<HashMap<String, String>, AppError> {
@@ -752,6 +783,15 @@ impl LocalStorage {
                 now
             ],
         )?;
+        let _ = conn.execute(
+            "DELETE FROM query_history
+             WHERE id NOT IN (
+                 SELECT id FROM query_history
+                 ORDER BY executed_at DESC, rowid DESC
+                 LIMIT ?1
+             )",
+            params![MAX_QUERY_HISTORY_ROWS],
+        );
         Ok(())
     }
 

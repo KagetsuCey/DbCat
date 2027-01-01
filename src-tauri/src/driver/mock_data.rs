@@ -1089,6 +1089,8 @@ mod tests {
             backend: DriverBackend::Sqlite(handle.clone()),
             read_only: false,
             db_type: DbType::Sqlite,
+            config: Arc::new(cfg.clone()),
+            local_port: None,
             tunnel: None,
         };
         sqlite::execute_statements(
@@ -1155,6 +1157,8 @@ mod tests {
             backend: DriverBackend::Sqlite(handle.clone()),
             read_only: true,
             db_type: DbType::Sqlite,
+            config: Arc::new(cfg),
+            local_port: None,
             tunnel: None,
         };
         assert!(generate_mock_data(
@@ -1209,6 +1213,8 @@ mod tests {
             backend: DriverBackend::Postgres(handle.clone()),
             read_only: false,
             db_type: DbType::Postgres,
+            config: Arc::new(cfg),
+            local_port: None,
             tunnel: None,
         };
 

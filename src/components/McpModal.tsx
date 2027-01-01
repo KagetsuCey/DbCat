@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { useI18n } from "@/i18n";
+import { copyTextSafe } from "@/lib/format";
 import {
   type McpAuditEntry,
   type McpConfig,
@@ -43,11 +44,14 @@ const MCP_TOOLS = [
   "list_schemas",
   "list_objects",
   "get_table_schema",
+  "list_table_indexes",
+  "get_object_definition",
   "execute_sql",
   "explain_sql",
   "compare_schemas",
   "get_er_diagram",
   "redis_inspect",
+  "mongo_inspect",
 ];
 
 export function McpModal() {
@@ -161,7 +165,8 @@ export function McpModal() {
   if (!open) return null;
 
   const copyText = async (key: string, text: string) => {
-    await navigator.clipboard.writeText(text);
+    const ok = await copyTextSafe(text);
+    if (!ok) return;
     setCopiedKey(key);
     window.setTimeout(() => setCopiedKey((prev) => (prev === key ? null : prev)), 1600);
   };
@@ -340,6 +345,47 @@ export function McpModal() {
               {copiedKey === "url" ? t("mcp.copied") : t("mcp.copyUrl")}
             </button>
           </div>
+
+          {/* Out-of-band OAuth Pairing Code (shown while running) */}
+          {status?.running && status.oauth_pairing_code && (
+            <div
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3.5 py-2"
+              style={{
+                borderColor: "var(--accent)",
+                backgroundColor: "var(--accent-soft)",
+              }}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-semibold" style={{ color: "var(--accent)" }}>
+                  {t("mcp.pairingCodeLabel")}:
+                </span>
+                <span className="rounded px-2 py-0.5 font-mono text-sm font-bold tracking-[0.2em] select-text">
+                  {status.oauth_pairing_code}
+                </span>
+                <span className="text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                  · {t("mcp.pairingCodeHint")}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  void copyText("pairing", status.oauth_pairing_code!);
+                }}
+                className="flex cursor-pointer items-center gap-1 rounded border px-2 py-1 text-[11px]"
+                style={{
+                  borderColor: "var(--border-strong)",
+                  backgroundColor: "var(--bg-surface)",
+                }}
+              >
+                {copiedKey === "pairing" ? (
+                  <Check className="h-3 w-3 text-emerald-400" />
+                ) : (
+                  <Copy className="h-3 w-3" />
+                )}
+                {copiedKey === "pairing" ? t("mcp.copied") : t("mcp.copyToken")}
+              </button>
+            </div>
+          )}
 
           {/* Token bar */}
           <div className="space-y-1.5">

@@ -52,6 +52,7 @@ pub fn run() {
     paths
         .ensure_dirs()
         .expect("Failed to create portable data directories");
+    crate::driver::tunnel::init_known_hosts_path(paths.root.join("ssh_known_hosts.json"));
 
     let log_guard = init_logging(&paths);
     tracing::info!(

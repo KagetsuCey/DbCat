@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { copyTextSafe } from "@/lib/format";
 import {
   AlertTriangle,
   ArrowLeftRight,
@@ -183,12 +184,20 @@ export function DataDiffTab({ tab }: { tab: DataDiffTabState }) {
   );
 
   // Auto-populate source defaults & objects
+  const attemptedDbLoads = useRef<Set<string>>(new Set());
+  const attemptedSchemaLoads = useRef<Set<string>>(new Set());
+  const attemptedObjLoads = useRef<Set<string>>(new Set());
   useEffect(() => {
     if (!srcConnId) return;
     const c = sqlConnections.find((x) => x.id === srcConnId);
     if (!c) return;
     const isPg = c.db_type === "postgres";
-    if (connectedIds[srcConnId] && (databasesByConn[srcConnId]?.length ?? 0) === 0) {
+    if (
+      connectedIds[srcConnId] &&
+      databasesByConn[srcConnId] === undefined &&
+      !attemptedDbLoads.current.has(srcConnId)
+    ) {
+      attemptedDbLoads.current.add(srcConnId);
       void loadDatabases(srcConnId);
     }
     if (!srcDb) {
@@ -200,12 +209,16 @@ export function DataDiffTab({ tab }: { tab: DataDiffTabState }) {
     }
     if (isPg && srcDb && connectedIds[srcConnId]) {
       const sKey = dbCacheKey(srcConnId, srcDb);
-      if ((schemasByDb[sKey]?.length ?? 0) === 0) void loadSchemas(srcConnId, srcDb);
+      if (schemasByDb[sKey] === undefined && !attemptedSchemaLoads.current.has(sKey)) {
+        attemptedSchemaLoads.current.add(sKey);
+        void loadSchemas(srcConnId, srcDb);
+      }
       if (!srcSchema) setSrcSchema("public");
     }
     if (srcDb && connectedIds[srcConnId]) {
       const oKey = dbCacheKey(srcConnId, srcDb, isPg ? srcSchema || "public" : undefined);
-      if (!objectsByDb[oKey]) {
+      if (!objectsByDb[oKey] && !attemptedObjLoads.current.has(oKey)) {
+        attemptedObjLoads.current.add(oKey);
         void loadDatabaseObjects(srcConnId, srcDb, isPg ? srcSchema || "public" : undefined);
       }
     }
@@ -218,7 +231,12 @@ export function DataDiffTab({ tab }: { tab: DataDiffTabState }) {
     const c = sqlConnections.find((x) => x.id === tgtConnId);
     if (!c) return;
     const isPg = c.db_type === "postgres";
-    if (connectedIds[tgtConnId] && (databasesByConn[tgtConnId]?.length ?? 0) === 0) {
+    if (
+      connectedIds[tgtConnId] &&
+      databasesByConn[tgtConnId] === undefined &&
+      !attemptedDbLoads.current.has(tgtConnId)
+    ) {
+      attemptedDbLoads.current.add(tgtConnId);
       void loadDatabases(tgtConnId);
     }
     if (!tgtDb) {
@@ -230,12 +248,16 @@ export function DataDiffTab({ tab }: { tab: DataDiffTabState }) {
     }
     if (isPg && tgtDb && connectedIds[tgtConnId]) {
       const sKey = dbCacheKey(tgtConnId, tgtDb);
-      if ((schemasByDb[sKey]?.length ?? 0) === 0) void loadSchemas(tgtConnId, tgtDb);
+      if (schemasByDb[sKey] === undefined && !attemptedSchemaLoads.current.has(sKey)) {
+        attemptedSchemaLoads.current.add(sKey);
+        void loadSchemas(tgtConnId, tgtDb);
+      }
       if (!tgtSchema) setTgtSchema("public");
     }
     if (tgtDb && connectedIds[tgtConnId]) {
       const oKey = dbCacheKey(tgtConnId, tgtDb, isPg ? tgtSchema || "public" : undefined);
-      if (!objectsByDb[oKey]) {
+      if (!objectsByDb[oKey] && !attemptedObjLoads.current.has(oKey)) {
+        attemptedObjLoads.current.add(oKey);
         void loadDatabaseObjects(tgtConnId, tgtDb, isPg ? tgtSchema || "public" : undefined);
       }
     }
@@ -454,7 +476,7 @@ export function DataDiffTab({ tab }: { tab: DataDiffTabState }) {
     try {
       const fullSql = await resolveFullSyncSql();
       if (!fullSql) return;
-      await navigator.clipboard.writeText(fullSql);
+      await copyTextSafe(fullSql);
       setCopied(true);
       pushToast("info", t("toast.copied", { text: `${selectedMutations.length} SQL` }), 2000);
       window.setTimeout(() => setCopied(false), 1600);

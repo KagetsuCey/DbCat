@@ -980,7 +980,17 @@ pub async fn apply_migration_statements(
         ));
     }
 
-    let warnings = analyze_destructive_statements(&clean);
+    let lex_opts = crate::driver::sql_split::SqlLexOptions::for_db_type(target_conn.db_type);
+    let mut split_stmts = Vec::with_capacity(clean.len());
+    for entry in &clean {
+        split_stmts.extend(crate::driver::sql_split::split_sql_statements_with_lex(
+            entry, lex_opts,
+        ));
+    }
+    let warnings = crate::driver::sql_split::analyze_destructive_statements_with_opts(
+        &split_stmts,
+        lex_opts,
+    );
     if !warnings.is_empty() && !confirm_destructive {
         return Err(AppError::InvalidInput(format!(
             "DESTRUCTIVE_SCHEMA_DIFF:{}",
@@ -1252,6 +1262,8 @@ mod tests {
             backend: DriverBackend::Postgres(handle.clone()),
             read_only: false,
             db_type: DbType::Postgres,
+            config: std::sync::Arc::new(cfg),
+            local_port: None,
             tunnel: None,
         };
         let suffix = uuid::Uuid::new_v4().simple().to_string();

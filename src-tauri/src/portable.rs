@@ -82,6 +82,18 @@ impl PortablePaths {
     }
 
     pub fn clear_tmp_dir(&self) -> Result<(), AppError> {
+        if self.root.parent().is_none() || self.root.components().count() < 2 {
+            return Err(AppError::InvalidInput(
+                "Refusing to clear tmp directory under a filesystem root".into(),
+            ));
+        }
+        if self.tmp_dir.parent() != Some(self.root.as_path())
+            || self.tmp_dir.file_name().and_then(|n| n.to_str()) != Some("tmp")
+        {
+            return Err(AppError::InvalidInput(
+                "Invalid portable tmp directory layout".into(),
+            ));
+        }
         if !self.tmp_dir.exists() {
             return Ok(());
         }

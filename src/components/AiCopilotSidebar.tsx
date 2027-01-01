@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { useI18n } from "@/i18n";
+import { copyTextSafe } from "@/lib/format";
 import {
   type AiChatMessage,
   type AiTaskKind,
@@ -226,7 +227,8 @@ export function AiCopilotSidebar() {
   };
 
   const handleCopy = async (id: string, text: string) => {
-    await navigator.clipboard.writeText(text);
+    const ok = await copyTextSafe(text);
+    if (!ok) return;
     setCopiedId(id);
     window.setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1500);
   };

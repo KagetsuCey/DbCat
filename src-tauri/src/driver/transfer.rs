@@ -1806,6 +1806,7 @@ where
 pub struct StreamingSqlSplitter {
     delimiter: String,
     hash_comments: bool,
+    backslash_escapes: bool,
     buf: String,
     has_code: bool,
     in_single: bool,
@@ -1831,6 +1832,7 @@ impl StreamingSqlSplitter {
         Self {
             delimiter: ";".into(),
             hash_comments,
+            backslash_escapes: hash_comments,
             buf: String::new(),
             has_code: false,
             in_single: false,
@@ -1919,13 +1921,15 @@ impl StreamingSqlSplitter {
             if self.in_single || self.in_double {
                 let quote = if self.in_single { b'\'' } else { b'"' };
                 self.push_utf8_char(line, &mut i);
-                if self.prev_escape {
-                    self.prev_escape = false;
-                    continue;
-                }
-                if b == b'\\' {
-                    self.prev_escape = true;
-                    continue;
+                if self.backslash_escapes {
+                    if self.prev_escape {
+                        self.prev_escape = false;
+                        continue;
+                    }
+                    if b == b'\\' {
+                        self.prev_escape = true;
+                        continue;
+                    }
                 }
                 if b == quote {
                     if bytes.get(i).copied() == Some(quote) {
@@ -2307,5 +2311,18 @@ SELECT 1;
         assert_eq!(p_xlsx.sample_rows[0], vec!["9007199254740993", "你好"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_splitter_preserves_trailing_backslash_without_hash_comments() {
+        let mut pg_splitter = StreamingSqlSplitter::with_hash_comments(false);
+        let mut out = pg_splitter
+            .push_line("INSERT INTO paths(p) VALUES ('C:\\');\n")
+            .unwrap();
+        out.extend(pg_splitter.push_line("SELECT 2;\n").unwrap());
+        out.extend(pg_splitter.finish());
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0], "INSERT INTO paths(p) VALUES ('C:\\')");
+        assert_eq!(out[1], "SELECT 2");
     }
 }

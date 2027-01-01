@@ -12,6 +12,7 @@ import {
   X,
 } from "lucide-react";
 import { useI18n } from "@/i18n";
+import { copyTextSafe } from "@/lib/format";
 import {
   type AiTaskKind,
   cancelTransfer,
@@ -52,6 +53,19 @@ export function AiAssistantModal() {
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const outRef = useRef<HTMLDivElement | null>(null);
+  const activeTaskIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    activeTaskIdRef.current = activeTaskId;
+  }, [activeTaskId]);
+
+  useEffect(() => {
+    return () => {
+      if (activeTaskIdRef.current) {
+        void cancelTransfer(activeTaskIdRef.current);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!ctx) return;
@@ -143,7 +157,8 @@ export function AiAssistantModal() {
 
   const handleCopySql = async () => {
     if (!extractedSql) return;
-    await navigator.clipboard.writeText(extractedSql);
+    const ok = await copyTextSafe(extractedSql);
+    if (!ok) return;
     setCopied(true);
     window.setTimeout(() => setCopied(false), 1500);
   };

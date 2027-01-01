@@ -20,6 +20,7 @@ pub mod tunnel;
 pub mod users;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 use crate::error::AppError;
 
@@ -235,6 +236,20 @@ pub struct ConnectionConfig {
     pub database: Option<String>,
     pub read_only: bool,
     pub options: ConnectionOptions,
+}
+
+impl Drop for ConnectionConfig {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.password {
+            s.zeroize();
+        }
+        if let Some(ref mut s) = self.ssh_secret {
+            s.zeroize();
+        }
+        if let Some(ref mut s) = self.proxy_password {
+            s.zeroize();
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

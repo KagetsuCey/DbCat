@@ -1328,6 +1328,10 @@ function TableTabView({ tab }: { tab: TableTab }) {
                 const sEsc = (tab.schema ?? "public").replaceAll('"', '""');
                 const tEsc = tab.table.replaceAll('"', '""');
                 selectSql = `SELECT * FROM "${sEsc}"."${tEsc}" LIMIT 100;\n`;
+              } else if (dt === "mssql") {
+                const sEsc = (tab.schema ?? "dbo").replaceAll("]", "]]");
+                const tEsc = tab.table.replaceAll("]", "]]");
+                selectSql = `SELECT TOP 100 * FROM [${sEsc}].[${tEsc}];\n`;
               } else if (dt === "sqlite") {
                 const tEsc = tab.table.replaceAll('"', '""');
                 selectSql = `SELECT * FROM "${tEsc}" LIMIT 100;\n`;
@@ -1823,6 +1827,8 @@ export function TabWorkspace() {
             tab.type === "query" ||
             tab.type === "table" ||
             tab.type === "designer" ||
+            tab.type === "redis" ||
+            tab.type === "mongo" ||
             tab.type === "er_diagram"
               ? tab.connectionId
               : undefined;

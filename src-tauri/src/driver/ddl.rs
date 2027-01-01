@@ -36,6 +36,11 @@ pub(crate) fn validate_column_type(ty: &str) -> Result<(), AppError> {
             "Column data type cannot be empty".into(),
         ));
     }
+    if trimmed.len() > 256 {
+        return Err(AppError::InvalidInput(format!(
+            "Invalid column type '{trimmed}': exceeds 256 characters"
+        )));
+    }
     if trimmed.contains(';')
         || trimmed.contains("--")
         || trimmed.contains("/*")
@@ -73,6 +78,13 @@ pub(crate) fn validate_column_type(ty: &str) -> Result<(), AppError> {
             i += 1;
             continue;
         }
+        if !ch.is_ascii_alphanumeric()
+            && !matches!(ch, '_' | ' ' | '\t' | '(' | ')' | '[' | ']' | ',' | '.' | '\'' | '"')
+        {
+            return Err(AppError::InvalidInput(format!(
+                "Invalid column type '{trimmed}': contains disallowed character '{ch}'"
+            )));
+        }
         match ch {
             '\'' => in_single = true,
             '(' => paren_depth += 1,
@@ -92,6 +104,57 @@ pub(crate) fn validate_column_type(ty: &str) -> Result<(), AppError> {
         return Err(AppError::InvalidInput(format!(
             "Invalid column type '{trimmed}': unclosed quote or parenthesis"
         )));
+    }
+    // Reject SQL statement-level keywords outside quotes/parens.
+    let upper_no_quotes = {
+        let mut out = String::new();
+        let mut q = false;
+        let mut pdepth = 0i32;
+        for ch in trimmed.chars() {
+            if ch == '\'' {
+                q = !q;
+                continue;
+            }
+            if q {
+                continue;
+            }
+            if ch == '(' {
+                pdepth += 1;
+                continue;
+            }
+            if ch == ')' {
+                pdepth = (pdepth - 1).max(0);
+                continue;
+            }
+            if pdepth == 0 {
+                out.push(ch.to_ascii_uppercase());
+            } else {
+                out.push(' ');
+            }
+        }
+        out
+    };
+    for tok in upper_no_quotes.split(|c: char| !c.is_ascii_alphanumeric() && c != '_') {
+        if matches!(
+            tok,
+            "DROP"
+                | "DELETE"
+                | "INSERT"
+                | "UPDATE"
+                | "ALTER"
+                | "CREATE"
+                | "TRUNCATE"
+                | "GRANT"
+                | "REVOKE"
+                | "UNION"
+                | "SELECT"
+                | "EXEC"
+                | "EXECUTE"
+        ) {
+            return Err(AppError::InvalidInput(format!(
+                "Invalid column type '{trimmed}': contains disallowed keyword '{tok}'"
+            )));
+        }
     }
     Ok(())
 }

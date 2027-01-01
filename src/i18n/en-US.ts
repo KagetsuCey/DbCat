@@ -1017,6 +1017,8 @@ export const enUS = {
   "ai.sendBtn": "Send",
   "ai.openInNewTab": "New Tab",
   "ai.schemaTablesUsed": "{count} table(s) metadata",
+  "mcp.pairingCodeLabel": "OAuth Pairing Code",
+  "mcp.pairingCodeHint": "Required in browser consent screen to authorize new clients",
 } as const;
 
 export type MessageKey = keyof typeof enUS;

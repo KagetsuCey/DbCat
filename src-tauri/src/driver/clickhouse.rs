@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -14,10 +15,12 @@ use tokio::net::TcpStream;
 use tokio::sync::RwLock;
 use tokio_rustls::TlsConnector;
 
-use crate::driver::sql_split::{is_read_only_statement, quote_mysql_ident};
+use crate::driver::sql_split::{
+    is_read_only_statement_with_opts, quote_mysql_ident, SqlLexOptions,
+};
 use crate::driver::{
     CellValue, ClickHousePartStat, ClickHouseTableStats, ColumnInfo, ColumnMeta, ConnectionConfig,
-    DatabaseObjects, ExplainPlanResponse, FilterOp, IndexInfo, PingResult, ProcessInfo,
+    DatabaseObjects, DbType, ExplainPlanResponse, FilterOp, IndexInfo, PingResult, ProcessInfo,
     QueryResultSet, RoutineInfo, SortDirection, TableFilter, TableInfo, TableMaintenanceAction,
     TablePageResponse, TableSort, TlsMode,
 };
@@ -38,6 +41,7 @@ pub struct ClickHouseHandle {
     pub local_port: Option<u16>,
     tls: Option<TlsConnector>,
     process_map: Arc<RwLock<HashMap<u64, String>>>,
+    process_seq: Arc<AtomicU64>,
 }
 
 #[derive(Debug)]
@@ -185,6 +189,29 @@ fn build_tls_connector(config: &ConnectionConfig) -> Result<TlsConnector, AppErr
     Ok(TlsConnector::from(Arc::new(tls_cfg)))
 }
 
+const MAX_HTTP_HEADER_LINE_BYTES: usize = 8192;
+
+async fn read_bounded_line<R: AsyncRead + Unpin>(
+    reader: &mut BufReader<R>,
+    buf: &mut String,
+    max_bytes: usize,
+) -> Result<usize, AppError> {
+    buf.clear();
+    let mut raw = Vec::new();
+    let mut taken = reader.take(max_bytes as u64 + 1);
+    let n = taken
+        .read_until(b'\n', &mut raw)
+        .await
+        .map_err(|e| AppError::Driver(format!("ClickHouse read failed: {e}")))?;
+    if raw.len() > max_bytes {
+        return Err(AppError::Driver(
+            "ClickHouse HTTP header line exceeds maximum allowed length".into(),
+        ));
+    }
+    *buf = String::from_utf8_lossy(&raw).into_owned();
+    Ok(n)
+}
+
 async fn read_chunked_body<R: AsyncRead + Unpin>(
     reader: &mut BufReader<R>,
     max_bytes: usize,
@@ -192,13 +219,11 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
     let mut out = Vec::new();
     let mut line = String::new();
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| AppError::Driver(format!("ClickHouse chunk header read failed: {e}")))?;
+        let n = read_bounded_line(reader, &mut line, MAX_HTTP_HEADER_LINE_BYTES).await?;
         if n == 0 {
-            break;
+            return Err(AppError::Driver(
+                "ClickHouse chunked response ended prematurely (missing terminating chunk)".into(),
+            ));
         }
         let size_hex = line.trim().split(';').next().unwrap_or("").trim();
         let chunk_len = usize::from_str_radix(size_hex, 16)
@@ -206,8 +231,7 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
         if chunk_len == 0 {
             // Drain trailing headers until empty line
             loop {
-                line.clear();
-                let tn = reader.read_line(&mut line).await.unwrap_or(0);
+                let tn = read_bounded_line(reader, &mut line, MAX_HTTP_HEADER_LINE_BYTES).await?;
                 if tn == 0 || line == "\r\n" || line == "\n" {
                     break;
                 }
@@ -226,8 +250,7 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
             .await
             .map_err(|e| AppError::Driver(format!("ClickHouse chunk body read failed: {e}")))?;
         // Consume CRLF after chunk
-        line.clear();
-        let _ = reader.read_line(&mut line).await;
+        let _ = read_bounded_line(reader, &mut line, 16).await?;
     }
     Ok(out)
 }
@@ -281,40 +304,47 @@ async fn parse_http_response<R: AsyncRead + Unpin>(
 ) -> Result<(u16, HashMap<String, String>, Vec<u8>), AppError> {
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    reader
-        .read_line(&mut status_line)
-        .await
-        .map_err(|e| AppError::Driver(format!("ClickHouse response read failed: {e}")))?;
-    if status_line.trim().is_empty() {
-        return Err(AppError::Driver(
-            "Empty HTTP response from ClickHouse server".into(),
-        ));
-    }
-    let status_code = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse::<u16>().ok())
-        .ok_or_else(|| {
-            AppError::Driver(format!(
-                "Invalid HTTP status line from ClickHouse: {}",
-                status_line.trim()
-            ))
-        })?;
-
     let mut headers = HashMap::new();
     let mut line = String::new();
-    loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .await
-            .map_err(|e| AppError::Driver(format!("ClickHouse header read failed: {e}")))?;
-        if n == 0 || line == "\r\n" || line == "\n" {
+    let mut status_code: u16 = 0;
+
+    // Handle optional 1xx interim responses (e.g. HTTP/1.1 100 Continue).
+    for _ in 0..5 {
+        let n = read_bounded_line(&mut reader, &mut status_line, MAX_HTTP_HEADER_LINE_BYTES).await?;
+        if n == 0 || status_line.trim().is_empty() {
+            return Err(AppError::Driver(
+                "Empty HTTP response from ClickHouse server".into(),
+            ));
+        }
+        status_code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse::<u16>().ok())
+            .ok_or_else(|| {
+                AppError::Driver(format!(
+                    "Invalid HTTP status line from ClickHouse: {}",
+                    status_line.trim()
+                ))
+            })?;
+
+        headers.clear();
+        loop {
+            let hn = read_bounded_line(&mut reader, &mut line, MAX_HTTP_HEADER_LINE_BYTES).await?;
+            if hn == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            }
+        }
+        if !(100..200).contains(&status_code) {
             break;
         }
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
+    }
+    if (100..200).contains(&status_code) {
+        return Err(AppError::Driver(
+            "ClickHouse returned too many 1xx interim responses".into(),
+        ));
     }
 
     let is_chunked = headers
@@ -498,8 +528,14 @@ impl ClickHouseHandle {
                 {
                     Ok(res) => Ok(res),
                     Err(tls_err) => {
-                        // Fall back to plain HTTP only when TLS handshake/transport failed (not HTTP 4xx/5xx).
-                        if tls_err.to_string().contains("HTTP ") {
+                        let lower = tls_err.to_string().to_ascii_lowercase();
+                        let is_cert_error = lower.contains("certificate")
+                            || lower.contains("unknown issuer")
+                            || lower.contains("invalid peer")
+                            || lower.contains("expired")
+                            || lower.contains("self-signed");
+                        // Refuse to downgrade on HTTP errors or TLS certificate validation failures.
+                        if tls_err.to_string().contains("HTTP ") || is_cert_error {
                             Err(tls_err)
                         } else {
                             self.send_once(false, sql, effective_db, query_id, read_only, format)
@@ -699,6 +735,7 @@ pub async fn connect(
         local_port,
         tls,
         process_map: Arc::new(RwLock::new(HashMap::new())),
+        process_seq: Arc::new(AtomicU64::new(1)),
     };
     let ping = ping_handle(&handle).await?;
     Ok((handle, ping))
@@ -724,11 +761,18 @@ pub async fn ping_handle(handle: &ClickHouseHandle) -> Result<PingResult, AppErr
 pub async fn ping_config(config: &ConnectionConfig) -> Result<PingResult, AppError> {
     let tunnel = crate::driver::tunnel::start_forwarder(config).await?;
     let local_port = tunnel.as_ref().map(|h| h.local_port);
-    let res = connect(config, local_port).await;
+    let timeout_dur = Duration::from_secs(config.options.connect_timeout_secs.clamp(2, 120));
+    let res = tokio::time::timeout(timeout_dur, connect(config, local_port)).await;
     if let Some(t) = tunnel {
         t.shutdown().await;
     }
-    res.map(|(_, ping)| ping)
+    match res {
+        Ok(inner) => inner.map(|(_, ping)| ping),
+        Err(_) => Err(AppError::Driver(format!(
+            "ClickHouse connection timed out after {}s",
+            timeout_dur.as_secs()
+        ))),
+    }
 }
 
 pub async fn list_databases(handle: &ClickHouseHandle) -> Result<Vec<String>, AppError> {
@@ -1167,8 +1211,9 @@ pub async fn execute_statements(
         return Err(AppError::InvalidInput("SQL statement is empty".into()));
     }
     if read_only {
+        let lex = SqlLexOptions::for_db_type(DbType::Clickhouse);
         for stmt in statements {
-            if !is_read_only_statement(stmt) {
+            if !is_read_only_statement_with_opts(stmt, lex) {
                 return Err(AppError::Driver(
                     "Blocked by Read-Only mode: only SELECT/SHOW/DESCRIBE/EXPLAIN statements are allowed"
                         .into(),
@@ -1275,10 +1320,9 @@ pub async fn list_processlist(handle: &ClickHouseHandle) -> Result<Vec<ProcessIn
         )
         .await?;
 
-    let mut map = HashMap::new();
+    let mut map = handle.process_map.write().await;
     let mut out = Vec::with_capacity(rows.len());
-    for (idx, r) in rows.into_iter().enumerate() {
-        let numeric_id = (idx + 1) as u64;
+    for r in rows {
         let qid = cell_to_string(r.first());
         let user = cell_to_string(r.get(1));
         let host = cell_to_string(r.get(2));
@@ -1298,9 +1342,17 @@ pub async fn list_processlist(handle: &ClickHouseHandle) -> Result<Vec<ProcessIn
             _ => 0,
         };
         let query = cell_to_string(r.get(5));
-        if !qid.is_empty() {
-            map.insert(numeric_id, qid);
-        }
+        let numeric_id = if !qid.is_empty() {
+            if let Some((&existing_id, _)) = map.iter().find(|(_, v)| v.as_str() == qid.as_str()) {
+                existing_id
+            } else {
+                let next_id = handle.process_seq.fetch_add(1, Ordering::Relaxed);
+                map.insert(next_id, qid);
+                next_id
+            }
+        } else {
+            handle.process_seq.fetch_add(1, Ordering::Relaxed)
+        };
         out.push(ProcessInfo {
             id: numeric_id,
             user,
@@ -1313,7 +1365,15 @@ pub async fn list_processlist(handle: &ClickHouseHandle) -> Result<Vec<ProcessIn
         });
     }
 
-    *handle.process_map.write().await = map;
+    // Retain only the latest 500 monotonic process IDs so killing a stale row never hits a wrong query.
+    if map.len() > 500 {
+        let mut keys: Vec<u64> = map.keys().copied().collect();
+        keys.sort_unstable();
+        let drop_count = keys.len() - 500;
+        for k in keys.into_iter().take(drop_count) {
+            map.remove(&k);
+        }
+    }
     Ok(out)
 }
 
@@ -1462,7 +1522,8 @@ pub async fn fetch_export_query_rows(
     database: Option<&str>,
     sql: &str,
 ) -> Result<(Vec<String>, Vec<Vec<CellValue>>), AppError> {
-    if read_only && !is_read_only_statement(sql) {
+    let lex = SqlLexOptions::for_db_type(DbType::Clickhouse);
+    if read_only && !is_read_only_statement_with_opts(sql, lex) {
         return Err(AppError::InvalidInput(
             "Write or administrative SQL export is blocked on read-only ClickHouse connections"
                 .into(),

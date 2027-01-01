@@ -20,7 +20,7 @@ use crate::driver::redis::{
     RedisHandle, RedisKeyDetail, RedisScanResult, RedisServerInfo,
 };
 use crate::driver::sql_split::{
-    analyze_destructive_statements, split_sql_statements, split_sql_statements_with_options,
+    analyze_destructive_statements_with_opts, split_sql_statements_with_lex, SqlLexOptions,
 };
 use crate::driver::sqlite;
 use crate::driver::transfer::{
@@ -171,8 +171,91 @@ fn resolve_secret_input(
     match raw {
         None => Ok(PasswordUpdate::KeepExisting),
         Some(s) if s.is_empty() => Ok(PasswordUpdate::Set(None)),
-        Some(s) => Ok(PasswordUpdate::Set(Some(state.vault.encrypt_secret(&s)?))),
+        Some(mut s) => {
+            let res = state.vault.encrypt_secret(&s);
+            s.zeroize();
+            Ok(PasswordUpdate::Set(Some(res?)))
+        }
     }
+}
+
+fn ensure_path_outside_data_dir(state: &AppState, raw_path: &str) -> Result<(), AppError> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(AppError::InvalidInput("Output path cannot be empty".into()));
+    }
+    let candidate = std::path::Path::new(trimmed);
+    let root_canon = std::fs::canonicalize(&state.paths.root)
+        .unwrap_or_else(|_| state.paths.root.clone());
+    // Walk up until we find an existing ancestor so non-existent output files are also checked.
+    let mut ancestor = candidate.to_path_buf();
+    let mut suffix = Vec::new();
+    while !ancestor.exists() {
+        let Some(name) = ancestor.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        let Some(parent) = ancestor.parent() else {
+            break;
+        };
+        if parent.as_os_str().is_empty() {
+            break;
+        }
+        ancestor = parent.to_path_buf();
+    }
+    let mut resolved = std::fs::canonicalize(&ancestor).unwrap_or(ancestor);
+    for seg in suffix.into_iter().rev() {
+        resolved.push(seg);
+    }
+    if resolved.starts_with(&root_canon) {
+        return Err(AppError::InvalidInput(
+            "Refusing to write exported files inside the DbCat portable data directory".into(),
+        ));
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_secret_reuse_on_endpoint_change(
+    saved: &crate::storage::StoredConnectionRecord,
+    db_type: DbType,
+    host: &str,
+    port: u16,
+    username: &str,
+    ssh: &SshConfig,
+    proxy: &ProxyConfig,
+    db_pw_is_none: bool,
+    ssh_pw_is_none: bool,
+    proxy_pw_is_none: bool,
+) -> Result<(), AppError> {
+    let saved_opts: ConnectionOptions =
+        serde_json::from_str(&saved.options_json).unwrap_or_default();
+    let db_changed = !saved.db_type.eq_ignore_ascii_case(db_type.as_str())
+        || !saved.host.trim().eq_ignore_ascii_case(host.trim())
+        || saved.port != port as i64
+        || saved.username.trim() != username.trim();
+    if db_changed && saved.encrypted_password.is_some() && db_pw_is_none {
+        return Err(AppError::InvalidInput(
+            "Connection endpoint changed; please re-enter or clear the database password".into(),
+        ));
+    }
+    let ssh_changed = !saved_opts.ssh.host.trim().eq_ignore_ascii_case(ssh.host.trim())
+        || saved_opts.ssh.port != ssh.port
+        || saved_opts.ssh.username.trim() != ssh.username.trim();
+    if ssh_changed && saved.encrypted_ssh_secret.is_some() && ssh_pw_is_none {
+        return Err(AppError::InvalidInput(
+            "SSH endpoint changed; please re-enter or clear the SSH secret".into(),
+        ));
+    }
+    let proxy_changed = saved_opts.proxy.proxy_type != proxy.proxy_type
+        || !saved_opts.proxy.host.trim().eq_ignore_ascii_case(proxy.host.trim())
+        || saved_opts.proxy.port != proxy.port;
+    if proxy_changed && saved.encrypted_proxy_password.is_some() && proxy_pw_is_none {
+        return Err(AppError::InvalidInput(
+            "Proxy endpoint changed; please re-enter or clear the proxy password".into(),
+        ));
+    }
+    Ok(())
 }
 
 fn decrypt_optional(
@@ -332,6 +415,8 @@ pub async fn disable_master_password(
     .map_err(|e| AppError::Crypto(format!("Vault update task failed: {e}")))?
 }
 
+const PRE_UNLOCK_ALLOWED_SETTINGS: &[&str] = &["theme", "accent", "locale"];
+
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Result<HashMap<String, String>, AppError> {
     let mut map = state.storage.get_all_settings()?;
@@ -339,7 +424,20 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<HashMap<String, String
     map.remove(crate::mcp::SETTING_MCP_OAUTH_GRANTS_ENC);
     map.remove(crate::ai::SETTING_AI_SECRETS_ENC);
     if state.vault.status().is_locked {
-        map.remove(SETTING_WORKSPACE_SESSION);
+        map.retain(|k, _| PRE_UNLOCK_ALLOWED_SETTINGS.contains(&k.as_str()));
+        return Ok(map);
+    }
+    if let Some(session_val) = map.get(SETTING_WORKSPACE_SESSION).cloned() {
+        if session_val.starts_with("v1:") {
+            match state.vault.decrypt_secret(&session_val) {
+                Ok(plain) => {
+                    map.insert(SETTING_WORKSPACE_SESSION.to_string(), plain);
+                }
+                Err(_) => {
+                    map.remove(SETTING_WORKSPACE_SESSION);
+                }
+            }
+        }
     }
     Ok(map)
 }
@@ -354,14 +452,21 @@ pub fn set_setting(
         key.as_str(),
         crate::mcp::SETTING_MCP_TOKEN_ENC
             | crate::mcp::SETTING_MCP_OAUTH_GRANTS_ENC
+            | crate::mcp::SETTING_MCP_CONFIG
             | crate::ai::SETTING_AI_SECRETS_ENC
+            | crate::ai::SETTING_AI_PROFILES
     ) {
         return Err(AppError::InvalidInput(
-            "Cannot overwrite internal encrypted setting directly".into(),
+            "Cannot overwrite internal or managed setting directly".into(),
         ));
+    }
+    if state.vault.status().is_locked && !PRE_UNLOCK_ALLOWED_SETTINGS.contains(&key.as_str()) {
+        return Err(AppError::Crypto("Vault is locked".into()));
     }
     if key == SETTING_WORKSPACE_SESSION {
         ensure_unlocked(&state)?;
+        let enc = state.vault.encrypt_secret(&value)?;
+        return state.storage.set_setting(&key, &enc);
     }
     state.storage.set_setting(&key, &value)
 }
@@ -439,6 +544,22 @@ pub async fn save_connection(
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
     let is_sqlite = db_type == DbType::Sqlite;
+    if !is_sqlite {
+        if let Some(existing) = state.storage.get_connection(&id)? {
+            validate_secret_reuse_on_endpoint_change(
+                &existing,
+                db_type,
+                &input.host,
+                input.port,
+                &input.username,
+                &input.ssh,
+                &input.proxy,
+                input.password.is_none(),
+                input.ssh_secret.is_none(),
+                input.proxy_password.is_none(),
+            )?;
+        }
+    }
     let db_pw_update = if is_sqlite {
         PasswordUpdate::Set(None)
     } else {
@@ -535,6 +656,21 @@ pub async fn test_connection(
     } else {
         None
     };
+
+    if let Some(ref existing) = saved {
+        validate_secret_reuse_on_endpoint_change(
+            existing,
+            db_type,
+            &input.host,
+            input.port,
+            &input.username,
+            &input.ssh,
+            &input.proxy,
+            input.password.is_none(),
+            input.ssh_secret.is_none(),
+            input.proxy_password.is_none(),
+        )?;
+    }
 
     let pick_secret = |raw: Option<String>, fallback: Option<&str>| -> Result<Option<String>, AppError> {
         match raw {
@@ -1144,9 +1280,22 @@ pub async fn table_maintenance(
 }
 
 #[tauri::command]
-pub fn analyze_sql_risks(sql: String) -> Vec<DestructiveWarning> {
-    let statements = split_sql_statements(&sql);
-    analyze_destructive_statements(&statements)
+pub fn analyze_sql_risks(sql: String, db_type: Option<String>) -> Result<Vec<DestructiveWarning>, AppError> {
+    if sql.len() > MAX_SQL_LENGTH {
+        return Err(AppError::InvalidInput(
+            "SQL payload exceeds maximum allowed size".into(),
+        ));
+    }
+    let dt = db_type
+        .as_deref()
+        .and_then(|s| DbType::from_str_name(s).ok())
+        .unwrap_or(DbType::Mysql);
+    let lex_opts = SqlLexOptions::for_db_type(dt);
+    let mut statements = split_sql_statements_with_lex(&sql, lex_opts);
+    if dt == DbType::Mssql {
+        statements = mssql::split_tsql_batches(&statements);
+    }
+    Ok(analyze_destructive_statements_with_opts(&statements, lex_opts))
 }
 
 #[tauri::command]
@@ -1168,13 +1317,16 @@ pub async fn execute_sql(
     }
 
     let active = ensure_active_connection(&state, &connection_id).await?;
-    let hash_comments = matches!(active.db_type, DbType::Mysql | DbType::Mariadb);
-    let statements = split_sql_statements_with_options(&sql, hash_comments);
+    let lex_opts = SqlLexOptions::for_db_type(active.db_type);
+    let mut statements = split_sql_statements_with_lex(&sql, lex_opts);
+    if active.db_type == DbType::Mssql {
+        statements = mssql::split_tsql_batches(&statements);
+    }
     if statements.is_empty() {
         return Err(AppError::InvalidInput("SQL statement is empty".into()));
     }
 
-    let warnings = analyze_destructive_statements(&statements);
+    let warnings = analyze_destructive_statements_with_opts(&statements, lex_opts);
     if !warnings.is_empty() && confirm_destructive != Some(true) {
         return Err(AppError::InvalidInput(
             "Destructive SQL requires explicit confirmation".into(),
@@ -1188,7 +1340,8 @@ pub async fn execute_sql(
         DriverBackend::Mysql(pool) => {
             let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
             let qid = query_id.clone();
-            let cid = connection_id.clone();
+            let cfg = active.config.clone();
+            let lport = active.local_port;
             let reg_handle = tokio::spawn({
                 let manager = manager.clone();
                 async move {
@@ -1197,7 +1350,8 @@ pub async fn execute_sql(
                             .register_running_query(
                                 qid,
                                 CancelHandle::Mysql {
-                                    connection_id: cid,
+                                    config: cfg,
+                                    local_port: lport,
                                     thread_id,
                                 },
                             )
@@ -1414,6 +1568,7 @@ pub async fn export_table(
     schema: Option<String>,
 ) -> Result<TransferResult, AppError> {
     let active = ensure_active_connection(&state, &connection_id).await?;
+    ensure_path_outside_data_dir(&state, &output_path)?;
     let flag = state.transfers.register(task_id.clone()).await;
     let path = std::path::PathBuf::from(output_path.trim());
     let app_cb = app.clone();
@@ -1539,6 +1694,7 @@ pub async fn export_query(
         ));
     }
     let active = ensure_active_connection(&state, &connection_id).await?;
+    ensure_path_outside_data_dir(&state, &output_path)?;
     let flag = state.transfers.register(task_id.clone()).await;
     let path = std::path::PathBuf::from(output_path.trim());
     let app_cb = app.clone();
@@ -1651,6 +1807,7 @@ pub async fn export_database_sql(
     schema: Option<String>,
 ) -> Result<TransferResult, AppError> {
     let active = ensure_active_connection(&state, &connection_id).await?;
+    ensure_path_outside_data_dir(&state, &output_path)?;
     let flag = state.transfers.register(task_id.clone()).await;
     let path = std::path::PathBuf::from(output_path.trim());
     let app_cb = app.clone();
@@ -2497,6 +2654,7 @@ pub async fn save_er_export_file(
     content_base64: String,
 ) -> Result<usize, AppError> {
     ensure_unlocked(&state)?;
+    ensure_path_outside_data_dir(&state, &file_path)?;
     tokio::task::spawn_blocking(move || {
         crate::driver::er_diagram::save_er_export_file(
             std::path::Path::new(file_path.trim()),
@@ -3118,6 +3276,7 @@ pub async fn mongo_export_collection(
     filter_json: Option<String>,
 ) -> Result<MongoTransferResult, AppError> {
     let (handle, _) = ensure_mongo_handle(&state, &connection_id).await?;
+    ensure_path_outside_data_dir(&state, &output_path)?;
     let path = std::path::PathBuf::from(output_path.trim());
     mongo::export_collection(
         &handle,
@@ -3527,6 +3686,7 @@ pub async fn export_workspace_bundle(
     options: crate::workspace_bundle::WorkspaceBundleExportOptions,
 ) -> Result<crate::workspace_bundle::WorkspaceBundleExportResult, AppError> {
     ensure_unlocked(&state)?;
+    ensure_path_outside_data_dir(&state, &options.output_path)?;
     crate::workspace_bundle::export_bundle(&state.storage, &state.vault, &options).await
 }
 
@@ -3546,5 +3706,8 @@ pub async fn import_workspace_bundle(
     options: crate::workspace_bundle::WorkspaceBundleImportOptions,
 ) -> Result<crate::workspace_bundle::WorkspaceBundleImportResult, AppError> {
     ensure_unlocked(&state)?;
-    crate::workspace_bundle::import_bundle(&state.storage, &state.vault, &options).await
+    let res = crate::workspace_bundle::import_bundle(&state.storage, &state.vault, &options).await?;
+    // Keep MCP server runtime config cache in sync when bundle imported mcp.config.
+    state.mcp.reload_config().await;
+    Ok(res)
 }

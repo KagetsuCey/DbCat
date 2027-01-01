@@ -20,6 +20,7 @@ import {
 import { ContextMenu, type ContextMenuItem } from "@/components/ContextMenu";
 import { RecordFormView } from "@/components/RecordFormView";
 import { useI18n } from "@/i18n";
+import { copyTextSafe } from "@/lib/format";
 import {
   type CopySqlDialect,
   buildInClauseSql,
@@ -787,7 +788,9 @@ export function DataGrid({
                 })
               }
               onCopyValue={(txt) => {
-                void navigator.clipboard.writeText(txt).then(() => flashCopied("cell"));
+                void copyTextSafe(txt).then((ok) => {
+                  if (ok) flashCopied("cell");
+                });
               }}
               onClose={() => setViewMode("grid")}
             />

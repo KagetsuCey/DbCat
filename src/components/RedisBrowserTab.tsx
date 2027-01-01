@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import { ActionDialog, ContextMenu, type ContextMenuItem } from "@/components/ContextMenu";
 import { useI18n } from "@/i18n";
+import { copyTextSafe } from "@/lib/format";
 import {
   type RedisCollectionMutation,
   type RedisKeyDetail,
@@ -264,6 +265,8 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
   const [pendingDestructiveCmd, setPendingDestructiveCmd] = useState<string | null>(null);
   const consoleEndRef = useRef<HTMLDivElement | null>(null);
   const entryIdRef = useRef(1);
+  const scanSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
 
   // Info state
   const [serverInfo, setServerInfo] = useState<RedisServerInfo | null>(null);
@@ -272,6 +275,7 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
 
   const runScan = useCallback(
     async (reset: boolean, cursorOverride?: string, typeOverride?: string) => {
+      const seq = ++scanSeqRef.current;
       setScanning(true);
       setScanError(null);
       const effectiveType = typeOverride ?? typeFilter;
@@ -284,6 +288,7 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
           count: 200,
           typeFilter: effectiveType === "all" ? null : effectiveType,
         });
+        if (scanSeqRef.current !== seq) return;
         setCursor(res.cursor);
         setDbSize(res.db_size);
         setKeys((prev) => {
@@ -292,9 +297,10 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
           return [...prev, ...res.keys.filter((k) => !seen.has(k.key))];
         });
       } catch (err) {
+        if (scanSeqRef.current !== seq) return;
         setScanError(formatIpcError(err));
       } finally {
-        setScanning(false);
+        if (scanSeqRef.current === seq) setScanning(false);
       }
     },
     [tab.connectionId, db, cursor, pattern, typeFilter],
@@ -302,12 +308,14 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
 
   const loadKeyDetail = useCallback(
     async (keyName: string) => {
+      const seq = ++detailSeqRef.current;
       setSelectedKey(keyName);
       setDetailLoading(true);
       setDetailError(null);
       setSavedFlag(false);
       try {
         const d = await redisGetKey(tab.connectionId, db, keyName, 500);
+        if (detailSeqRef.current !== seq) return;
         setDetail(d);
         setTtlDraft(String(d.ttl));
         if (d.value.kind === "string") {
@@ -315,10 +323,11 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
           setStringFormat(d.value.is_binary ? "hex" : "raw");
         }
       } catch (err) {
+        if (detailSeqRef.current !== seq) return;
         setDetail(null);
         setDetailError(formatIpcError(err));
       } finally {
-        setDetailLoading(false);
+        if (detailSeqRef.current === seq) setDetailLoading(false);
       }
     },
     [tab.connectionId, db],
@@ -831,7 +840,7 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
                     type="button"
                     title="Copy key"
                     onClick={() => {
-                      void navigator.clipboard.writeText(detail.key);
+                      void copyTextSafe(detail.key);
                     }}
                     className="cursor-pointer rounded border p-1 hover:bg-white/5"
                     style={{ borderColor: "var(--border-subtle)" }}

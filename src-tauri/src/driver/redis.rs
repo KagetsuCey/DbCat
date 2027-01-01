@@ -110,14 +110,20 @@ pub fn encode_command(args: &[&[u8]]) -> Vec<u8> {
     buf
 }
 
+const MAX_RESP_LINE_BYTES: usize = 64 * 1024;
+
 async fn read_crlf_line<R: AsyncBufRead + Unpin>(reader: &mut R) -> Result<String, AppError> {
     let mut line = Vec::new();
-    let n = reader
+    let mut taken = reader.take(MAX_RESP_LINE_BYTES as u64 + 1);
+    let n = taken
         .read_until(b'\n', &mut line)
         .await
         .map_err(|e| AppError::Driver(format!("Redis read error: {e}")))?;
     if n == 0 {
         return Err(AppError::Driver("Redis connection closed by server".into()));
+    }
+    if line.len() > MAX_RESP_LINE_BYTES {
+        return Err(AppError::Driver("Redis response line exceeds 64 KB limit".into()));
     }
     while line.ends_with(b"\n") || line.ends_with(b"\r") {
         line.pop();
@@ -699,7 +705,18 @@ async fn open_redis_conn(
         TlsMode::Required => dial_stream(config, local_port, true).await?,
         TlsMode::Preferred => match dial_stream(config, local_port, true).await {
             Ok(s) => s,
-            Err(_) => dial_stream(config, local_port, false).await?,
+            Err(tls_err) => {
+                let lower = tls_err.to_string().to_ascii_lowercase();
+                if lower.contains("certificate")
+                    || lower.contains("unknown issuer")
+                    || lower.contains("invalid peer")
+                    || lower.contains("expired")
+                    || lower.contains("self-signed")
+                {
+                    return Err(tls_err);
+                }
+                dial_stream(config, local_port, false).await?
+            }
         },
     };
 
@@ -853,9 +870,23 @@ impl RedisHandle {
             }
             match c.pipeline_raw(commands).await {
                 Ok(res) => Ok(res),
-                Err(err) => {
+                Err(_err) => {
+                    // Retry once on a fresh connection when a pooled idle socket dropped.
                     *guard = None;
-                    Err(err)
+                    let mut fresh = open_redis_conn(&self.config, self.local_port).await?;
+                    if fresh.current_db != db {
+                        let db_str = db.to_string();
+                        let sel = fresh.send_raw(&[b"SELECT", db_str.as_bytes()]).await?;
+                        if let RespValue::Error(msg) = sel {
+                            return Err(AppError::Driver(format!("Redis SELECT {db} failed: {msg}")));
+                        }
+                        fresh.current_db = db;
+                    }
+                    let retry = fresh.pipeline_raw(commands).await;
+                    if retry.is_ok() {
+                        *guard = Some(fresh);
+                    }
+                    retry
                 }
             }
         };
@@ -919,16 +950,17 @@ pub async fn connect(
 pub async fn ping_config(config: &ConnectionConfig) -> Result<PingResult, AppError> {
     let tunnel = crate::driver::tunnel::start_forwarder(config).await?;
     let local_port = tunnel.as_ref().map(|h| h.local_port);
-    let res = connect(config, local_port).await;
+    let timeout_dur = Duration::from_secs(config.options.connect_timeout_secs.clamp(2, 120));
+    let res = tokio::time::timeout(timeout_dur, connect(config, local_port)).await;
     match res {
-        Ok((handle, ping)) => {
+        Ok(Ok((handle, ping))) => {
             handle.disconnect().await;
             if let Some(t) = tunnel {
                 t.shutdown().await;
             }
             Ok(ping)
         }
-        Err(err) => {
+        Ok(Err(err)) => {
             if let Some(t) = tunnel {
                 let t_err = t.last_error().await;
                 t.shutdown().await;
@@ -937,6 +969,15 @@ pub async fn ping_config(config: &ConnectionConfig) -> Result<PingResult, AppErr
                 }
             }
             Err(err)
+        }
+        Err(_) => {
+            if let Some(t) = tunnel {
+                t.shutdown().await;
+            }
+            Err(AppError::Driver(format!(
+                "Redis connection timed out after {}s",
+                timeout_dur.as_secs()
+            )))
         }
     }
 }

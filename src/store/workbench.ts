@@ -844,7 +844,33 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       if (vaultStatus.is_locked) {
         clearAllToastTimers();
         cancelSessionPersistTimer();
-        set({ vaultStatus, runtimeInfo, toasts: [], sessionRestored: false });
+        set({
+          vaultStatus,
+          runtimeInfo,
+          toasts: [],
+          sessionRestored: false,
+          connections: [],
+          connectionGroups: [],
+          connectedIds: {},
+          databasesByConn: {},
+          redisDbsByConn: {},
+          schemasByDb: {},
+          objectsByDb: {},
+          columnsByTable: {},
+          indexesByTable: {},
+          tabs: [{ id: "welcome", type: "welcome" }],
+          activeTabId: "welcome",
+          snippets: [],
+          queryHistory: [],
+          aiProfiles: [],
+          pendingDestructive: null,
+          exportModal: null,
+          importModal: null,
+          mockDataModal: null,
+          aiAssistantModal: null,
+          processlistConnId: null,
+          usersModalConnectionId: null,
+        });
       } else {
         set({ vaultStatus, runtimeInfo });
       }
@@ -1161,6 +1187,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
               t.type === "table" ||
               t.type === "designer" ||
               t.type === "redis" ||
+              t.type === "mongo" ||
               t.type === "er_diagram"
             ) {
               return t.connectionId !== id;
@@ -1613,6 +1640,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       ),
     }));
 
+    const seq = (tableLoadSeqByTab.get(tabId) ?? 0) + 1;
+    tableLoadSeqByTab.set(tabId, seq);
+
     try {
       const data = await browseTable(
         current.connectionId,
@@ -1624,6 +1654,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         nextSort,
         current.schema ?? null,
       );
+      if (tableLoadSeqByTab.get(tabId) !== seq) return;
       set((state) => ({
         tabs: state.tabs.map((t) =>
           t.id === tabId && t.type === "table"
@@ -1632,6 +1663,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         ),
       }));
     } catch (err) {
+      if (tableLoadSeqByTab.get(tabId) !== seq) return;
       const msg = formatIpcError(err);
       set((state) => ({
         tabs: state.tabs.map((t) =>
@@ -1901,6 +1933,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             t.type === "query" ||
             t.type === "table" ||
             t.type === "designer" ||
+            t.type === "mongo" ||
             t.type === "er_diagram"
           ) {
             return !(t.connectionId === connId && t.database === db);
@@ -2108,9 +2141,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
     if (!confirmDestructive) {
       try {
-        const warnings = await analyzeSqlRisks(sqlToRun);
+        const conn = get().connections.find((c) => c.id === tab.connectionId);
+        const warnings = await analyzeSqlRisks(sqlToRun, conn?.db_type ?? null);
         if (warnings.length > 0) {
-          const conn = get().connections.find((c) => c.id === tab.connectionId);
           set({
             pendingDestructive: {
               tabId,
@@ -2276,6 +2309,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
 let sessionPersistTimer: ReturnType<typeof setTimeout> | null = null;
 let lastPersistedSnapshotKey = "";
+const tableLoadSeqByTab = new Map<string, number>();
 
 function cancelSessionPersistTimer() {
   if (sessionPersistTimer) {
@@ -2326,6 +2360,16 @@ function makeSessionSignature(state: WorkbenchState): string {
       if (t.type === "redis") {
         return { id: t.id, type: t.type, c: t.connectionId, db: t.dbIndex, v: t.initialView };
       }
+      if (t.type === "mongo") {
+        return {
+          id: t.id,
+          type: t.type,
+          c: t.connectionId,
+          d: t.database,
+          col: t.collection,
+          v: t.initialView,
+        };
+      }
       if (t.type === "schema_diff" || t.type === "data_diff") {
         return { id: t.id, type: t.type, src: t.initialSource };
       }
@@ -2341,6 +2385,7 @@ export function flushWorkspaceSession(): void {
   cancelSessionPersistTimer();
   const state = useWorkbenchStore.getState();
   if (!state.sessionRestored || state.vaultStatus?.is_locked) return;
+  lastPersistedSnapshotKey = makeSessionSignature(state);
   const payload = serializeSession({
     tabs: state.tabs,
     activeTabId: state.activeTabId,
@@ -2357,12 +2402,14 @@ export function flushWorkspaceSession(): void {
 
 useWorkbenchStore.subscribe((state) => {
   if (!state.sessionRestored || state.vaultStatus?.is_locked) return;
-  const sig = makeSessionSignature(state);
-  if (sig === lastPersistedSnapshotKey) return;
-  lastPersistedSnapshotKey = sig;
   cancelSessionPersistTimer();
   sessionPersistTimer = setTimeout(() => {
     sessionPersistTimer = null;
+    const latest = useWorkbenchStore.getState();
+    if (!latest.sessionRestored || latest.vaultStatus?.is_locked) return;
+    const sig = makeSessionSignature(latest);
+    if (sig === lastPersistedSnapshotKey) return;
+    lastPersistedSnapshotKey = sig;
     flushWorkspaceSession();
   }, 450);
 });

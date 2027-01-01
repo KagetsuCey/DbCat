@@ -1018,4 +1018,6 @@ export const zhCN: Messages = {
   "ai.sendBtn": "发送",
   "ai.openInNewTab": "新标签打开",
   "ai.schemaTablesUsed": "已附带 {count} 张表结构",
+  "mcp.pairingCodeLabel": "OAuth 配对码",
+  "mcp.pairingCodeHint": "新客户端在浏览器授权页面需输入此配对码完成确认",
 };

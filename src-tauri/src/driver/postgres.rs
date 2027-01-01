@@ -15,7 +15,7 @@ use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::driver::proxy::NoCertificateVerification;
-use crate::driver::sql_split::{is_read_only_statement, quote_double_ident};
+use crate::driver::sql_split::quote_double_ident;
 use crate::driver::transfer::ExportVal;
 use crate::driver::{
     CellValue, ColumnDesign, ColumnInfo, ColumnMeta, ColumnValueInput, ConnectionConfig,
@@ -1931,13 +1931,40 @@ fn format_pg_default_value(raw: &str) -> Result<String, AppError> {
             }
         }
     }
-    if has_balanced_quotes_and_parens(trimmed)
-        && ((trimmed.starts_with('\'') && trimmed.ends_with('\''))
-            || (trimmed.starts_with('(') && trimmed.ends_with(')'))
-            || upper.starts_with("NEXTVAL(")
-            || (trimmed.starts_with('\'') && trimmed.contains("::")))
-    {
-        return Ok(trimmed.to_string());
+    if has_balanced_quotes_and_parens(trimmed) {
+        if trimmed.starts_with('\'') && trimmed.ends_with('\'') {
+            // Allow single-quoted literal or `'literal'::type` cast with no extra tokens
+            let after_quote = &trimmed[1..];
+            if let Some(close_idx) = after_quote.find('\'') {
+                let tail = after_quote[close_idx + 1..].trim();
+                if tail.is_empty()
+                    || (tail.starts_with("::")
+                        && tail[2..]
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ' ' | '[' | ']' | '.')))
+                {
+                    return Ok(trimmed.to_string());
+                }
+            }
+        }
+        if upper.starts_with("NEXTVAL(") && trimmed.ends_with(')') {
+            let inner = &trimmed[8..trimmed.len() - 1];
+            if inner
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '.' | '"' | ':' | ' '))
+            {
+                return Ok(trimmed.to_string());
+            }
+        }
+        if trimmed.starts_with('(') && trimmed.ends_with(')') {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            if inner
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '\'' | '.' | ':' | ' ' | '-' | '+' | '*' | '/' | '(' | ')'))
+            {
+                return Ok(trimmed.to_string());
+            }
+        }
     }
     Ok(format!("'{}'", trimmed.replace('\'', "''")))
 }
@@ -2361,8 +2388,9 @@ where
     F: FnOnce(tokio_postgres::CancelToken),
 {
     if read_only {
+        let lex = crate::driver::sql_split::SqlLexOptions::for_db_type(crate::driver::DbType::Postgres);
         for stmt in statements {
-            if !is_read_only_statement(stmt) {
+            if !crate::driver::sql_split::is_read_only_statement_with_opts(stmt, lex) {
                 return Err(AppError::InvalidInput(format!(
                     "Connection is read-only; statement blocked: {}",
                     stmt.chars().take(60).collect::<String>()
@@ -2475,7 +2503,8 @@ pub async fn explain_query(
     if trimmed.is_empty() {
         return Err(AppError::InvalidInput("SQL statement is empty".into()));
     }
-    if read_only && !is_read_only_statement(trimmed) {
+    let lex = crate::driver::sql_split::SqlLexOptions::for_db_type(crate::driver::DbType::Postgres);
+    if read_only && !crate::driver::sql_split::is_read_only_statement_with_opts(trimmed, lex) {
         return Err(AppError::InvalidInput(
             "Connection is read-only; EXPLAIN blocked for non-read statement".into(),
         ));

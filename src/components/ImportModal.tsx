@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { CheckCircle2, Loader2, Upload, X } from "lucide-react";
 import { useI18n } from "@/i18n";
+import { formatBytes } from "@/lib/format";
 import {
   type ColumnInfo,
   type ImportFormat,
@@ -19,12 +20,6 @@ import {
 } from "@/lib/ipc";
 import { useWorkbenchStore } from "@/store/workbench";
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
-}
-
 function guessFormat(path: string): ImportFormat {
   const lower = path.toLowerCase();
   if (lower.endsWith(".json") || lower.endsWith(".ndjson") || lower.endsWith(".jsonl")) return "json";
@@ -39,7 +34,6 @@ export function ImportModal() {
   const close = useWorkbenchStore((s) => s.closeImportModal);
   const addLogKey = useWorkbenchStore((s) => s.addLogKey);
   const loadDatabaseObjects = useWorkbenchStore((s) => s.loadDatabaseObjects);
-  const tabs = useWorkbenchStore((s) => s.tabs);
   const loadTablePage = useWorkbenchStore((s) => s.loadTablePage);
 
   const [filePath, setFilePath] = useState("");
@@ -119,13 +113,16 @@ export function ImportModal() {
 
   useEffect(() => {
     if (!activeTaskId) return;
+    let disposed = false;
     let unlisten: (() => void) | undefined;
     void onTransferProgress((p) => {
       if (p.task_id === activeTaskId) setProgress(p);
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unlisten = fn;
     });
     return () => {
+      disposed = true;
       unlisten?.();
     };
   }, [activeTaskId]);
@@ -290,7 +287,7 @@ export function ImportModal() {
           inserted: res.inserted_rows,
           failed: res.failed_rows,
         });
-        const openTab = tabs.find(
+        const openTab = useWorkbenchStore.getState().tabs.find(
           (tab) =>
             tab.type === "table" &&
             tab.connectionId === target.connectionId &&
@@ -306,6 +303,7 @@ export function ImportModal() {
       setResultMsg({ ok: false, text: formatIpcError(err) });
     } finally {
       setBusy(false);
+      setActiveTaskId(null);
     }
   };
 

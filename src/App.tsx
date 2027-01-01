@@ -2,6 +2,7 @@ import { Suspense, lazy, useEffect } from "react";
 import { BottomPanel } from "@/components/BottomPanel";
 import { ConnectionModal } from "@/components/ConnectionModal";
 import { DestructiveConfirmModal } from "@/components/DestructiveConfirmModal";
+import { ErrorBoundary } from "@/components/ErrorBoundary";
 import { GlobalContextMenu } from "@/components/GlobalContextMenu";
 import { SecurityModal } from "@/components/SecurityModal";
 import { Sidebar } from "@/components/Sidebar";
@@ -62,6 +63,19 @@ export function App() {
   const bottomPanelOpen = useWorkbenchStore((s) => s.bottomPanelOpen);
   const aiSidebarOpen = useWorkbenchStore((s) => s.aiSidebarOpen);
   const vaultStatus = useWorkbenchStore((s) => s.vaultStatus);
+  const exportModalOpen = useWorkbenchStore((s) => Boolean(s.exportModal));
+  const importModalOpen = useWorkbenchStore((s) => Boolean(s.importModal));
+  const ncxModalOpen = useWorkbenchStore((s) => s.ncxModalOpen);
+  const snippetsModalOpen = useWorkbenchStore((s) => s.snippetsModalOpen);
+  const commandPaletteOpen = useWorkbenchStore((s) => s.commandPaletteOpen);
+  const processlistOpen = useWorkbenchStore((s) => Boolean(s.processlistConnId));
+  const mockDataModalOpen = useWorkbenchStore((s) => Boolean(s.mockDataModal));
+  const mcpModalOpen = useWorkbenchStore((s) => s.mcpModalOpen);
+  const aiSettingsModalOpen = useWorkbenchStore((s) => s.aiSettingsModalOpen);
+  const aiAssistantModalOpen = useWorkbenchStore((s) => Boolean(s.aiAssistantModal));
+  const taskProfilesModalOpen = useWorkbenchStore((s) => s.taskProfilesModalOpen);
+  const usersModalOpen = useWorkbenchStore((s) => Boolean(s.usersModalConnectionId));
+  const workspaceBundleModalOpen = useWorkbenchStore((s) => s.workspaceBundleModalOpen);
 
   useEffect(() => {
     void hydrate();
@@ -109,42 +123,48 @@ export function App() {
   }
 
   return (
-    <div className="flex h-screen w-screen flex-col overflow-hidden select-none">
-      <TopBar />
-      <main className="flex min-h-0 flex-1 overflow-hidden">
-        {!sidebarCollapsed && <Sidebar />}
-        <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          <TabWorkspace />
-          {bottomPanelOpen && <BottomPanel />}
-        </div>
-        {aiSidebarOpen && (
-          <Suspense fallback={null}>
-            <AiCopilotSidebar />
-          </Suspense>
-        )}
-      </main>
-      <StatusBar />
-      <ConnectionModal />
-      <SecurityModal />
-      <DestructiveConfirmModal />
-      <Suspense fallback={null}>
-        <ExportModal />
-        <ImportModal />
-        <NcxImportModal />
-        <SnippetsModal />
-        <CommandPalette />
-        <ProcesslistModal />
-        <MockDataModal />
-        <McpModal />
-        <AiSettingsModal />
-        <AiAssistantModal />
-        <TaskProfilesModal />
-        <UsersPrivilegesModal />
-        <WorkspaceBundleModal />
-      </Suspense>
-      <GlobalContextMenu />
-      <ToastContainer />
-    </div>
+    <ErrorBoundary>
+      <div className="flex h-screen w-screen flex-col overflow-hidden select-none">
+        <TopBar />
+        <main className="flex min-h-0 flex-1 overflow-hidden">
+          {!sidebarCollapsed && <Sidebar />}
+          <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
+            <ErrorBoundary>
+              <TabWorkspace />
+            </ErrorBoundary>
+            {bottomPanelOpen && <BottomPanel />}
+          </div>
+          {aiSidebarOpen && (
+            <Suspense fallback={null}>
+              <ErrorBoundary>
+                <AiCopilotSidebar />
+              </ErrorBoundary>
+            </Suspense>
+          )}
+        </main>
+        <StatusBar />
+        <ConnectionModal />
+        <SecurityModal />
+        <DestructiveConfirmModal />
+        <Suspense fallback={null}>
+          {exportModalOpen && <ExportModal />}
+          {importModalOpen && <ImportModal />}
+          {ncxModalOpen && <NcxImportModal />}
+          {snippetsModalOpen && <SnippetsModal />}
+          {commandPaletteOpen && <CommandPalette />}
+          {processlistOpen && <ProcesslistModal />}
+          {mockDataModalOpen && <MockDataModal />}
+          {mcpModalOpen && <McpModal />}
+          {aiSettingsModalOpen && <AiSettingsModal />}
+          {aiAssistantModalOpen && <AiAssistantModal />}
+          {taskProfilesModalOpen && <TaskProfilesModal />}
+          {usersModalOpen && <UsersPrivilegesModal />}
+          {workspaceBundleModalOpen && <WorkspaceBundleModal />}
+        </Suspense>
+        <GlobalContextMenu />
+        <ToastContainer />
+      </div>
+    </ErrorBoundary>
   );
 }
 export default App;

@@ -6,40 +6,41 @@ import { useWorkbenchStore } from "@/store/workbench";
 export function StatusBar() {
   const { t } = useI18n();
   const runtimeInfo = useWorkbenchStore((s) => s.runtimeInfo);
-  const connectedIds = useWorkbenchStore((s) => s.connectedIds);
-  const connections = useWorkbenchStore((s) => s.connections);
-  const tabs = useWorkbenchStore((s) => s.tabs);
-  const activeTabId = useWorkbenchStore((s) => s.activeTabId);
+  const connectedCount = useWorkbenchStore((s) => Object.keys(s.connectedIds).length);
+  const activeConnId = useWorkbenchStore((s) => {
+    const tab = s.tabs.find((item) => item.id === s.activeTabId);
+    return tab &&
+      (tab.type === "query" ||
+        tab.type === "table" ||
+        tab.type === "designer" ||
+        tab.type === "redis" ||
+        tab.type === "mongo" ||
+        tab.type === "er_diagram")
+      ? tab.connectionId
+      : undefined;
+  });
+  const activeDb = useWorkbenchStore((s) => {
+    const tab = s.tabs.find((item) => item.id === s.activeTabId);
+    if (!tab) return undefined;
+    if (
+      tab.type === "query" ||
+      tab.type === "table" ||
+      tab.type === "designer" ||
+      tab.type === "mongo" ||
+      tab.type === "er_diagram"
+    ) {
+      return tab.database;
+    }
+    return tab.type === "redis" ? `db${tab.dbIndex}` : undefined;
+  });
+  const activeConn = useWorkbenchStore((s) =>
+    activeConnId ? s.connections.find((c) => c.id === activeConnId) : undefined,
+  );
   const mcpRunning = useWorkbenchStore((s) => s.mcpRunning);
   const openMcpModal = useWorkbenchStore((s) => s.openMcpModal);
-  const vaultStatus = useWorkbenchStore((s) => s.vaultStatus);
+  const vaultMode = useWorkbenchStore((s) => s.vaultStatus?.mode);
   const openSecurityModal = useWorkbenchStore((s) => s.openSecurityModal);
-
-  const connectedCount = Object.keys(connectedIds).length;
-  const activeTab = tabs.find((tab) => tab.id === activeTabId);
-  const activeConnId =
-    activeTab &&
-    (activeTab.type === "query" ||
-      activeTab.type === "table" ||
-      activeTab.type === "designer" ||
-      activeTab.type === "redis" ||
-      activeTab.type === "mongo" ||
-      activeTab.type === "er_diagram")
-      ? activeTab.connectionId
-      : undefined;
-  const activeConn = activeConnId ? connections.find((c) => c.id === activeConnId) : undefined;
-  const activeDb =
-    activeTab &&
-    (activeTab.type === "query" ||
-      activeTab.type === "table" ||
-      activeTab.type === "designer" ||
-      activeTab.type === "mongo" ||
-      activeTab.type === "er_diagram")
-      ? activeTab.database
-      : activeTab?.type === "redis"
-        ? `db${activeTab.dbIndex}`
-        : undefined;
-  const isMasterVault = vaultStatus?.mode === "master_password";
+  const isMasterVault = vaultMode === "master_password";
 
   return (
     <footer

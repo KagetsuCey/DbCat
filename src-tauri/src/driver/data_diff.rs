@@ -1152,6 +1152,14 @@ where
         options,
     )?;
 
+    // Suppress false DELETEs when source rows were truncated: a row missing from the
+    // truncated source snapshot may still exist in the source table.
+    let (mut rows, mut delete_count) = (summary.rows, summary.delete_count);
+    if src_truncated {
+        rows.retain(|r| r.kind != DataRowDiffKind::Delete);
+        delete_count = 0;
+    }
+
     on_progress(TransferProgress {
         task_id: task_id.to_string(),
         direction: "export".into(),
@@ -1178,9 +1186,9 @@ where
         diff_rows_truncated: summary.diff_rows_truncated,
         insert_count: summary.insert_count,
         update_count: summary.update_count,
-        delete_count: summary.delete_count,
+        delete_count,
         identical_count: summary.identical_count,
-        rows: summary.rows,
+        rows,
         duration_ms: started.elapsed().as_millis() as u64,
     })
 }
@@ -1577,12 +1585,10 @@ mod tests {
             options: crate::driver::ConnectionOptions::default(),
         };
 
-        let (src_handle, _) = sqlite::open_connection(&mk_cfg("s", &src_path, false))
-            .await
-            .unwrap();
-        let (tgt_handle, _) = sqlite::open_connection(&mk_cfg("t", &tgt_path, false))
-            .await
-            .unwrap();
+        let src_cfg = mk_cfg("s", &src_path, false);
+        let tgt_cfg = mk_cfg("t", &tgt_path, false);
+        let (src_handle, _) = sqlite::open_connection(&src_cfg).await.unwrap();
+        let (tgt_handle, _) = sqlite::open_connection(&tgt_cfg).await.unwrap();
 
         sqlite::execute_statements(
             &src_handle,
@@ -1616,12 +1622,16 @@ mod tests {
             backend: DriverBackend::Sqlite(src_handle.clone()),
             read_only: false,
             db_type: DbType::Sqlite,
+            config: Arc::new(src_cfg),
+            local_port: None,
             tunnel: None,
         };
         let tgt_conn = ActiveConnection {
             backend: DriverBackend::Sqlite(tgt_handle.clone()),
             read_only: false,
             db_type: DbType::Sqlite,
+            config: Arc::new(tgt_cfg),
+            local_port: None,
             tunnel: None,
         };
         let src_ep = DataEndpoint {

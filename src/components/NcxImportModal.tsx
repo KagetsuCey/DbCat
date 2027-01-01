@@ -31,6 +31,10 @@ export function NcxImportModal() {
     setItems([]);
     setSelected({});
     setError(null);
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !importing) close();
     };

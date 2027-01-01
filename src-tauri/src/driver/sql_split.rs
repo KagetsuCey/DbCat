@@ -1,5 +1,61 @@
-use crate::driver::DestructiveWarning;
+use crate::driver::{DbType, DestructiveWarning};
 use crate::error::AppError;
+
+/// Dialect-specific lexical options for SQL splitting, read-only guards, and risk analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SqlLexOptions {
+    pub hash_comments: bool,
+    pub backslash_escapes: bool,
+    pub nested_block_comments: bool,
+    pub bracket_idents: bool,
+}
+
+impl SqlLexOptions {
+    pub const fn mysql_default() -> Self {
+        Self {
+            hash_comments: true,
+            backslash_escapes: true,
+            nested_block_comments: false,
+            bracket_idents: false,
+        }
+    }
+
+    pub const fn for_db_type(db_type: DbType) -> Self {
+        match db_type {
+            DbType::Mysql | DbType::Mariadb => Self {
+                hash_comments: true,
+                backslash_escapes: true,
+                nested_block_comments: false,
+                bracket_idents: false,
+            },
+            DbType::Postgres => Self {
+                hash_comments: false,
+                backslash_escapes: false,
+                nested_block_comments: true,
+                bracket_idents: false,
+            },
+            DbType::Sqlite => Self {
+                hash_comments: false,
+                backslash_escapes: false,
+                nested_block_comments: false,
+                bracket_idents: true,
+            },
+            DbType::Mssql => Self {
+                hash_comments: false,
+                backslash_escapes: false,
+                nested_block_comments: true,
+                bracket_idents: true,
+            },
+            DbType::Clickhouse => Self {
+                hash_comments: false,
+                backslash_escapes: true,
+                nested_block_comments: true,
+                bracket_idents: false,
+            },
+            DbType::Redis | DbType::Mongo => Self::mysql_default(),
+        }
+    }
+}
 
 /// Matches a PostgreSQL dollar-quote delimiter (`$$` or `$tag$`) starting at `pos`.
 /// Returns the delimiter text (e.g. `"$$"` or `"$body$"`) if valid.
@@ -23,11 +79,8 @@ fn match_dollar_quote(chars: &[char], pos: usize) -> Option<String> {
     None
 }
 
-/// Splits a SQL script into individual statements on `;` while ignoring
-/// semicolons inside quotes, backtick identifiers, dollar-quoted strings, comments,
-/// and `CREATE ... PROCEDURE/FUNCTION/TRIGGER ... BEGIN ... END` compound blocks.
-/// Treats `#` as a line comment when `hash_comments` is `true` (MySQL/MariaDB).
-pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Vec<String> {
+/// Splits a SQL script into individual statements using explicit dialect lexing rules.
+pub fn split_sql_statements_with_lex(input: &str, opts: SqlLexOptions) -> Vec<String> {
     let mut statements = Vec::new();
     let mut current = String::new();
     let mut has_code = false;
@@ -36,10 +89,12 @@ pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Ve
     let mut i = 0;
 
     let mut in_single = false;
+    let mut single_backslash_escape = false;
     let mut in_double = false;
     let mut in_backtick = false;
+    let mut in_bracket = false;
     let mut in_line_comment = false;
-    let mut in_block_comment = false;
+    let mut block_comment_depth: usize = 0;
     let mut dollar_tag: Option<Vec<char>> = None;
 
     // Compound DDL tracking for MySQL/MariaDB procedures/functions/triggers and SQLite triggers.
@@ -75,11 +130,15 @@ pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Ve
             continue;
         }
 
-        if in_block_comment {
+        if block_comment_depth > 0 {
             current.push(ch);
-            if ch == '*' && next == Some('/') {
+            if opts.nested_block_comments && ch == '/' && next == Some('*') {
+                current.push('*');
+                block_comment_depth += 1;
+                i += 2;
+            } else if ch == '*' && next == Some('/') {
                 current.push('/');
-                in_block_comment = false;
+                block_comment_depth -= 1;
                 i += 2;
             } else {
                 i += 1;
@@ -89,7 +148,7 @@ pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Ve
 
         if in_single {
             current.push(ch);
-            if ch == '\\' {
+            if single_backslash_escape && ch == '\\' {
                 if let Some(escaped) = next {
                     current.push(escaped);
                     i += 2;
@@ -103,6 +162,7 @@ pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Ve
                     continue;
                 }
                 in_single = false;
+                single_backslash_escape = false;
             }
             i += 1;
             continue;
@@ -110,7 +170,9 @@ pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Ve
 
         if in_double {
             current.push(ch);
-            if ch == '\\' {
+            // Standard SQL & MySQL double-quoted identifiers/strings use "" escaping.
+            // Only honor \" when backslash escapes are explicitly enabled in MySQL mode.
+            if opts.backslash_escapes && ch == '\\' {
                 if let Some(escaped) = next {
                     current.push(escaped);
                     i += 2;
@@ -143,6 +205,20 @@ pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Ve
             continue;
         }
 
+        if in_bracket {
+            current.push(ch);
+            if ch == ']' {
+                if next == Some(']') {
+                    current.push(']');
+                    i += 2;
+                    continue;
+                }
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+
         // Start of comments
         if ch == '-' && next == Some('-') {
             current.push(ch);
@@ -151,7 +227,7 @@ pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Ve
             i += 2;
             continue;
         }
-        if hash_comments && ch == '#' {
+        if opts.hash_comments && ch == '#' {
             current.push(ch);
             in_line_comment = true;
             i += 1;
@@ -160,7 +236,24 @@ pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Ve
         if ch == '/' && next == Some('*') {
             current.push(ch);
             current.push('*');
-            in_block_comment = true;
+            block_comment_depth = 1;
+            i += 2;
+            continue;
+        }
+
+        // PostgreSQL escape string literal E'...' / e'...'
+        if (ch == 'e' || ch == 'E')
+            && next == Some('\'')
+            && !chars
+                .get(i.wrapping_sub(1))
+                .filter(|_| i > 0)
+                .is_some_and(|p| p.is_ascii_alphanumeric() || *p == '_' || *p == '$')
+        {
+            in_single = true;
+            single_backslash_escape = true;
+            has_code = true;
+            current.push(ch);
+            current.push('\'');
             i += 2;
             continue;
         }
@@ -168,6 +261,7 @@ pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Ve
         // Start of quotes
         if ch == '\'' {
             in_single = true;
+            single_backslash_escape = opts.backslash_escapes;
             has_code = true;
             current.push(ch);
             i += 1;
@@ -182,6 +276,13 @@ pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Ve
         }
         if ch == '`' {
             in_backtick = true;
+            has_code = true;
+            current.push(ch);
+            i += 1;
+            continue;
+        }
+        if opts.bracket_idents && ch == '[' {
+            in_bracket = true;
             has_code = true;
             current.push(ch);
             i += 1;
@@ -243,7 +344,7 @@ pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Ve
                     if word == "BEGIN" || (word == "CASE" && compound_depth > 0) {
                         compound_depth += 1;
                     } else if word == "END" && compound_depth > 0 {
-                        let next_kw = peek_next_keyword(&chars, i, hash_comments);
+                        let next_kw = peek_next_keyword(&chars, i, opts.hash_comments, opts.nested_block_comments);
                         if !matches!(
                             next_kw.as_deref(),
                             Some("IF") | Some("LOOP") | Some("WHILE") | Some("REPEAT")
@@ -273,8 +374,27 @@ pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Ve
     statements
 }
 
+/// Splits a SQL script into individual statements on `;` while ignoring
+/// semicolons inside quotes, backtick identifiers, dollar-quoted strings, comments,
+/// and `CREATE ... PROCEDURE/FUNCTION/TRIGGER ... BEGIN ... END` compound blocks.
+/// Treats `#` as a line comment when `hash_comments` is `true` (MySQL/MariaDB).
+pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Vec<String> {
+    let opts = SqlLexOptions {
+        hash_comments,
+        backslash_escapes: hash_comments,
+        nested_block_comments: !hash_comments,
+        bracket_idents: false,
+    };
+    split_sql_statements_with_lex(input, opts)
+}
+
 /// Peeks the next unquoted ASCII keyword starting at `pos`, skipping whitespace and comments.
-fn peek_next_keyword(chars: &[char], mut pos: usize, hash_comments: bool) -> Option<String> {
+fn peek_next_keyword(
+    chars: &[char],
+    mut pos: usize,
+    hash_comments: bool,
+    nested_block_comments: bool,
+) -> Option<String> {
     while pos < chars.len() {
         let ch = chars[pos];
         let next = chars.get(pos + 1).copied();
@@ -298,10 +418,21 @@ fn peek_next_keyword(chars: &[char], mut pos: usize, hash_comments: bool) -> Opt
         }
         if ch == '/' && next == Some('*') {
             pos += 2;
-            while pos + 1 < chars.len() && !(chars[pos] == '*' && chars[pos + 1] == '/') {
-                pos += 1;
+            let mut depth: usize = 1;
+            while pos < chars.len() && depth > 0 {
+                if nested_block_comments
+                    && chars[pos] == '/'
+                    && chars.get(pos + 1).copied() == Some('*')
+                {
+                    depth += 1;
+                    pos += 2;
+                } else if chars[pos] == '*' && chars.get(pos + 1).copied() == Some('/') {
+                    depth -= 1;
+                    pos += 2;
+                } else {
+                    pos += 1;
+                }
             }
-            pos += 2;
             continue;
         }
         if ch.is_ascii_alphabetic() || ch == '_' {
@@ -319,99 +450,74 @@ fn peek_next_keyword(chars: &[char], mut pos: usize, hash_comments: bool) -> Opt
 
 /// Splits a SQL script using MySQL-compatible comment rules (`#` as line comment).
 pub fn split_sql_statements(input: &str) -> Vec<String> {
-    split_sql_statements_with_options(input, true)
+    split_sql_statements_with_lex(input, SqlLexOptions::mysql_default())
 }
 
 /// Returns the first uppercase SQL keyword after skipping leading comments.
 pub fn leading_keyword_upper(sql: &str) -> Option<String> {
-    extract_tokens_with_depth(sql)
+    extract_tokens_with_depth_opts(sql, SqlLexOptions::mysql_default())
         .into_iter()
         .next()
         .map(|(t, _)| t)
 }
 
-fn has_into_file_export(tokens: &[(String, usize)]) -> bool {
-    let top: Vec<&str> = tokens
-        .iter()
-        .filter_map(|(t, d)| if *d == 0 { Some(t.as_str()) } else { None })
-        .collect();
-    top.windows(2)
-        .any(|w| w[0] == "INTO" && matches!(w[1], "OUTFILE" | "DUMPFILE"))
+fn has_top_level_into(tokens: &[(String, usize)]) -> bool {
+    tokens.iter().any(|(t, d)| *d == 0 && t == "INTO")
+}
+
+fn has_mutating_keyword_any_depth(tokens: &[(String, usize)]) -> bool {
+    tokens.iter().any(|(tok, _)| {
+        matches!(
+            tok.as_str(),
+            "INSERT"
+                | "UPDATE"
+                | "DELETE"
+                | "REPLACE"
+                | "DROP"
+                | "ALTER"
+                | "CREATE"
+                | "TRUNCATE"
+                | "CALL"
+                | "SET"
+                | "GRANT"
+                | "REVOKE"
+                | "LOCK"
+                | "UNLOCK"
+                | "RENAME"
+                | "LOAD"
+                | "DO"
+                | "COPY"
+                | "MERGE"
+                | "EXEC"
+                | "EXECUTE"
+        )
+    })
 }
 
 /// Checks whether a single SQL statement begins with a read-only keyword and
-/// does not contain top-level write/DDL keywords inside a CTE, MySQL executable
-/// comment, or `INTO OUTFILE` / `INTO DUMPFILE` clause.
-/// Used as a defense-in-depth guard when a connection is flagged `read_only`.
-pub fn is_read_only_statement(sql: &str) -> bool {
-    let tokens = extract_tokens_with_depth(sql);
+/// does not contain mutating keywords inside a CTE, executable comment, `EXPLAIN ANALYZE/ANALYSE`,
+/// or `SELECT ... INTO` clause.
+pub fn is_read_only_statement_with_opts(sql: &str, opts: SqlLexOptions) -> bool {
+    let tokens = extract_tokens_with_depth_opts(sql, opts);
     let Some((first, _)) = tokens.first() else {
         return false;
     };
     match first.as_str() {
         "WITH" => {
-            if has_into_file_export(&tokens) {
+            if has_top_level_into(&tokens) || has_mutating_keyword_any_depth(&tokens) {
                 return false;
             }
-            let mut has_read_main = false;
-            for (tok, depth) in &tokens {
-                if *depth != 0 {
-                    continue;
-                }
-                if matches!(
-                    tok.as_str(),
-                    "INSERT"
-                        | "UPDATE"
-                        | "DELETE"
-                        | "REPLACE"
-                        | "DROP"
-                        | "ALTER"
-                        | "CREATE"
-                        | "TRUNCATE"
-                        | "CALL"
-                        | "SET"
-                        | "GRANT"
-                        | "REVOKE"
-                        | "LOCK"
-                        | "UNLOCK"
-                        | "RENAME"
-                        | "LOAD"
-                        | "DO"
-                ) {
-                    return false;
-                }
-                if matches!(tok.as_str(), "SELECT" | "TABLE" | "VALUES") {
-                    has_read_main = true;
-                }
-            }
-            has_read_main
+            tokens
+                .iter()
+                .any(|(tok, depth)| *depth == 0 && matches!(tok.as_str(), "SELECT" | "TABLE" | "VALUES"))
         }
-        "SELECT" | "TABLE" => !has_into_file_export(&tokens),
+        "SELECT" | "TABLE" => !has_top_level_into(&tokens),
         "EXPLAIN" => {
-            let has_analyze = tokens.iter().any(|(t, _)| t == "ANALYZE");
+            let has_analyze = tokens
+                .iter()
+                .any(|(t, _)| matches!(t.as_str(), "ANALYZE" | "ANALYSE"));
             if has_analyze {
-                // PostgreSQL EXPLAIN ANALYZE actually executes the underlying statement!
-                let mutates = tokens.iter().any(|(t, d)| {
-                    *d == 0
-                        && matches!(
-                            t.as_str(),
-                            "INSERT"
-                                | "UPDATE"
-                                | "DELETE"
-                                | "REPLACE"
-                                | "DROP"
-                                | "ALTER"
-                                | "CREATE"
-                                | "TRUNCATE"
-                                | "CALL"
-                                | "DO"
-                                | "COPY"
-                                | "MERGE"
-                                | "GRANT"
-                                | "REVOKE"
-                        )
-                });
-                !mutates && !has_into_file_export(&tokens)
+                !has_mutating_keyword_any_depth(&tokens) && !has_top_level_into(&tokens)
             } else {
                 true
             }
@@ -419,6 +525,11 @@ pub fn is_read_only_statement(sql: &str) -> bool {
         "SHOW" | "DESCRIBE" | "DESC" | "VALUES" | "USE" | "HELP" => true,
         _ => false,
     }
+}
+
+/// Checks whether a single SQL statement is read-only using default MySQL-compatible lexing.
+pub fn is_read_only_statement(sql: &str) -> bool {
+    is_read_only_statement_with_opts(sql, SqlLexOptions::mysql_default())
 }
 
 /// Safely quotes a MySQL/MariaDB identifier with backticks.
@@ -451,8 +562,8 @@ pub fn quote_double_ident(ident: &str) -> Result<String, AppError> {
 
 /// Extracts uppercase SQL keywords paired with their parenthesis nesting depth,
 /// stripping regular comments and string/identifier literal contents while still
-/// lexing inside MySQL conditional executable comments (`/*!50000 ... */`).
-fn extract_tokens_with_depth(sql: &str) -> Vec<(String, usize)> {
+/// lexing inside MySQL/MariaDB conditional executable comments (`/*!50000 ... */`, `/*M! ... */`).
+fn extract_tokens_with_depth_opts(sql: &str, opts: SqlLexOptions) -> Vec<(String, usize)> {
     let chars: Vec<char> = sql.chars().collect();
     let mut i = 0;
     let mut depth: usize = 0;
@@ -467,7 +578,7 @@ fn extract_tokens_with_depth(sql: &str) -> Vec<(String, usize)> {
             i += 1;
             continue;
         }
-        // Closing marker of MySQL executable comment
+        // Closing marker of MySQL/MariaDB executable comment
         if in_exec_comment && ch == '*' && next == Some('/') {
             in_exec_comment = false;
             i += 2;
@@ -481,7 +592,7 @@ fn extract_tokens_with_depth(sql: &str) -> Vec<(String, usize)> {
             }
             continue;
         }
-        if ch == '#' && next != Some('>') {
+        if opts.hash_comments && ch == '#' && next != Some('>') {
             i += 1;
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
@@ -489,7 +600,9 @@ fn extract_tokens_with_depth(sql: &str) -> Vec<(String, usize)> {
             continue;
         }
         if ch == '/' && next == Some('*') {
-            if chars.get(i + 2).copied() == Some('!') {
+            let third = chars.get(i + 2).copied();
+            let fourth = chars.get(i + 3).copied();
+            if third == Some('!') {
                 // MySQL conditional executable comment: skip `/*!` and optional version digits
                 i += 3;
                 while i < chars.len() && chars[i].is_ascii_digit() {
@@ -498,19 +611,67 @@ fn extract_tokens_with_depth(sql: &str) -> Vec<(String, usize)> {
                 in_exec_comment = true;
                 continue;
             }
-            i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
-                i += 1;
+            if third == Some('M') && fourth == Some('!') {
+                // MariaDB conditional executable comment: skip `/*M!` and optional version digits
+                i += 4;
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                in_exec_comment = true;
+                continue;
             }
             i += 2;
+            let mut bdepth: usize = 1;
+            while i < chars.len() && bdepth > 0 {
+                if opts.nested_block_comments
+                    && chars[i] == '/'
+                    && chars.get(i + 1).copied() == Some('*')
+                {
+                    bdepth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1).copied() == Some('/') {
+                    bdepth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
             continue;
         }
-        // String literals (skip content completely)
-        if ch == '\'' || ch == '"' {
-            let quote = ch;
-            i += 1;
+        // PostgreSQL escape string literal E'...' / e'...'
+        if (ch == 'e' || ch == 'E')
+            && next == Some('\'')
+            && !chars
+                .get(i.wrapping_sub(1))
+                .filter(|_| i > 0)
+                .is_some_and(|p| p.is_ascii_alphanumeric() || *p == '_' || *p == '$')
+        {
+            i += 2;
             while i < chars.len() {
                 if chars[i] == '\\' && i + 1 < chars.len() {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '\'' {
+                    if chars.get(i + 1).copied() == Some('\'') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // String literals / double-quoted identifiers (skip content completely)
+        if ch == '\'' || ch == '"' {
+            let quote = ch;
+            let allow_backslash =
+                (quote == '\'' && opts.backslash_escapes) || (quote == '"' && opts.backslash_escapes);
+            i += 1;
+            while i < chars.len() {
+                if allow_backslash && chars[i] == '\\' && i + 1 < chars.len() {
                     i += 2;
                     continue;
                 }
@@ -532,6 +693,22 @@ fn extract_tokens_with_depth(sql: &str) -> Vec<(String, usize)> {
             while i < chars.len() {
                 if chars[i] == '`' {
                     if chars.get(i + 1).copied() == Some('`') {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Bracket identifier (SQL Server / SQLite)
+        if opts.bracket_idents && ch == '[' {
+            i += 1;
+            while i < chars.len() {
+                if chars[i] == ']' {
+                    if chars.get(i + 1).copied() == Some(']') {
                         i += 2;
                         continue;
                     }
@@ -586,10 +763,13 @@ fn extract_tokens_with_depth(sql: &str) -> Vec<(String, usize)> {
 }
 
 /// Detects potentially destructive SQL statements requiring explicit user confirmation.
-pub fn analyze_destructive_statements(statements: &[String]) -> Vec<DestructiveWarning> {
+pub fn analyze_destructive_statements_with_opts(
+    statements: &[String],
+    opts: SqlLexOptions,
+) -> Vec<DestructiveWarning> {
     let mut warnings = Vec::new();
     for (idx, stmt) in statements.iter().enumerate() {
-        let tokens = extract_tokens_with_depth(stmt);
+        let tokens = extract_tokens_with_depth_opts(stmt, opts);
         let Some((first, _)) = tokens.first() else {
             continue;
         };
@@ -616,7 +796,16 @@ pub fn analyze_destructive_statements(statements: &[String]) -> Vec<DestructiveW
                 match main_action {
                     Some("DELETE") if !has_top_level_where => Some("delete_without_where"),
                     Some("UPDATE") if !has_top_level_where => Some("update_without_where"),
-                    _ => None,
+                    _ => {
+                        // Also check writable CTEs inside parentheses (PostgreSQL)
+                        if tokens.iter().any(|(t, d)| *d > 0 && t == "DELETE") {
+                            Some("delete_without_where")
+                        } else if tokens.iter().any(|(t, d)| *d > 0 && t == "UPDATE") {
+                            Some("update_without_where")
+                        } else {
+                            None
+                        }
+                    }
                 }
             }
             "DROP"
@@ -665,6 +854,11 @@ pub fn analyze_destructive_statements(statements: &[String]) -> Vec<DestructiveW
         }
     }
     warnings
+}
+
+/// Detects potentially destructive SQL statements using default MySQL-compatible lexing.
+pub fn analyze_destructive_statements(statements: &[String]) -> Vec<DestructiveWarning> {
+    analyze_destructive_statements_with_opts(statements, SqlLexOptions::mysql_default())
 }
 
 #[cfg(test)]
@@ -848,5 +1042,55 @@ END;
         // Plain transaction BEGIN; must still split normally
         let tx_script = "BEGIN; SELECT 1; COMMIT;";
         assert_eq!(split_sql_statements_with_options(tx_script, false).len(), 3);
+    }
+
+    #[test]
+    fn dialect_aware_lexing_blocks_bypasses_and_preserves_backslashes() {
+        let pg = SqlLexOptions::for_db_type(DbType::Postgres);
+        let stmts = split_sql_statements_with_lex("SELECT 'C:\\'; SELECT 2;", pg);
+        assert_eq!(stmts.len(), 2);
+        assert_eq!(stmts[0], "SELECT 'C:\\'");
+        assert_eq!(stmts[1], "SELECT 2");
+
+        // PG nested block comments (preserved intact, never split on inner semicolon)
+        let nested = split_sql_statements_with_lex("/* outer /* inner */ still comment ; */ SELECT 1;", pg);
+        assert_eq!(nested, vec!["/* outer /* inner */ still comment ; */ SELECT 1"]);
+
+        // Writable CTEs must be rejected in read-only mode
+        assert!(!is_read_only_statement_with_opts(
+            "WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d",
+            pg
+        ));
+        assert!(!is_read_only_statement_with_opts(
+            "WITH u AS (UPDATE users SET a = 1 RETURNING *) SELECT * FROM u",
+            pg
+        ));
+        // EXPLAIN ANALYSE (British spelling)
+        assert!(!is_read_only_statement_with_opts(
+            "EXPLAIN ANALYSE DELETE FROM users",
+            pg
+        ));
+        // SELECT ... INTO new_table
+        assert!(!is_read_only_statement_with_opts(
+            "SELECT * INTO leaked FROM users",
+            pg
+        ));
+        // MariaDB executable comment
+        assert!(!is_read_only_statement_with_opts(
+            "/*M!100000 DROP TABLE users */",
+            SqlLexOptions::for_db_type(DbType::Mariadb)
+        ));
+        // PG # operator inside read-only WITH
+        assert!(is_read_only_statement_with_opts(
+            "WITH c AS (SELECT data #>> '{a}' AS x FROM t) SELECT x FROM c",
+            pg
+        ));
+        // Destructive check catches writable CTEs
+        let cte_warn = analyze_destructive_statements_with_opts(
+            &["WITH d AS (DELETE FROM users RETURNING *) SELECT * FROM d".into()],
+            pg,
+        );
+        assert_eq!(cte_warn.len(), 1);
+        assert_eq!(cte_warn[0].reason, "delete_without_where");
     }
 }

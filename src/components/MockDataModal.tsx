@@ -85,7 +85,6 @@ export function MockDataModal() {
   const target = useWorkbenchStore((s) => s.mockDataModal);
   const close = useWorkbenchStore((s) => s.closeMockDataModal);
   const connections = useWorkbenchStore((s) => s.connections);
-  const tabs = useWorkbenchStore((s) => s.tabs);
   const loadTablePage = useWorkbenchStore((s) => s.loadTablePage);
 
   const [columns, setColumns] = useState<MockColumnConfig[]>([]);
@@ -119,15 +118,18 @@ export function MockDataModal() {
 
   useEffect(() => {
     if (!activeTaskId) return;
+    let disposed = false;
     let unlisten: (() => void) | null = null;
     void onTransferProgress((p) => {
       if (p.task_id === activeTaskId) {
         setProgress(p);
       }
     }).then((fn) => {
-      unlisten = fn;
+      if (disposed) fn();
+      else unlisten = fn;
     });
     return () => {
+      disposed = true;
       if (unlisten) unlisten();
     };
   }, [activeTaskId]);
@@ -205,7 +207,7 @@ export function MockDataModal() {
         setDoneMsg(t("mock.cancelledNotice", { count: res.inserted_rows }));
       } else {
         setDoneMsg(t("mock.doneNotice", { count: res.inserted_rows, ms: res.duration_ms }));
-        const matchTab = tabs.find(
+        const matchTab = useWorkbenchStore.getState().tabs.find(
           (tb) =>
             tb.type === "table" &&
             tb.connectionId === target.connectionId &&
