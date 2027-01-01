@@ -90,7 +90,10 @@ export function ConnectionModal() {
       setName(editing.name);
       const rawType = editing.db_type;
       const mappedType: DbType =
-        rawType === "mariadb" || rawType === "postgres" || rawType === "sqlite"
+        rawType === "mariadb" ||
+        rawType === "postgres" ||
+        rawType === "sqlite" ||
+        rawType === "redis"
           ? rawType
           : "mysql";
       setDbType(mappedType);
@@ -200,6 +203,7 @@ export function ConnectionModal() {
   };
 
   const isSqlite = dbType === "sqlite";
+  const isRedis = dbType === "redis";
 
   const handleDbTypeChange = (next: DbType) => {
     setDbType(next);
@@ -213,12 +217,16 @@ export function ConnectionModal() {
       setTlsMode("disabled");
       setSshEnabled(false);
       setProxyEnabled(false);
+    } else if (next === "redis") {
+      if (port === "3306" || port === "5432" || port === "0" || port === "") setPort("6379");
+      if (username === "root" || username === "postgres") setUsername("");
+      if (!editing && host === "") setHost("127.0.0.1");
     } else if (next === "postgres") {
-      if (port === "3306" || port === "0" || port === "") setPort("5432");
+      if (port === "3306" || port === "6379" || port === "0" || port === "") setPort("5432");
       if (username === "root" || username === "") setUsername("postgres");
       if (!editing && host === "") setHost("127.0.0.1");
     } else {
-      if (port === "5432" || port === "0" || port === "") setPort("3306");
+      if (port === "5432" || port === "6379" || port === "0" || port === "") setPort("3306");
       if (username === "postgres" || username === "") setUsername("root");
       if (!editing && host === "") setHost("127.0.0.1");
     }
@@ -428,6 +436,7 @@ export function ConnectionModal() {
                     <option value="mariadb">MariaDB</option>
                     <option value="postgres">PostgreSQL</option>
                     <option value="sqlite">SQLite</option>
+                    <option value="redis">Redis</option>
                   </select>
                 </label>
               </div>
@@ -519,9 +528,10 @@ export function ConnectionModal() {
                       </span>
                       <input
                         type="text"
-                        required
+                        required={!isRedis}
                         value={username}
                         onChange={(e) => setUsername(e.target.value)}
+                        placeholder={isRedis ? t("connModal.redisUserPlaceholder") : undefined}
                         className="w-full rounded border px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-400"
                         style={inputStyle}
                       />
@@ -580,7 +590,9 @@ export function ConnectionModal() {
                         placeholder={
                           dbType === "postgres"
                             ? t("connModal.defaultDbPgPlaceholder")
-                            : t("connModal.databasePlaceholder")
+                            : isRedis
+                              ? t("connModal.redisDbPlaceholder")
+                              : t("connModal.databasePlaceholder")
                         }
                         className="w-full rounded border px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-400"
                         style={inputStyle}

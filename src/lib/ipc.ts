@@ -48,7 +48,7 @@ export interface ConnectionOptions {
   proxy: ProxyConfig;
 }
 
-export type DbType = "mysql" | "mariadb" | "postgres" | "sqlite";
+export type DbType = "mysql" | "mariadb" | "postgres" | "sqlite" | "redis";
 
 export interface ConnectionSummary {
   id: string;
@@ -408,7 +408,7 @@ const BROWSER_FALLBACK_RUNTIME: RuntimeInfo = {
   platform: "web",
   arch: "browser",
   encryption_mode: "portable (ChaCha20-Poly1305)",
-  supported_drivers: ["MySQL", "MariaDB", "PostgreSQL", "SQLite"],
+  supported_drivers: ["MySQL", "MariaDB", "PostgreSQL", "SQLite", "Redis"],
 };
 
 export async function getRuntimeInfo(): Promise<RuntimeInfo> {
@@ -1078,4 +1078,225 @@ export async function killSession(
 ): Promise<void> {
   requireTauri();
   await invoke<void>("kill_session", { connectionId, processId, queryOnly });
+}
+
+// ---------- Milestone 4B: Redis ----------
+
+export interface RedisDbInfo {
+  index: number;
+  name: string;
+  keys: number;
+}
+
+export interface RedisKeyEntry {
+  key: string;
+  key_type: string;
+  ttl: number;
+}
+
+export interface RedisScanResult {
+  cursor: string;
+  keys: RedisKeyEntry[];
+  db_size: number;
+}
+
+export interface RedisHashField {
+  field: string;
+  value: string;
+}
+
+export interface RedisZSetMember {
+  member: string;
+  score: number;
+}
+
+export interface RedisStreamEntry {
+  id: string;
+  fields: RedisHashField[];
+}
+
+export type RedisKeyValue =
+  | { kind: "string"; value: string; is_binary: boolean; hex: string | null; byte_len: number }
+  | { kind: "hash"; entries: RedisHashField[]; total: number }
+  | { kind: "list"; items: string[]; total: number }
+  | { kind: "set"; members: string[]; total: number }
+  | { kind: "zset"; members: RedisZSetMember[]; total: number }
+  | { kind: "stream"; entries: RedisStreamEntry[]; total: number }
+  | { kind: "unsupported"; raw_type: string };
+
+export interface RedisKeyDetail {
+  key: string;
+  key_type: string;
+  ttl: number;
+  encoding: string | null;
+  memory_bytes: number | null;
+  value: RedisKeyValue;
+}
+
+export interface RedisCreateKeyInput {
+  key: string;
+  key_type: string;
+  string_value?: string | null;
+  field?: string | null;
+  score?: number | null;
+  ttl_secs?: number | null;
+}
+
+export type RedisCollectionMutation =
+  | { kind: "hash_set"; field: string; value: string }
+  | { kind: "hash_delete"; field: string }
+  | { kind: "list_push"; value: string; left: boolean }
+  | { kind: "list_set"; index: number; value: string }
+  | { kind: "list_remove"; value: string }
+  | { kind: "set_add"; member: string }
+  | { kind: "set_remove"; member: string }
+  | { kind: "zset_add"; member: string; score: number }
+  | { kind: "zset_remove"; member: string }
+  | { kind: "stream_add"; fields: RedisHashField[] }
+  | { kind: "stream_delete"; id: string };
+
+export interface RedisCommandOutput {
+  command: string;
+  result_type: string;
+  formatted: string;
+  duration_ms: number;
+}
+
+export interface RedisServerInfo {
+  version: string;
+  mode: string;
+  os: string;
+  uptime_secs: number;
+  connected_clients: number;
+  used_memory_human: string;
+  used_memory_peak_human: string;
+  total_commands_processed: number;
+  instantaneous_ops_per_sec: number;
+  role: string;
+  databases: RedisDbInfo[];
+  raw_sections: Record<string, [string, string][]>;
+}
+
+export async function redisListDatabases(connectionId: string): Promise<RedisDbInfo[]> {
+  requireTauri();
+  return invoke<RedisDbInfo[]>("redis_list_databases", { connectionId });
+}
+
+export async function redisScanKeys(params: {
+  connectionId: string;
+  db: number;
+  cursor: string;
+  pattern: string;
+  count?: number;
+  typeFilter?: string | null;
+}): Promise<RedisScanResult> {
+  requireTauri();
+  return invoke<RedisScanResult>("redis_scan_keys", {
+    connectionId: params.connectionId,
+    db: params.db,
+    cursor: params.cursor,
+    pattern: params.pattern,
+    count: params.count ?? 200,
+    typeFilter: params.typeFilter ?? null,
+  });
+}
+
+export async function redisGetKey(
+  connectionId: string,
+  db: number,
+  key: string,
+  limit = 500,
+): Promise<RedisKeyDetail> {
+  requireTauri();
+  return invoke<RedisKeyDetail>("redis_get_key", { connectionId, db, key, limit });
+}
+
+export async function redisSetString(
+  connectionId: string,
+  db: number,
+  key: string,
+  value: string,
+  ttlSecs?: number | null,
+): Promise<void> {
+  requireTauri();
+  await invoke<void>("redis_set_string", {
+    connectionId,
+    db,
+    key,
+    value,
+    ttlSecs: ttlSecs ?? null,
+  });
+}
+
+export async function redisCreateKey(
+  connectionId: string,
+  db: number,
+  input: RedisCreateKeyInput,
+): Promise<void> {
+  requireTauri();
+  await invoke<void>("redis_create_key", { connectionId, db, input });
+}
+
+export async function redisDeleteKeys(
+  connectionId: string,
+  db: number,
+  keys: string[],
+): Promise<number> {
+  requireTauri();
+  return invoke<number>("redis_delete_keys", { connectionId, db, keys });
+}
+
+export async function redisRenameKey(
+  connectionId: string,
+  db: number,
+  oldKey: string,
+  newKey: string,
+): Promise<void> {
+  requireTauri();
+  await invoke<void>("redis_rename_key", { connectionId, db, oldKey, newKey });
+}
+
+export async function redisUpdateTtl(
+  connectionId: string,
+  db: number,
+  key: string,
+  ttlSecs: number,
+): Promise<void> {
+  requireTauri();
+  await invoke<void>("redis_update_ttl", { connectionId, db, key, ttlSecs });
+}
+
+export async function redisMutateCollection(
+  connectionId: string,
+  db: number,
+  key: string,
+  mutation: RedisCollectionMutation,
+): Promise<void> {
+  requireTauri();
+  await invoke<void>("redis_mutate_collection", { connectionId, db, key, mutation });
+}
+
+export async function redisFlushDb(connectionId: string, db: number): Promise<void> {
+  requireTauri();
+  await invoke<void>("redis_flush_db", { connectionId, db });
+}
+
+export async function redisExecuteCommand(
+  connectionId: string,
+  db: number,
+  commandLine: string,
+  confirmDestructive = false,
+): Promise<RedisCommandOutput> {
+  requireTauri();
+  return invoke<RedisCommandOutput>("redis_execute_command", {
+    connectionId,
+    db,
+    commandLine,
+    confirmDestructive,
+  });
+}
+
+export async function redisGetServerInfo(connectionId: string): Promise<RedisServerInfo> {
+  requireTauri();
+  return invoke<RedisServerInfo>("redis_get_server_info", { connectionId });
 }

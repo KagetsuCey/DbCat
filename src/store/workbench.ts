@@ -9,6 +9,7 @@ import {
   type IndexInfo,
   type QueryExecutionResponse,
   type QueryHistoryItem,
+  type RedisDbInfo,
   type RuntimeInfo,
   type SqlSnippet,
   type TableDesignDraft,
@@ -41,6 +42,7 @@ import {
   listSnippets,
   listTableColumns,
   listTableIndexes,
+  redisListDatabases,
   setSetting,
   tableMaintenance,
 } from "@/lib/ipc";
@@ -104,7 +106,15 @@ export interface DesignerTab {
   savedNotice?: boolean;
 }
 
-export type WorkbenchTab = WelcomeTab | QueryTab | TableTab | DesignerTab;
+export interface RedisTab {
+  id: string;
+  type: "redis";
+  connectionId: string;
+  dbIndex: number;
+  initialView?: "browser" | "console" | "info";
+}
+
+export type WorkbenchTab = WelcomeTab | QueryTab | TableTab | DesignerTab | RedisTab;
 
 export interface LogEntry {
   id: string;
@@ -291,6 +301,7 @@ interface WorkbenchState {
   connections: ConnectionSummary[];
   connectedIds: Record<string, { serverVersion: string }>;
   databasesByConn: Record<string, string[]>;
+  redisDbsByConn: Record<string, RedisDbInfo[]>;
   schemasByDb: Record<string, string[]>;
   objectsByDb: Record<string, DatabaseObjects>;
   columnsByTable: Record<string, ColumnInfo[]>;
@@ -348,10 +359,16 @@ interface WorkbenchState {
   connectAction: (id: string) => Promise<boolean>;
   disconnectAction: (id: string) => Promise<void>;
   loadDatabases: (connId: string) => Promise<string[]>;
+  loadRedisDatabases: (connId: string) => Promise<RedisDbInfo[]>;
   loadSchemas: (connId: string, db: string) => Promise<string[]>;
   loadDatabaseObjects: (connId: string, db: string, schema?: string) => Promise<DatabaseObjects | null>;
   loadTableSchema: (connId: string, db: string, table: string, schema?: string) => Promise<void>;
 
+  openRedisTab: (
+    connectionId: string,
+    dbIndex: number,
+    initialView?: "browser" | "console" | "info",
+  ) => void;
   openQueryTab: (opts?: {
     connectionId?: string;
     database?: string;
@@ -426,6 +443,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   connections: [],
   connectedIds: {},
   databasesByConn: {},
+  redisDbsByConn: {},
   schemasByDb: {},
   objectsByDb: {},
   columnsByTable: {},
@@ -642,6 +660,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         delete nextConnected[id];
         const nextDbs = { ...state.databasesByConn };
         delete nextDbs[id];
+        const nextRedisDbs = { ...state.redisDbsByConn };
+        delete nextRedisDbs[id];
         const nextSchemas = Object.fromEntries(
           Object.entries(state.schemasByDb).filter(([k]) => !k.startsWith(`${id}::`)),
         );
@@ -658,6 +678,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           connections: state.connections.filter((c) => c.id !== id),
           connectedIds: nextConnected,
           databasesByConn: nextDbs,
+          redisDbsByConn: nextRedisDbs,
           schemasByDb: nextSchemas,
           objectsByDb: nextObjs,
           columnsByTable: nextCols,
@@ -685,7 +706,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         version: ping.server_version,
         ms: ping.latency_ms,
       });
-      await get().loadDatabases(id);
+      if (conn?.db_type === "redis") {
+        await get().loadRedisDatabases(id);
+      } else {
+        await get().loadDatabases(id);
+      }
       return true;
     } catch (err) {
       get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
@@ -716,6 +741,23 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         databasesByConn: { ...state.databasesByConn, [connId]: dbs },
       }));
       return dbs;
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+      return [];
+    }
+  },
+
+  loadRedisDatabases: async (connId) => {
+    try {
+      const infoList = await redisListDatabases(connId);
+      set((state) => ({
+        redisDbsByConn: { ...state.redisDbsByConn, [connId]: infoList },
+        databasesByConn: {
+          ...state.databasesByConn,
+          [connId]: infoList.map((d) => d.name),
+        },
+      }));
+      return infoList;
     } catch (err) {
       get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
       return [];
@@ -764,13 +806,51 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
+  openRedisTab: (connectionId, dbIndex, initialView = "browser") => {
+    const existing = get().tabs.find(
+      (t): t is RedisTab =>
+        t.type === "redis" && t.connectionId === connectionId && t.dbIndex === dbIndex,
+    );
+    if (existing) {
+      set((state) => ({
+        activeTabId: existing.id,
+        tabs: state.tabs.map((t) =>
+          t.id === existing.id && t.type === "redis" ? { ...t, initialView } : t,
+        ),
+      }));
+      return;
+    }
+    const id = `redis-${connectionId}-db${dbIndex}`;
+    const newTab: RedisTab = {
+      id,
+      type: "redis",
+      connectionId,
+      dbIndex,
+      initialView,
+    };
+    set((state) => ({
+      tabs: [...state.tabs, newTab],
+      activeTabId: id,
+    }));
+  },
+
   openQueryTab: (opts) => {
+    const requestedConnId = opts?.connectionId;
+    if (requestedConnId) {
+      const reqConn = get().connections.find((c) => c.id === requestedConnId);
+      if (reqConn?.db_type === "redis") {
+        get().openRedisTab(requestedConnId, 0, "console");
+        return;
+      }
+    }
     const n = get().queryCounter;
     const id = `query-${n}-${Date.now()}`;
     const defaultConnId =
       opts?.connectionId ??
-      Object.keys(get().connectedIds)[0] ??
-      get().connections[0]?.id ??
+      Object.keys(get().connectedIds).find(
+        (cid) => get().connections.find((c) => c.id === cid)?.db_type !== "redis",
+      ) ??
+      get().connections.find((c) => c.db_type !== "redis")?.id ??
       undefined;
     const conn = defaultConnId ? get().connections.find((c) => c.id === defaultConnId) : undefined;
     const defaultDb =

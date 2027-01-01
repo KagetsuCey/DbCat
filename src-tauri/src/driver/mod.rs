@@ -4,6 +4,7 @@ pub mod mutate;
 pub mod mysql;
 pub mod postgres;
 pub mod proxy;
+pub mod redis;
 pub mod sql_split;
 pub mod sqlite;
 pub mod transfer;
@@ -21,6 +22,7 @@ pub enum DbType {
     Mariadb,
     Postgres,
     Sqlite,
+    Redis,
 }
 
 impl DbType {
@@ -30,6 +32,7 @@ impl DbType {
             Self::Mariadb => "mariadb",
             Self::Postgres => "postgres",
             Self::Sqlite => "sqlite",
+            Self::Redis => "redis",
         }
     }
 
@@ -39,6 +42,7 @@ impl DbType {
             Self::Mariadb => "MariaDB",
             Self::Postgres => "PostgreSQL",
             Self::Sqlite => "SQLite",
+            Self::Redis => "Redis",
         }
     }
 
@@ -47,6 +51,7 @@ impl DbType {
             Self::Mysql | Self::Mariadb => 3306,
             Self::Postgres => 5432,
             Self::Sqlite => 0,
+            Self::Redis => 6379,
         }
     }
 
@@ -61,6 +66,7 @@ impl DbType {
             "mariadb" => Ok(Self::Mariadb),
             "postgres" | "postgresql" | "pgsql" => Ok(Self::Postgres),
             "sqlite" | "sqlite3" => Ok(Self::Sqlite),
+            "redis" | "valkey" => Ok(Self::Redis),
             other => Err(AppError::InvalidInput(format!(
                 "Unsupported database type: {other}"
             ))),

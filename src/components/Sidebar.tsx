@@ -23,10 +23,12 @@ import {
 } from "lucide-react";
 import { ActionDialog, ContextMenu, type ContextMenuItem } from "@/components/ContextMenu";
 import { useI18n } from "@/i18n";
+import { formatIpcError, redisFlushDb } from "@/lib/ipc";
 import { dbCacheKey, tableCacheKey, useWorkbenchStore } from "@/store/workbench";
 
 type PendingDialog =
   | { kind: "delete_conn"; connId: string; name: string }
+  | { kind: "redis_flush"; connId: string; db: number }
   | { kind: "rename"; connId: string; db: string; schema?: string; table: string }
   | { kind: "duplicate"; connId: string; db: string; schema?: string; table: string }
   | { kind: "truncate"; connId: string; db: string; schema?: string; table: string }
@@ -39,6 +41,8 @@ function engineBadge(dbType: string): string {
       return "PG";
     case "sqlite":
       return "SQLite";
+    case "redis":
+      return "Redis";
     case "mariadb":
       return "Maria";
     default:
@@ -67,6 +71,7 @@ export function Sidebar() {
   const connections = useWorkbenchStore((s) => s.connections);
   const connectedIds = useWorkbenchStore((s) => s.connectedIds);
   const databasesByConn = useWorkbenchStore((s) => s.databasesByConn);
+  const redisDbsByConn = useWorkbenchStore((s) => s.redisDbsByConn);
   const schemasByDb = useWorkbenchStore((s) => s.schemasByDb);
   const objectsByDb = useWorkbenchStore((s) => s.objectsByDb);
   const columnsByTable = useWorkbenchStore((s) => s.columnsByTable);
@@ -78,10 +83,12 @@ export function Sidebar() {
   const connectAction = useWorkbenchStore((s) => s.connectAction);
   const disconnectAction = useWorkbenchStore((s) => s.disconnectAction);
   const loadDatabases = useWorkbenchStore((s) => s.loadDatabases);
+  const loadRedisDatabases = useWorkbenchStore((s) => s.loadRedisDatabases);
   const loadSchemas = useWorkbenchStore((s) => s.loadSchemas);
   const loadDatabaseObjects = useWorkbenchStore((s) => s.loadDatabaseObjects);
   const loadTableSchema = useWorkbenchStore((s) => s.loadTableSchema);
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
+  const openRedisTab = useWorkbenchStore((s) => s.openRedisTab);
   const openTableTab = useWorkbenchStore((s) => s.openTableTab);
   const openDdlTab = useWorkbenchStore((s) => s.openDdlTab);
   const openCreateTableTab = useWorkbenchStore((s) => s.openCreateTableTab);
@@ -163,7 +170,14 @@ export function Sidebar() {
       });
     } else {
       setExpanded((prev) => ({ ...prev, [nodeKey]: true }));
-      if (!databasesByConn[connId]) {
+      const connObj = connections.find((c) => c.id === connId);
+      if (connObj?.db_type === "redis") {
+        if (!redisDbsByConn[connId]) {
+          await withLoading(nodeKey, async () => {
+            await loadRedisDatabases(connId);
+          });
+        }
+      } else if (!databasesByConn[connId]) {
         await withLoading(nodeKey, async () => {
           await loadDatabases(connId);
         });
@@ -259,16 +273,34 @@ export function Sidebar() {
               label: t("sidebar.actionRefresh"),
               onClick: () => {
                 void withLoading(connKey, async () => {
-                  await loadDatabases(conn.id);
+                  if (conn.db_type === "redis") await loadRedisDatabases(conn.id);
+                  else await loadDatabases(conn.id);
                 });
               },
             },
           ]
         : []),
-      {
-        label: t("sidebar.actionNewQuery"),
-        onClick: () => openQueryTab({ connectionId: conn.id }),
-      },
+      ...(conn.db_type === "redis"
+        ? [
+            {
+              label: t("sidebar.ctxRedisConsole"),
+              onClick: () => openRedisTab(conn.id, 0, "console"),
+            },
+            ...(isConnected
+              ? [
+                  {
+                    label: t("sidebar.ctxRedisInfo"),
+                    onClick: () => openRedisTab(conn.id, 0, "info"),
+                  },
+                ]
+              : []),
+          ]
+        : [
+            {
+              label: t("sidebar.actionNewQuery"),
+              onClick: () => openQueryTab({ connectionId: conn.id }),
+            },
+          ]),
       ...(isConnected && conn.db_type !== "sqlite"
         ? [
             {
@@ -289,6 +321,38 @@ export function Sidebar() {
       },
     ];
     setCtxMenu({ x: e.clientX, y: e.clientY, items });
+  };
+
+  const openRedisDbContextMenu = (e: React.MouseEvent, connId: string, dbIndex: number) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setCtxMenu({
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        {
+          label: t("sidebar.ctxRedisBrowser"),
+          onClick: () => openRedisTab(connId, dbIndex, "browser"),
+        },
+        {
+          label: t("sidebar.ctxRedisConsole"),
+          onClick: () => openRedisTab(connId, dbIndex, "console"),
+        },
+        {
+          label: t("sidebar.actionRefresh"),
+          dividerBefore: true,
+          onClick: () => {
+            void loadRedisDatabases(connId);
+          },
+        },
+        {
+          label: t("sidebar.ctxFlushDb"),
+          danger: true,
+          dividerBefore: true,
+          onClick: () => setPendingDialog({ kind: "redis_flush", connId, db: dbIndex }),
+        },
+      ],
+    });
   };
 
   const openDbContextMenu = (
@@ -871,6 +935,7 @@ export function Sidebar() {
                         onClick={() => {
                           void withLoading(connKey, async () => {
                             if (!connectedIds[conn.id]) await connectAction(conn.id);
+                            else if (conn.db_type === "redis") await loadRedisDatabases(conn.id);
                             else await loadDatabases(conn.id);
                           });
                         }}
@@ -940,8 +1005,42 @@ export function Sidebar() {
                     </div>
                   </div>
 
-                  {/* Databases */}
-                  {isConnOpen && (
+                  {/* Databases / Redis Logical DBs */}
+                  {isConnOpen && conn.db_type === "redis" && (
+                    <ul
+                      className="ml-4 space-y-0.5 border-l pl-1.5"
+                      style={{ borderColor: "var(--border-subtle)" }}
+                    >
+                      {(redisDbsByConn[conn.id] ?? []).map((rdb) => (
+                        <li key={rdb.index}>
+                          <div
+                            className="group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 hover:bg-white/5"
+                            onClick={() => openRedisTab(conn.id, rdb.index, "browser")}
+                            onContextMenu={(e) => openRedisDbContextMenu(e, conn.id, rdb.index)}
+                          >
+                            <Database
+                              className="h-3.5 w-3.5 shrink-0"
+                              style={{ color: "#f43f5e" }}
+                            />
+                            <span className="truncate font-mono text-xs">{rdb.name}</span>
+                            {rdb.keys > 0 && (
+                              <span
+                                className="ml-auto rounded px-1.5 font-mono text-[10px]"
+                                style={{
+                                  backgroundColor: "var(--bg-elevated)",
+                                  color: "var(--text-muted)",
+                                }}
+                              >
+                                {rdb.keys}
+                              </span>
+                            )}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+
+                  {isConnOpen && conn.db_type !== "redis" && (
                     <ul
                       className="ml-4 space-y-0.5 border-l pl-1.5"
                       style={{ borderColor: "var(--border-subtle)" }}
@@ -1137,6 +1236,26 @@ export function Sidebar() {
           onCancel={() => setPendingDialog(null)}
           onConfirm={async () => {
             await deleteConnectionAction(pendingDialog.connId);
+            setPendingDialog(null);
+          }}
+        />
+      )}
+
+      {pendingDialog?.kind === "redis_flush" && (
+        <ActionDialog
+          title={t("redis.flushTitle")}
+          description={t("redis.flushDesc", { db: pendingDialog.db })}
+          danger
+          onCancel={() => setPendingDialog(null)}
+          onConfirm={async () => {
+            try {
+              await redisFlushDb(pendingDialog.connId, pendingDialog.db);
+              await loadRedisDatabases(pendingDialog.connId);
+            } catch (err) {
+              useWorkbenchStore
+                .getState()
+                .addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+            }
             setPendingDialog(null);
           }}
         />

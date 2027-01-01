@@ -152,7 +152,7 @@ fn map_conn_type(raw: &str) -> (Option<String>, bool, u16) {
         "SQLITE" => (Some("sqlite".into()), true, 0),
         "MSSQL" | "SQLSERVER" => (None, false, 1433),
         "MONGODB" => (None, false, 27017),
-        "REDIS" => (None, false, 6379),
+        "REDIS" => (Some("redis".into()), true, 6379),
         _ => (None, false, 3306),
     }
 }
@@ -425,11 +425,12 @@ mod tests {
   <Connection ConnectionName="Analytics PG" ConnType="PGSQL" Host="pg.internal" Port="5432" UserName="pg" Password="BADHEX" />
   <Connection ConnectionName="App SQLite" ConnType="SQLITE" DatabaseFileName="C:\data\app.db" />
   <Connection ConnectionName="Legacy Oracle" ConnType="ORACLE" Host="ora.internal" Port="1521" UserName="sys" />
+  <Connection ConnectionName="Cache Redis" ConnType="REDIS" Host="redis.internal" Port="6379" />
 </Connections>"#
         );
 
         let parsed = parse_ncx_str(&xml).unwrap();
-        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed.len(), 6);
 
         assert_eq!(parsed[0].preview.name, "Prod MySQL");
         assert_eq!(parsed[0].preview.db_type.as_deref(), Some("mysql"));
@@ -458,5 +459,9 @@ mod tests {
 
         assert!(!parsed[4].preview.supported);
         assert!(parsed[4].preview.db_type.is_none());
+
+        assert!(parsed[5].preview.supported);
+        assert_eq!(parsed[5].preview.db_type.as_deref(), Some("redis"));
+        assert_eq!(parsed[5].preview.port, 6379);
     }
 }

@@ -125,6 +125,18 @@ pub fn run() {
             commands::explain_sql,
             commands::list_processlist,
             commands::kill_session,
+            commands::redis_list_databases,
+            commands::redis_scan_keys,
+            commands::redis_get_key,
+            commands::redis_set_string,
+            commands::redis_create_key,
+            commands::redis_delete_keys,
+            commands::redis_rename_key,
+            commands::redis_update_ttl,
+            commands::redis_mutate_collection,
+            commands::redis_flush_db,
+            commands::redis_execute_command,
+            commands::redis_get_server_info,
         ])
         .setup(move |app| {
             // Programmatically create the main window so WebView2 user data is strictly

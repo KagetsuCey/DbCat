@@ -12,6 +12,10 @@ use crate::driver::manager::{ActiveConnection, CancelHandle, DriverBackend};
 use crate::driver::mutate;
 use crate::driver::mysql;
 use crate::driver::postgres;
+use crate::driver::redis::{
+    self, RedisCollectionMutation, RedisCommandOutput, RedisCreateKeyInput, RedisDbInfo,
+    RedisHandle, RedisKeyDetail, RedisScanResult, RedisServerInfo,
+};
 use crate::driver::sql_split::{
     analyze_destructive_statements, split_sql_statements, split_sql_statements_with_options,
 };
@@ -143,7 +147,7 @@ fn validate_connection_fields(
             "Port must be between 1 and 65535".into(),
         ));
     }
-    if username.trim().is_empty() {
+    if db_type != DbType::Redis && username.trim().is_empty() {
         return Err(AppError::InvalidInput("Username cannot be empty".into()));
     }
     Ok(())
@@ -246,6 +250,7 @@ pub fn get_runtime_info(state: State<'_, AppState>) -> RuntimeInfo {
             DbType::Mariadb.display_name().to_string(),
             DbType::Postgres.display_name().to_string(),
             DbType::Sqlite.display_name().to_string(),
+            DbType::Redis.display_name().to_string(),
         ],
     }
 }
@@ -512,6 +517,7 @@ pub async fn test_connection(
         DbType::Mysql | DbType::Mariadb => mysql::ping_config(&config).await,
         DbType::Postgres => postgres::ping_config(&config).await,
         DbType::Sqlite => sqlite::ping_config(&config).await,
+        DbType::Redis => redis::ping_config(&config).await,
     }
 }
 
@@ -545,6 +551,7 @@ pub async fn list_databases(
         DriverBackend::Mysql(pool) => mysql::list_databases(pool).await,
         DriverBackend::Postgres(handle) => postgres::list_databases(handle).await,
         DriverBackend::Sqlite(handle) => sqlite::list_databases(handle).await,
+        DriverBackend::Redis(handle) => redis::list_databases(handle).await,
     }
 }
 
@@ -557,7 +564,7 @@ pub async fn list_schemas(
     let active = ensure_active_connection(&state, &connection_id).await?;
     match &active.backend {
         DriverBackend::Postgres(handle) => postgres::list_schemas(handle, &database).await,
-        DriverBackend::Mysql(_) | DriverBackend::Sqlite(_) => Ok(Vec::new()),
+        DriverBackend::Mysql(_) | DriverBackend::Sqlite(_) | DriverBackend::Redis(_) => Ok(Vec::new()),
     }
 }
 
@@ -575,6 +582,9 @@ pub async fn list_database_objects(
             postgres::list_database_objects(handle, &database, schema.as_deref()).await
         }
         DriverBackend::Sqlite(handle) => sqlite::list_database_objects(handle, &database).await,
+        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "SQL objects are not applicable to Redis connections".into(),
+        )),
     }
 }
 
@@ -595,6 +605,9 @@ pub async fn list_table_columns(
         DriverBackend::Sqlite(handle) => {
             sqlite::list_table_columns(handle, &database, &table).await
         }
+        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "Table columns are not applicable to Redis connections".into(),
+        )),
     }
 }
 
@@ -615,6 +628,9 @@ pub async fn list_table_indexes(
         DriverBackend::Sqlite(handle) => {
             sqlite::list_table_indexes(handle, &database, &table).await
         }
+        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "Table indexes are not applicable to Redis connections".into(),
+        )),
     }
 }
 
@@ -633,6 +649,9 @@ pub async fn get_table_ddl(
             postgres::get_table_ddl(handle, &database, schema.as_deref(), &table).await
         }
         DriverBackend::Sqlite(handle) => sqlite::get_table_ddl(handle, &database, &table).await,
+        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "Table DDL is not applicable to Redis connections".into(),
+        )),
     }
 }
 
@@ -688,6 +707,9 @@ pub async fn browse_table(
             )
             .await
         }
+        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "SQL table browsing is not applicable to Redis connections".into(),
+        )),
     }
 }
 
@@ -709,6 +731,9 @@ pub fn preview_table_mutations(
         }
         DbType::Postgres => postgres::preview_mutations_sql(schema.as_deref(), &table, &mutations),
         DbType::Sqlite => sqlite::preview_mutations_sql(&database, &table, &mutations),
+        DbType::Redis => Err(AppError::InvalidInput(
+            "SQL mutation preview is not applicable to Redis connections".into(),
+        )),
     }
 }
 
@@ -740,6 +765,9 @@ pub async fn apply_table_mutations(
         DriverBackend::Sqlite(handle) => {
             sqlite::apply_mutations(handle, active.read_only, &database, &table, &mutations).await
         }
+        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "SQL mutations are not applicable to Redis connections".into(),
+        )),
     }
 }
 
@@ -758,6 +786,9 @@ pub async fn get_table_design(
             postgres::get_table_design(handle, &database, schema.as_deref(), &table).await
         }
         DriverBackend::Sqlite(handle) => sqlite::get_table_design(handle, &database, &table).await,
+        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "Table design is not applicable to Redis connections".into(),
+        )),
     }
 }
 
@@ -786,6 +817,9 @@ pub fn preview_table_design_ddl(
             Some(orig) => sqlite::generate_alter_table_sql(&database, orig, &draft),
             None => sqlite::generate_create_table_sql(&database, &draft),
         },
+        DbType::Redis => Err(AppError::InvalidInput(
+            "Table DDL preview is not applicable to Redis connections".into(),
+        )),
     }
 }
 
@@ -819,6 +853,9 @@ pub async fn apply_table_design(
             sqlite::apply_table_design(handle, active.read_only, &database, original.as_ref(), &draft)
                 .await
         }
+        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "Table design DDL is not applicable to Redis connections".into(),
+        )),
     }
 }
 
@@ -850,6 +887,9 @@ pub async fn table_maintenance(
         DriverBackend::Sqlite(handle) => {
             sqlite::table_maintenance(handle, active.read_only, &database, &table, &action).await
         }
+        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "SQL table maintenance is not applicable to Redis connections".into(),
+        )),
     }
 }
 
@@ -969,6 +1009,9 @@ pub async fn execute_sql(
         DriverBackend::Sqlite(handle) => {
             sqlite::execute_statements(handle, active.read_only, &statements, max_rows).await
         }
+        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "Use the Redis command console for Redis connections".into(),
+        )),
     };
 
     state.connections.unregister_running_query(&query_id).await;
@@ -1113,6 +1156,9 @@ pub async fn export_table(
             )
             .await
         }
+        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "Table export is not applicable to Redis connections".into(),
+        )),
     };
     state.transfers.unregister(&task_id).await;
     if let Err(ref err) = res {
@@ -1199,6 +1245,9 @@ pub async fn export_query(
             )
             .await
         }
+        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "SQL query export is not applicable to Redis connections".into(),
+        )),
     };
     state.transfers.unregister(&task_id).await;
     if let Err(ref err) = res {
@@ -1279,6 +1328,9 @@ pub async fn export_database_sql(
             )
             .await
         }
+        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "SQL dump export is not applicable to Redis connections".into(),
+        )),
     };
     state.transfers.unregister(&task_id).await;
     if let Err(ref err) = res {
@@ -1381,6 +1433,9 @@ pub async fn import_table_data(
             )
             .await
         }
+        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "Table data import is not applicable to Redis connections".into(),
+        )),
     };
     state.transfers.unregister(&task_id).await;
     if let Err(ref err) = res {
@@ -1458,6 +1513,9 @@ pub async fn import_sql_file(
             )
             .await
         }
+        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "SQL file import is not applicable to Redis connections".into(),
+        )),
     };
     state.transfers.unregister(&task_id).await;
     if let Err(ref err) = res {
@@ -1526,7 +1584,7 @@ pub async fn import_ncx_connections(
         }
         let default_user = match db_type.as_str() {
             "postgres" => "postgres",
-            "sqlite" => "",
+            "sqlite" | "redis" => "",
             _ => "root",
         };
         let db_pw_update = match entry.password.as_deref().filter(|p| !p.is_empty()) {
@@ -1658,6 +1716,9 @@ pub async fn explain_sql(
             .await
         }
         DriverBackend::Sqlite(handle) => sqlite::explain_query(handle, active.read_only, &sql).await,
+        DriverBackend::Redis(_) => Err(AppError::InvalidInput(
+            "EXPLAIN is not applicable to Redis connections".into(),
+        )),
     }
 }
 
@@ -1670,6 +1731,7 @@ pub async fn list_processlist(
     match &active.backend {
         DriverBackend::Mysql(pool) => mysql::list_processlist(pool).await,
         DriverBackend::Postgres(handle) => postgres::list_processlist(handle).await,
+        DriverBackend::Redis(handle) => redis::list_processlist(handle).await,
         DriverBackend::Sqlite(_) => Err(AppError::InvalidInput(
             "Processlist is not supported for SQLite connections".into(),
         )),
@@ -1691,8 +1753,178 @@ pub async fn kill_session(
         DriverBackend::Postgres(handle) => {
             postgres::kill_session(handle, active.read_only, process_id, query_only).await
         }
+        DriverBackend::Redis(handle) => {
+            redis::kill_session(handle, active.read_only, process_id).await
+        }
         DriverBackend::Sqlite(_) => Err(AppError::InvalidInput(
             "Processlist session termination is not supported for SQLite connections".into(),
         )),
     }
+}
+
+// ---------- Milestone 4B: Redis Commands ----------
+
+async fn ensure_redis_handle(
+    state: &State<'_, AppState>,
+    connection_id: &str,
+) -> Result<(RedisHandle, bool), AppError> {
+    let active = ensure_active_connection(state, connection_id).await?;
+    match active.backend {
+        DriverBackend::Redis(handle) => Ok((handle, active.read_only)),
+        _ => Err(AppError::InvalidInput(
+            "Selected connection is not a Redis server".into(),
+        )),
+    }
+}
+
+#[tauri::command]
+pub async fn redis_list_databases(
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> Result<Vec<RedisDbInfo>, AppError> {
+    let (handle, _) = ensure_redis_handle(&state, &connection_id).await?;
+    redis::list_redis_databases(&handle).await
+}
+
+#[tauri::command]
+pub async fn redis_scan_keys(
+    state: State<'_, AppState>,
+    connection_id: String,
+    db: u32,
+    cursor: String,
+    pattern: String,
+    count: Option<u32>,
+    type_filter: Option<String>,
+) -> Result<RedisScanResult, AppError> {
+    let (handle, _) = ensure_redis_handle(&state, &connection_id).await?;
+    redis::scan_keys(
+        &handle,
+        db,
+        &cursor,
+        &pattern,
+        count.unwrap_or(200),
+        type_filter.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn redis_get_key(
+    state: State<'_, AppState>,
+    connection_id: String,
+    db: u32,
+    key: String,
+    limit: Option<usize>,
+) -> Result<RedisKeyDetail, AppError> {
+    let (handle, _) = ensure_redis_handle(&state, &connection_id).await?;
+    redis::get_key_detail(&handle, db, &key, limit).await
+}
+
+#[tauri::command]
+pub async fn redis_set_string(
+    state: State<'_, AppState>,
+    connection_id: String,
+    db: u32,
+    key: String,
+    value: String,
+    ttl_secs: Option<i64>,
+) -> Result<(), AppError> {
+    let (handle, read_only) = ensure_redis_handle(&state, &connection_id).await?;
+    redis::set_string_key(&handle, read_only, db, &key, &value, ttl_secs).await
+}
+
+#[tauri::command]
+pub async fn redis_create_key(
+    state: State<'_, AppState>,
+    connection_id: String,
+    db: u32,
+    input: RedisCreateKeyInput,
+) -> Result<(), AppError> {
+    let (handle, read_only) = ensure_redis_handle(&state, &connection_id).await?;
+    redis::create_key(&handle, read_only, db, &input).await
+}
+
+#[tauri::command]
+pub async fn redis_delete_keys(
+    state: State<'_, AppState>,
+    connection_id: String,
+    db: u32,
+    keys: Vec<String>,
+) -> Result<u64, AppError> {
+    let (handle, read_only) = ensure_redis_handle(&state, &connection_id).await?;
+    redis::delete_keys(&handle, read_only, db, &keys).await
+}
+
+#[tauri::command]
+pub async fn redis_rename_key(
+    state: State<'_, AppState>,
+    connection_id: String,
+    db: u32,
+    old_key: String,
+    new_key: String,
+) -> Result<(), AppError> {
+    let (handle, read_only) = ensure_redis_handle(&state, &connection_id).await?;
+    redis::rename_key(&handle, read_only, db, &old_key, &new_key).await
+}
+
+#[tauri::command]
+pub async fn redis_update_ttl(
+    state: State<'_, AppState>,
+    connection_id: String,
+    db: u32,
+    key: String,
+    ttl_secs: i64,
+) -> Result<(), AppError> {
+    let (handle, read_only) = ensure_redis_handle(&state, &connection_id).await?;
+    redis::update_ttl(&handle, read_only, db, &key, ttl_secs).await
+}
+
+#[tauri::command]
+pub async fn redis_mutate_collection(
+    state: State<'_, AppState>,
+    connection_id: String,
+    db: u32,
+    key: String,
+    mutation: RedisCollectionMutation,
+) -> Result<(), AppError> {
+    let (handle, read_only) = ensure_redis_handle(&state, &connection_id).await?;
+    redis::mutate_collection(&handle, read_only, db, &key, &mutation).await
+}
+
+#[tauri::command]
+pub async fn redis_flush_db(
+    state: State<'_, AppState>,
+    connection_id: String,
+    db: u32,
+) -> Result<(), AppError> {
+    let (handle, read_only) = ensure_redis_handle(&state, &connection_id).await?;
+    redis::flush_db(&handle, read_only, db).await
+}
+
+#[tauri::command]
+pub async fn redis_execute_command(
+    state: State<'_, AppState>,
+    connection_id: String,
+    db: u32,
+    command_line: String,
+    confirm_destructive: Option<bool>,
+) -> Result<RedisCommandOutput, AppError> {
+    let (handle, read_only) = ensure_redis_handle(&state, &connection_id).await?;
+    redis::execute_console_command(
+        &handle,
+        read_only,
+        db,
+        &command_line,
+        confirm_destructive.unwrap_or(false),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn redis_get_server_info(
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> Result<RedisServerInfo, AppError> {
+    let (handle, _) = ensure_redis_handle(&state, &connection_id).await?;
+    redis::get_server_info(&handle).await
 }

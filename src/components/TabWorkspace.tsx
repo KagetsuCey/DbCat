@@ -34,6 +34,9 @@ const TableDesigner = lazy(() =>
 const ExplainPanel = lazy(() =>
   import("@/components/ExplainPanel").then((m) => ({ default: m.ExplainPanel })),
 );
+const RedisBrowserTab = lazy(() =>
+  import("@/components/RedisBrowserTab").then((m) => ({ default: m.RedisBrowserTab })),
+);
 import {
   type FilterOp,
   type TableFilter,
@@ -469,11 +472,13 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
           }}
         >
           <option value="">{t("query.selectConnection")}</option>
-          {connections.map((c) => (
-            <option key={c.id} value={c.id}>
-              {c.name}
-            </option>
-          ))}
+          {connections
+            .filter((c) => c.db_type !== "redis")
+            .map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.name}
+              </option>
+            ))}
         </select>
 
         <select
@@ -1160,6 +1165,7 @@ export function TabWorkspace() {
   const getTabTitle = (tab: WorkbenchTab) => {
     if (tab.type === "welcome") return t("tabs.welcome");
     if (tab.type === "table") return tab.table;
+    if (tab.type === "redis") return `db${tab.dbIndex}`;
     if (tab.type === "designer") {
       return tab.mode === "create"
         ? t("designer.newTableTitle")
@@ -1202,6 +1208,8 @@ export function TabWorkspace() {
                 <Table2 className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               ) : tab.type === "designer" ? (
                 <Wrench className="h-4 w-4 shrink-0" style={{ color: "var(--warning)" }} />
+              ) : tab.type === "redis" ? (
+                <Database className="h-4 w-4 shrink-0" style={{ color: "#f43f5e" }} />
               ) : (
                 <Database className="h-4 w-4 shrink-0" style={{ color: "var(--text-muted)" }} />
               )}
@@ -1230,6 +1238,19 @@ export function TabWorkspace() {
           <QueryTabView key={activeTab.id} tab={activeTab} />
         ) : activeTab?.type === "table" ? (
           <TableTabView key={activeTab.id} tab={activeTab} />
+        ) : activeTab?.type === "redis" ? (
+          <Suspense
+            fallback={
+              <div
+                className="flex h-full items-center justify-center gap-2 text-xs"
+                style={{ color: "var(--text-muted)" }}
+              >
+                <Loader2 className="h-4 w-4 animate-spin" />
+              </div>
+            }
+          >
+            <RedisBrowserTab key={activeTab.id} tab={activeTab} />
+          </Suspense>
         ) : activeTab?.type === "designer" ? (
           <Suspense
             fallback={

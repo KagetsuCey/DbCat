@@ -144,7 +144,8 @@ export function CommandPalette() {
     }
 
     for (const [connId, dbs] of Object.entries(databasesByConn)) {
-      const cName = connMap.get(connId)?.name ?? connId;
+      const conn = connMap.get(connId);
+      const cName = conn?.name ?? connId;
       for (const db of dbs) {
         out.push({
           id: `db-${connId}-${db}`,
@@ -152,7 +153,14 @@ export function CommandPalette() {
           label: db,
           hint: cName,
           icon: <Database className="h-3.5 w-3.5" />,
-          run: () => openQueryTab({ connectionId: connId, database: db }),
+          run: () => {
+            if (conn?.db_type === "redis") {
+              const idx = Number.parseInt(db.replace(/^db/i, ""), 10);
+              useWorkbenchStore.getState().openRedisTab(connId, Number.isNaN(idx) ? 0 : idx, "browser");
+            } else {
+              openQueryTab({ connectionId: connId, database: db });
+            }
+          },
         });
       }
     }

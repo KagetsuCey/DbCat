@@ -7,6 +7,7 @@ use mysql_async::Pool;
 use tokio::sync::{Mutex, RwLock};
 
 use crate::driver::postgres::{self, PostgresHandle};
+use crate::driver::redis::{self, RedisHandle};
 use crate::driver::sqlite::{self, SqliteHandle};
 use crate::driver::tunnel::{self, TunnelHandle};
 use crate::driver::{mysql, ConnectionConfig, DbType, PingResult};
@@ -17,6 +18,7 @@ pub enum DriverBackend {
     Mysql(Pool),
     Postgres(PostgresHandle),
     Sqlite(SqliteHandle),
+    Redis(RedisHandle),
 }
 
 #[derive(Clone)]
@@ -38,6 +40,9 @@ impl ActiveConnection {
             }
             DriverBackend::Sqlite(_) => {
                 // Dropped when ActiveConnection goes out of scope.
+            }
+            DriverBackend::Redis(handle) => {
+                handle.disconnect().await;
             }
         }
         if let Some(t_arc) = &self.tunnel {
@@ -123,6 +128,17 @@ impl ConnectionManager {
             DbType::Sqlite => {
                 let (handle, ping) = sqlite::open_connection(config).await?;
                 Ok((DriverBackend::Sqlite(handle), ping))
+            }
+            DbType::Redis => {
+                let res = tokio::time::timeout(timeout_dur, redis::connect(config, local_port)).await;
+                match res {
+                    Ok(Ok((handle, ping))) => Ok((DriverBackend::Redis(handle), ping)),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(AppError::Driver(format!(
+                        "Connection timed out after {}s",
+                        timeout_dur.as_secs()
+                    ))),
+                }
             }
         };
 

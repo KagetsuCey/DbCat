@@ -95,7 +95,8 @@ export function ProcesslistModal() {
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
     return rows.filter((r) => {
-      if (hideSleep && r.command.toLowerCase() === "sleep") return false;
+      const cmd = r.command.toLowerCase();
+      if (hideSleep && (cmd === "sleep" || cmd === "idle")) return false;
       if (!q) return true;
       return (
         r.user.toLowerCase().includes(q) ||
