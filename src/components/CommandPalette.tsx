@@ -13,6 +13,7 @@ import {
   Moon,
   Plug,
   Plus,
+  Repeat2,
   Search,
   Shield,
   Table2,
@@ -45,6 +46,7 @@ export function CommandPalette() {
   const openSnippetsModal = useWorkbenchStore((s) => s.openSnippetsModal);
   const openProcesslistModal = useWorkbenchStore((s) => s.openProcesslistModal);
   const openSchemaDiffTab = useWorkbenchStore((s) => s.openSchemaDiffTab);
+  const openDataDiffTab = useWorkbenchStore((s) => s.openDataDiffTab);
   const openErDiagramTab = useWorkbenchStore((s) => s.openErDiagramTab);
   const openNcxModal = useWorkbenchStore((s) => s.openNcxModal);
   const openMcpModal = useWorkbenchStore((s) => s.openMcpModal);
@@ -109,6 +111,13 @@ export function CommandPalette() {
         label: t("palette.actionSchemaDiff"),
         icon: <GitCompareArrows className="h-3.5 w-3.5" />,
         run: () => openSchemaDiffTab(),
+      },
+      {
+        id: "act-data-diff",
+        category: t("palette.catActions"),
+        label: t("palette.actionDataDiff"),
+        icon: <Repeat2 className="h-3.5 w-3.5" />,
+        run: () => openDataDiffTab(),
       },
       {
         id: "act-er-diagram",
@@ -277,6 +286,7 @@ export function CommandPalette() {
     openSnippetsModal,
     openProcesslistModal,
     openSchemaDiffTab,
+    openDataDiffTab,
     openErDiagramTab,
     openNcxModal,
     openMcpModal,

@@ -68,6 +68,16 @@ export type PersistedTab =
     }
   | {
       id: string;
+      type: "data_diff";
+      initialSource?: {
+        connectionId: string;
+        database: string;
+        schema?: string;
+        table?: string;
+      };
+    }
+  | {
+      id: string;
       type: "er_diagram";
       connectionId: string;
       database: string;
@@ -148,6 +158,12 @@ export function buildPersistedSession(input: SessionSnapshotInput): PersistedWor
       tabs.push({
         id: tab.id,
         type: "schema_diff",
+        initialSource: tab.initialSource,
+      });
+    } else if (tab.type === "data_diff") {
+      tabs.push({
+        id: tab.id,
+        type: "data_diff",
         initialSource: tab.initialSource,
       });
     } else if (tab.type === "er_diagram") {
@@ -363,6 +379,27 @@ export function sanitizeSession(
               connectionId: src.connectionId,
               database: src.database,
               schema: typeof src.schema === "string" ? src.schema : undefined,
+            }
+          : undefined,
+      });
+    } else if (item.type === "data_diff") {
+      const src = item.initialSource;
+      const srcValid =
+        src &&
+        typeof src.connectionId === "string" &&
+        validConnectionIds.has(src.connectionId) &&
+        typeof src.database === "string" &&
+        src.database.length > 0;
+      seenIds.add(item.id);
+      restoredTabs.push({
+        id: item.id,
+        type: "data_diff",
+        initialSource: srcValid
+          ? {
+              connectionId: src.connectionId,
+              database: src.database,
+              schema: typeof src.schema === "string" ? src.schema : undefined,
+              table: typeof src.table === "string" ? src.table : undefined,
             }
           : undefined,
       });

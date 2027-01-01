@@ -17,6 +17,7 @@ import {
   Play,
   Plus,
   RefreshCw,
+  Repeat2,
   ShieldCheck,
   Sparkles,
   Square,
@@ -48,6 +49,9 @@ const RedisBrowserTab = lazy(() =>
 );
 const SchemaDiffTab = lazy(() =>
   import("@/components/SchemaDiffTab").then((m) => ({ default: m.SchemaDiffTab })),
+);
+const DataDiffTab = lazy(() =>
+  import("@/components/DataDiffTab").then((m) => ({ default: m.DataDiffTab })),
 );
 const ErDiagramTab = lazy(() =>
   import("@/components/ErDiagramTab").then((m) => ({ default: m.ErDiagramTab })),
@@ -1519,6 +1523,7 @@ export function TabWorkspace() {
     if (tab.type === "table") return tab.table;
     if (tab.type === "redis") return `db${tab.dbIndex}`;
     if (tab.type === "schema_diff") return t("tabs.schemaDiffTitle");
+    if (tab.type === "data_diff") return t("tabs.dataDiffTitle");
     if (tab.type === "er_diagram") {
       return `${t("tabs.erDiagramTitle")}: ${tab.schema ? `${tab.database}.${tab.schema}` : tab.database}`;
     }
@@ -1593,6 +1598,8 @@ export function TabWorkspace() {
                 <DbEngineIcon dbType="redis" size={14} className="shrink-0" />
               ) : tab.type === "schema_diff" ? (
                 <GitCompareArrows className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+              ) : tab.type === "data_diff" ? (
+                <Repeat2 className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               ) : tab.type === "er_diagram" ? (
                 <GitFork className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               ) : (
@@ -1657,6 +1664,19 @@ export function TabWorkspace() {
             }
           >
             <SchemaDiffTab key={activeTab.id} tab={activeTab} />
+          </Suspense>
+        ) : activeTab?.type === "data_diff" ? (
+          <Suspense
+            fallback={
+              <div
+                className="flex h-full items-center justify-center gap-2 text-xs"
+                style={{ color: "var(--text-muted)" }}
+              >
+                <Loader2 className="h-4 w-4 animate-spin" />
+              </div>
+            }
+          >
+            <DataDiffTab key={activeTab.id} tab={activeTab} />
           </Suspense>
         ) : activeTab?.type === "er_diagram" ? (
           <Suspense

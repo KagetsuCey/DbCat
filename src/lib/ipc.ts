@@ -1846,3 +1846,123 @@ export async function dropSchema(
   requireTauri();
   await invoke<void>("drop_schema", { connectionId, database, schema, cascade });
 }
+
+// ---------- Data Diff & Data Sync ----------
+
+export interface DataEndpoint {
+  connection_id: string;
+  database: string;
+  schema?: string | null;
+  table: string;
+}
+
+export interface DataDiffOptions {
+  key_columns?: string[];
+  ignore_columns?: string[];
+  include_inserts: boolean;
+  include_updates: boolean;
+  include_deletes: boolean;
+  ignore_whitespace: boolean;
+  max_rows_per_side: number;
+  max_diff_rows?: number;
+}
+
+export type DataRowDiffKind = "insert" | "update" | "delete";
+
+export interface DataDiffRow {
+  id: string;
+  kind: DataRowDiffKind;
+  key_display: string;
+  key_values: ColumnValueInput[];
+  source_values: CellValue[] | null;
+  target_values: CellValue[] | null;
+  changed_indices: number[];
+  mutation: TableMutation;
+}
+
+export interface DataDiffResult {
+  source_engine: string;
+  target_engine: string;
+  key_columns: string[];
+  compare_columns: string[];
+  source_only_columns: string[];
+  target_only_columns: string[];
+  source_row_count: number;
+  target_row_count: number;
+  source_truncated: boolean;
+  target_truncated: boolean;
+  diff_rows_truncated: boolean;
+  insert_count: number;
+  update_count: number;
+  delete_count: number;
+  identical_count: number;
+  rows: DataDiffRow[];
+  duration_ms: number;
+}
+
+export interface DataSyncApplyResult {
+  inserted: number;
+  updated: number;
+  deleted: number;
+  duration_ms: number;
+}
+
+export interface TableKeySuggestion {
+  columns: string[];
+  primary_key: string[];
+  unique_keys: string[][];
+}
+
+export async function inspectTableKeys(
+  connectionId: string,
+  database: string,
+  table: string,
+  schema?: string | null,
+): Promise<TableKeySuggestion> {
+  requireTauri();
+  return invoke<TableKeySuggestion>("inspect_table_keys", {
+    connectionId,
+    database,
+    table,
+    schema: schema ?? null,
+  });
+}
+
+export async function compareTableData(
+  source: DataEndpoint,
+  target: DataEndpoint,
+  options: DataDiffOptions,
+  taskId: string,
+): Promise<DataDiffResult> {
+  requireTauri();
+  return invoke<DataDiffResult>("compare_table_data", {
+    source,
+    target,
+    options,
+    taskId,
+  });
+}
+
+export async function previewDataSyncSql(
+  target: DataEndpoint,
+  mutations: TableMutation[],
+): Promise<string[]> {
+  requireTauri();
+  return invoke<string[]>("preview_data_sync_sql", {
+    target,
+    mutations,
+  });
+}
+
+export async function applyDataSync(
+  target: DataEndpoint,
+  mutations: TableMutation[],
+  confirmDestructive?: boolean,
+): Promise<DataSyncApplyResult> {
+  requireTauri();
+  return invoke<DataSyncApplyResult>("apply_data_sync", {
+    target,
+    mutations,
+    confirmDestructive: confirmDestructive ?? false,
+  });
+}

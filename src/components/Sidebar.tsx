@@ -24,6 +24,7 @@ import {
   Plug,
   Plus,
   RefreshCw,
+  Repeat2,
   Search,
   Sparkles,
   Table2,
@@ -144,6 +145,7 @@ export function Sidebar() {
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
   const openRedisTab = useWorkbenchStore((s) => s.openRedisTab);
   const openSchemaDiffTab = useWorkbenchStore((s) => s.openSchemaDiffTab);
+  const openDataDiffTab = useWorkbenchStore((s) => s.openDataDiffTab);
   const openErDiagramTab = useWorkbenchStore((s) => s.openErDiagramTab);
   const openMockDataModal = useWorkbenchStore((s) => s.openMockDataModal);
   const openTableTab = useWorkbenchStore((s) => s.openTableTab);
@@ -708,6 +710,16 @@ export function Sidebar() {
                   }),
               },
               {
+                label: t("sidebar.ctxCompareData"),
+                icon: <Repeat2 className="h-3.5 w-3.5" />,
+                onClick: () =>
+                  openDataDiffTab({
+                    connectionId: connId,
+                    database: db,
+                    schema,
+                  }),
+              },
+              {
                 label: t("sidebar.ctxErDiagram"),
                 icon: <GitFork className="h-3.5 w-3.5" />,
                 onClick: () => openErDiagramTab(connId, db, schema),
@@ -870,6 +882,17 @@ export function Sidebar() {
               disabled: readOnly,
               onClick: () =>
                 openMockDataModal({
+                  connectionId: connId,
+                  database: db,
+                  schema,
+                  table,
+                }),
+            },
+            {
+              label: t("sidebar.ctxCompareData"),
+              icon: <Repeat2 className="h-3.5 w-3.5" />,
+              onClick: () =>
+                openDataDiffTab({
                   connectionId: connId,
                   database: db,
                   schema,

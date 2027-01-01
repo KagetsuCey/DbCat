@@ -7,6 +7,7 @@ import {
   FilePlus2,
   GitCompareArrows,
   GitFork,
+  Repeat2,
   Languages,
   Moon,
   Palette,
@@ -64,6 +65,7 @@ export function TopBar() {
   const openSnippetsModal = useWorkbenchStore((s) => s.openSnippetsModal);
   const openProcesslistModal = useWorkbenchStore((s) => s.openProcesslistModal);
   const openSchemaDiffTab = useWorkbenchStore((s) => s.openSchemaDiffTab);
+  const openDataDiffTab = useWorkbenchStore((s) => s.openDataDiffTab);
   const openErDiagramTab = useWorkbenchStore((s) => s.openErDiagramTab);
   const connectedIds = useWorkbenchStore((s) => s.connectedIds);
   const databasesByConn = useWorkbenchStore((s) => s.databasesByConn);
@@ -183,6 +185,17 @@ export function TopBar() {
           style={{ color: "var(--text-secondary)" }}
         >
           <GitCompareArrows className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => openDataDiffTab()}
+          disabled={!connections.some((c) => c.db_type !== "redis")}
+          title={t("topBar.dataDiff")}
+          className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md disabled:cursor-default disabled:opacity-40"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          <Repeat2 className="h-4 w-4" />
         </button>
 
         <button

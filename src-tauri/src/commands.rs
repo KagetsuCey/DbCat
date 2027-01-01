@@ -2090,6 +2090,103 @@ pub async fn apply_schema_diff(
     .await
 }
 
+// ---------- Data Diff & Data Sync ----------
+
+#[tauri::command]
+pub async fn inspect_table_keys(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    table: String,
+    schema: Option<String>,
+) -> Result<crate::driver::data_diff::TableKeySuggestion, AppError> {
+    let conn = ensure_active_connection(&state, &connection_id).await?;
+    let endpoint = crate::driver::data_diff::DataEndpoint {
+        connection_id,
+        database,
+        schema,
+        table,
+    };
+    crate::driver::data_diff::inspect_table_keys(&conn, &endpoint).await
+}
+
+#[tauri::command]
+pub async fn compare_table_data(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source: crate::driver::data_diff::DataEndpoint,
+    target: crate::driver::data_diff::DataEndpoint,
+    options: Option<crate::driver::data_diff::DataDiffOptions>,
+    task_id: String,
+) -> Result<crate::driver::data_diff::DataDiffResult, AppError> {
+    let source_conn = ensure_active_connection(&state, &source.connection_id).await?;
+    let target_conn = ensure_active_connection(&state, &target.connection_id).await?;
+    let flag = state.transfers.register(task_id.clone()).await;
+    let opts = options.unwrap_or_default();
+    let app_cb = app.clone();
+    let res = crate::driver::data_diff::compare_table_data(
+        &source_conn,
+        &source,
+        &target_conn,
+        &target,
+        &opts,
+        &task_id,
+        &flag,
+        move |p| emit_progress(&app_cb, p),
+    )
+    .await;
+    state.transfers.unregister(&task_id).await;
+    if let Err(ref err) = res {
+        let cancelled = err.to_string().to_ascii_lowercase().contains("cancelled");
+        emit_progress(
+            &app,
+            TransferProgress {
+                task_id,
+                direction: "export".into(),
+                processed_rows: 0,
+                total_rows: None,
+                bytes_processed: 0,
+                current_item: None,
+                done: true,
+                cancelled,
+                error: if cancelled {
+                    None
+                } else {
+                    Some(err.to_string())
+                },
+            },
+        );
+    }
+    res
+}
+
+#[tauri::command]
+pub async fn preview_data_sync_sql(
+    state: State<'_, AppState>,
+    target: crate::driver::data_diff::DataEndpoint,
+    mutations: Vec<TableMutation>,
+) -> Result<Vec<String>, AppError> {
+    let target_conn = ensure_active_connection(&state, &target.connection_id).await?;
+    crate::driver::data_diff::preview_sync_sql(target_conn.db_type, &target, &mutations)
+}
+
+#[tauri::command]
+pub async fn apply_data_sync(
+    state: State<'_, AppState>,
+    target: crate::driver::data_diff::DataEndpoint,
+    mutations: Vec<TableMutation>,
+    confirm_destructive: Option<bool>,
+) -> Result<crate::driver::data_diff::DataSyncApplyResult, AppError> {
+    let target_conn = ensure_active_connection(&state, &target.connection_id).await?;
+    crate::driver::data_diff::apply_sync_mutations(
+        &target_conn,
+        &target,
+        &mutations,
+        confirm_destructive.unwrap_or(false),
+    )
+    .await
+}
+
 // ---------- Milestone 4D: ER Diagram & Mock Data Generator ----------
 
 #[tauri::command]

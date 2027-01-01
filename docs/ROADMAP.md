@@ -74,9 +74,12 @@
 - [x] Zero-extra-dependency mock data generator (`mock_data.rs`) with `SplitMix64` PRNG, auto rule inference (`skip`/`sequence`/`uuid`/`int_range`/`float_range`/`bool`/`name`/`email`/`phone`/`word`/`sentence`/`text_template`/`date_range`/`date_time_range`/`enum_values`/`foreign_key_sample`/`static`), `varchar(N)` length clamping, FK sampling, `NULL` ratio, read-only guard, and batched parameterized streaming inserts reusing `TransferManager` progress & cancellation.
 - [x] Lazy-loaded `MockDataModal` wired from table toolbar & Sidebar context menu, with editable column rules, 5-row live preview, progress bar, cancel button, and auto table refresh.
 
+### Data Diff & Sync (Completed)
+- [x] Cross-engine row-level data diff & sync engine (`data_diff.rs`) supporting MySQL, MariaDB, PostgreSQL, and SQLite (same-engine & cross-engine) with auto PK/unique key inspection, custom key & ignored column configuration, duplicate-key & binary/BLOB guards, normalized numeric/boolean/JSON/datetime comparison, cooperative cancellation & progress events, minimal column `UPDATE` diffs, and atomic transactional sync reusing read-only & `DESTRUCTIVE_DATA_SYNC` confirmation guards.
+- [x] Lazy-loaded `DataDiffTab` UI wired from `TopBar`, `Sidebar` (DB/schema/table context menus), and `CommandPalette`, featuring cell-level diff highlights, side-by-side row inspector, filter/search/selection, capped SQL preview, Copy SQL, Open in Query, and AI Review.
+
 ### Upcoming Milestones
 - ClickHouse, MongoDB, SQL Server.
-- Data sync between heterogeneous tables/databases.
 
 ## Phase 5 — AI-Native Capabilities & MCP
 

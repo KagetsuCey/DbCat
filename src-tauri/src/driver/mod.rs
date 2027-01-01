@@ -1,3 +1,4 @@
+pub mod data_diff;
 pub mod ddl;
 pub mod er_diagram;
 pub mod manager;

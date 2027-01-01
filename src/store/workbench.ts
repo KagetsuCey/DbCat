@@ -172,6 +172,17 @@ export interface SchemaDiffTab {
   };
 }
 
+export interface DataDiffTab {
+  id: string;
+  type: "data_diff";
+  initialSource?: {
+    connectionId: string;
+    database: string;
+    schema?: string;
+    table?: string;
+  };
+}
+
 export interface ErDiagramTab {
   id: string;
   type: "er_diagram";
@@ -207,6 +218,7 @@ export type WorkbenchTab =
   | DesignerTab
   | RedisTab
   | SchemaDiffTab
+  | DataDiffTab
   | ErDiagramTab;
 
 export interface LogEntry {
@@ -521,6 +533,12 @@ interface WorkbenchState {
     connectionId: string;
     database: string;
     schema?: string;
+  }) => void;
+  openDataDiffTab: (initialSource?: {
+    connectionId: string;
+    database: string;
+    schema?: string;
+    table?: string;
   }) => void;
   openErDiagramTab: (connectionId: string, database: string, schema?: string) => void;
   openQueryTab: (opts?: {
@@ -1114,7 +1132,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                 objectMeta: undefined,
               };
             }
-            if (t.type === "schema_diff" && t.initialSource?.connectionId === id) {
+            if (
+              (t.type === "schema_diff" || t.type === "data_diff") &&
+              t.initialSource?.connectionId === id
+            ) {
               return { ...t, initialSource: undefined };
             }
             return t;
@@ -1304,6 +1325,19 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     const newTab: SchemaDiffTab = {
       id,
       type: "schema_diff",
+      initialSource,
+    };
+    set((state) => ({
+      tabs: [...state.tabs, newTab],
+      activeTabId: id,
+    }));
+  },
+
+  openDataDiffTab: (initialSource) => {
+    const id = `data-diff-${Date.now()}`;
+    const newTab: DataDiffTab = {
+      id,
+      type: "data_diff",
       initialSource,
     };
     set((state) => ({
@@ -2195,7 +2229,7 @@ function makeSessionSignature(state: WorkbenchState): string {
       if (t.type === "redis") {
         return { id: t.id, type: t.type, c: t.connectionId, db: t.dbIndex, v: t.initialView };
       }
-      if (t.type === "schema_diff") {
+      if (t.type === "schema_diff" || t.type === "data_diff") {
         return { id: t.id, type: t.type, src: t.initialSource };
       }
       if (t.type === "er_diagram") {
