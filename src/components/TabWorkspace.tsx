@@ -1,5 +1,6 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import {
+  BarChart3,
   BookMarked,
   Bot,
   Code2,
@@ -21,6 +22,7 @@ import {
   ShieldCheck,
   Sparkles,
   Square,
+  StepForward,
   Table2,
   Trash2,
   Upload,
@@ -33,10 +35,15 @@ import { DbCatLogo } from "@/components/DbCatLogo";
 import { DB_ENGINE_LIST, DbEngineIcon, DbEnginePill } from "@/components/DbEngineIcon";
 import { SqlParamsModal } from "@/components/SqlParamsModal";
 import { useI18n } from "@/i18n";
+import type { CopySqlDialect } from "@/lib/copyAsSql";
 import { type SqlParamDescriptor, scanSqlParams } from "@/lib/sqlParams";
+import { type StatementDialect, findStatementAtCursor } from "@/lib/sqlStatement";
 
 const SqlEditor = lazy(() =>
   import("@/components/SqlEditor").then((m) => ({ default: m.SqlEditor })),
+);
+const ResultChartView = lazy(() =>
+  import("@/components/ResultChartView").then((m) => ({ default: m.ResultChartView })),
 );
 const TableDesigner = lazy(() =>
   import("@/components/TableDesigner").then((m) => ({ default: m.TableDesigner })),
@@ -390,8 +397,16 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
     params: SqlParamDescriptor[];
   } | null>(null);
   const [editorRatio, setEditorRatio] = useState(0.46);
+  const [lastDataResultIdx, setLastDataResultIdx] = useState(0);
+  const cursorOffsetRef = useRef(0);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const cleanupSplitRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    if (tab.activeResultIndex >= 0) {
+      setLastDataResultIdx(tab.activeResultIndex);
+    }
+  }, [tab.activeResultIndex]);
 
   useEffect(() => {
     return () => {
@@ -455,7 +470,17 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
           ? "postgres"
           : isSqlite
             ? "sqlite"
-          : "mysql";
+            : "mysql";
+
+  const statementDialect: StatementDialect =
+    selectedConn?.db_type === "clickhouse" ? "clickhouse" : sqlDialect;
+
+  const copySqlDialect: CopySqlDialect = statementDialect;
+
+  const handleRunCurrentStatement = (offset?: number) => {
+    const stmt = findStatementAtCursor(tab.sql, offset ?? cursorOffsetRef.current, statementDialect);
+    if (stmt) triggerSqlAction("run", stmt.text);
+  };
 
   const triggerSqlAction = (mode: "run" | "explain", sqlOverride?: string) => {
     const candidate = (sqlOverride ?? tab.sql).trim();
@@ -522,6 +547,10 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
   const activeResult = results[tab.activeResultIndex];
   const showingMessages = tab.activeResultIndex === -1;
   const showingPlan = tab.activeResultIndex === -2;
+  const showingChart = tab.activeResultIndex === -3;
+  const chartResultIdx = Math.min(lastDataResultIdx, Math.max(0, results.length - 1));
+  const chartResult = results[chartResultIdx];
+  const canShowChart = Boolean(chartResult && chartResult.columns.length > 0 && chartResult.rows.length > 0);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -554,6 +583,24 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
           >
             <Play className="h-3.5 w-3.5 fill-current" />
             {t("query.run", { shortcut: formatShortcut("Mod+Enter") })}
+          </button>
+        )}
+
+        {!tab.isRunning && (
+          <button
+            type="button"
+            disabled={!tab.sql.trim()}
+            onClick={() => handleRunCurrentStatement()}
+            title={`${t("query.runCurrent")} (${formatShortcut("Mod+Shift+Enter")})`}
+            className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs font-medium disabled:opacity-40"
+            style={{
+              borderColor: "var(--border-subtle)",
+              backgroundColor: "var(--bg-elevated)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <StepForward className="h-3.5 w-3.5" />
+            {t("query.runCurrent")}
           </button>
         )}
 
@@ -813,11 +860,15 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
               value={tab.sql}
               onChange={(next) => updateQueryTab(tab.id, { sql: next })}
               onRun={(selectedText) => triggerSqlAction("run", selectedText)}
+              onRunCurrent={(pos) => handleRunCurrentStatement(pos)}
+              onCursorChange={(pos) => {
+                cursorOffsetRef.current = pos;
+              }}
               onFormat={() => {
                 void handleFormatSql();
               }}
               theme={theme}
-              dialect={sqlDialect}
+              dialect={statementDialect}
               schema={completionSchema}
               defaultSchema={activeSchema ?? tab.database}
               onSelectionChange={setSelection}
@@ -936,6 +987,20 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
                     {t("query.planTab")}
                   </button>
                 )}
+                {canShowChart && (
+                  <button
+                    type="button"
+                    onClick={() => updateQueryTab(tab.id, { activeResultIndex: -3 })}
+                    className="flex cursor-pointer items-center gap-1 rounded px-2.5 py-1 text-xs font-medium"
+                    style={{
+                      backgroundColor: showingChart ? "var(--bg-canvas)" : "transparent",
+                      color: showingChart ? "var(--accent)" : "var(--text-secondary)",
+                    }}
+                  >
+                    <BarChart3 className="h-3.5 w-3.5" />
+                    {t("query.chartTab")}
+                  </button>
+                )}
               </div>
 
               <div className="min-h-0 flex-1 overflow-hidden">
@@ -980,8 +1045,17 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
                       </div>
                     ))}
                   </div>
+                ) : showingChart && chartResult ? (
+                  <Suspense fallback={null}>
+                    <ResultChartView result={chartResult} />
+                  </Suspense>
                 ) : activeResult ? (
-                  <DataGrid result={activeResult} />
+                  <DataGrid
+                    result={activeResult}
+                    dialect={copySqlDialect}
+                    tableName={tab.objectMeta?.name}
+                    schemaName={activeSchema}
+                  />
                 ) : null}
               </div>
             </>
@@ -1440,6 +1514,17 @@ function TableTabView({ tab }: { tab: TableTab }) {
         ) : tab.pageData ? (
           <DataGrid
             result={tab.pageData.result}
+            dialect={
+              conn?.db_type === "mariadb" ||
+              conn?.db_type === "postgres" ||
+              conn?.db_type === "sqlite" ||
+              conn?.db_type === "mssql" ||
+              conn?.db_type === "clickhouse"
+                ? conn.db_type
+                : "mysql"
+            }
+            tableName={tab.table}
+            schemaName={tab.schema}
             sort={tab.sort}
             onSort={(col) => {
               void toggleTableSort(tab.id, col);

@@ -8,14 +8,24 @@ import {
   ChevronRight,
   Copy,
   Eye,
+  LayoutList,
   Loader2,
   Plus,
   RotateCcw,
+  Search,
+  Table2,
   Trash2,
   X,
 } from "lucide-react";
 import { ContextMenu, type ContextMenuItem } from "@/components/ContextMenu";
+import { RecordFormView } from "@/components/RecordFormView";
 import { useI18n } from "@/i18n";
+import {
+  type CopySqlDialect,
+  buildInClauseSql,
+  buildInsertSql,
+  buildUpdateSql,
+} from "@/lib/copyAsSql";
 import {
   type CellValue,
   type ColumnMeta,
@@ -43,6 +53,9 @@ interface DataGridProps {
   editable?: boolean;
   readOnlyConnection?: boolean;
   primaryKeyColumns?: string[];
+  dialect?: CopySqlDialect;
+  tableName?: string;
+  schemaName?: string;
   onPreviewMutations?: (mutations: TableMutation[]) => Promise<string[]>;
   onCommitMutations?: (mutations: TableMutation[]) => Promise<void>;
 }
@@ -111,6 +124,9 @@ export function DataGrid({
   editable = false,
   readOnlyConnection = false,
   primaryKeyColumns = [],
+  dialect = "mysql",
+  tableName,
+  schemaName,
   onPreviewMutations,
   onCommitMutations,
 }: DataGridProps) {
@@ -121,6 +137,9 @@ export function DataGrid({
   const [colWidths, setColWidths] = useState<number[]>([]);
   const [selectedCell, setSelectedCell] = useState<{ rowIdx: number; colIdx: number } | null>(null);
   const [copiedFormat, setCopiedFormat] = useState<string | null>(null);
+  const [localSearch, setLocalSearch] = useState("");
+  const [viewMode, setViewMode] = useState<"grid" | "form">("grid");
+  const [formPos, setFormPos] = useState(0);
 
   // Editing state (existing rows indexed by rowIdx, inserted rows appended after)
   const [editingCell, setEditingCell] = useState<{
@@ -152,6 +171,9 @@ export function DataGrid({
     setCommitError(null);
     setPreviewSqls(null);
     setCtxMenu(null);
+    setLocalSearch("");
+    setViewMode("grid");
+    setFormPos(0);
   }, [result]);
 
   useEffect(() => {
@@ -167,8 +189,49 @@ export function DataGrid({
   }, [colWidths]);
 
   const totalRowCount = result.rows.length + pendingInserts.length;
+  const visibleRowIndices = useMemo(() => {
+    const q = localSearch.trim().toLowerCase();
+    if (!q) {
+      return Array.from({ length: totalRowCount }, (_, i) => i);
+    }
+    const matched: number[] = [];
+    for (let actualIdx = 0; actualIdx < totalRowCount; actualIdx += 1) {
+      const isNew = actualIdx >= result.rows.length;
+      const newIdx = actualIdx - result.rows.length;
+      if (isNew && Object.keys(pendingInserts[newIdx] ?? {}).length === 0) {
+        matched.push(actualIdx);
+        continue;
+      }
+      let hit = false;
+      for (let ci = 0; ci < result.columns.length; ci += 1) {
+        if (isNew) {
+          const d = pendingInserts[newIdx]?.[ci];
+          if (!d) continue;
+          const txt = d.isNull ? "null" : d.value.toLowerCase();
+          if (txt.includes(q)) {
+            hit = true;
+            break;
+          }
+        } else {
+          const d = dirtyEdits[actualIdx]?.[ci];
+          const txt = d
+            ? d.isNull
+              ? "null"
+              : d.value.toLowerCase()
+            : formatCellText(result.rows[actualIdx]?.[ci] ?? { type: "null" }).toLowerCase();
+          if (txt.includes(q)) {
+            hit = true;
+            break;
+          }
+        }
+      }
+      if (hit) matched.push(actualIdx);
+    }
+    return matched;
+  }, [localSearch, totalRowCount, result.rows, result.columns, dirtyEdits, pendingInserts]);
+
   const rowVirtualizer = useVirtualizer({
-    count: totalRowCount,
+    count: visibleRowIndices.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_HEIGHT,
     overscan: 12,
@@ -254,9 +317,7 @@ export function DataGrid({
   const updateCount = Object.keys(dirtyEdits).filter((k) => !pendingDeletes[Number(k)]).length;
   const hasPending = insertCount + updateCount + deleteCount > 0;
 
-  const commitInlineEdit = () => {
-    if (!editingCell) return;
-    const { isNew, rowIdx, colIdx, draft } = editingCell;
+  const applyCellDraft = (isNew: boolean, rowIdx: number, colIdx: number, draft: CellDraft) => {
     if (isNew) {
       setPendingInserts((prev) =>
         prev.map((row, idx) => (idx === rowIdx ? { ...row, [colIdx]: draft } : row)),
@@ -280,15 +341,27 @@ export function DataGrid({
         return next;
       });
     }
+  };
+
+  const commitInlineEdit = () => {
+    if (!editingCell) return;
+    const { isNew, rowIdx, colIdx, draft } = editingCell;
+    applyCellDraft(isNew, rowIdx, colIdx, draft);
     setEditingCell(null);
   };
 
   const handleAddRow = () => {
     // Keep untouched columns omitted so AUTO_INCREMENT / DEFAULT expressions apply server-side.
+    const nextIdx = result.rows.length + pendingInserts.length;
     setPendingInserts((prev) => [...prev, {}]);
-    setTimeout(() => {
-      rowVirtualizer.scrollToIndex(result.rows.length + pendingInserts.length);
-    }, 20);
+    if (viewMode === "form") {
+      setFormPos(visibleRowIndices.length);
+    } else {
+      setTimeout(() => {
+        const visPos = visibleRowIndices.indexOf(nextIdx);
+        rowVirtualizer.scrollToIndex(visPos >= 0 ? visPos : visibleRowIndices.length);
+      }, 20);
+    }
   };
 
   const handleDeleteSelectedRow = () => {
@@ -344,10 +417,13 @@ export function DataGrid({
   };
 
   const copyAs = async (format: "tsv" | "csv" | "json") => {
+    const existingVisibleRows = visibleRowIndices
+      .filter((idx) => idx < result.rows.length)
+      .map((idx) => result.rows[idx]);
     let text = "";
     if (format === "tsv") {
       const header = result.columns.map((c) => c.name).join("\t");
-      const body = result.rows.map((row) =>
+      const body = existingVisibleRows.map((row) =>
         row
           .map((cell) => (cell.type === "null" ? "" : formatCellText(cell).replaceAll("\t", " ")))
           .join("\t"),
@@ -357,10 +433,10 @@ export function DataGrid({
       const header = result.columns
         .map((c) => (c.name.includes(",") ? `"${c.name.replaceAll('"', '""')}"` : c.name))
         .join(",");
-      const body = result.rows.map((row) => row.map(formatCellCsv).join(","));
+      const body = existingVisibleRows.map((row) => row.map(formatCellCsv).join(","));
       text = [header, ...body].join("\n");
     } else {
-      const objects = result.rows.map((row) => {
+      const objects = existingVisibleRows.map((row) => {
         const obj: Record<string, string | number | boolean | null> = {};
         result.columns.forEach((col, i) => {
           const cell = row[i];
@@ -378,6 +454,24 @@ export function DataGrid({
     } catch {
       // ignore clipboard errors
     }
+  };
+
+  const openFormAtRow = (actualRowIdx?: number) => {
+    if (actualRowIdx !== undefined) {
+      const pos = visibleRowIndices.indexOf(actualRowIdx);
+      setFormPos(pos >= 0 ? pos : 0);
+    } else if (selectedCell) {
+      const pos = visibleRowIndices.indexOf(selectedCell.rowIdx);
+      setFormPos(pos >= 0 ? pos : 0);
+    } else {
+      setFormPos(0);
+    }
+    setViewMode("form");
+  };
+
+  const sqlTarget = {
+    table: tableName?.trim() || "query_result",
+    schema: schemaName?.trim() || undefined,
   };
 
   const inspectedColumn: ColumnMeta | undefined =
@@ -450,6 +544,81 @@ export function DataGrid({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
+          {/* Local result filter */}
+          <div
+            className="flex items-center gap-1 rounded border px-1.5 py-0.5"
+            style={{
+              backgroundColor: "var(--bg-canvas)",
+              borderColor: localSearch.trim() ? "var(--accent)" : "var(--border-subtle)",
+            }}
+          >
+            <Search className="h-3 w-3 shrink-0" style={{ color: "var(--text-muted)" }} />
+            <input
+              type="text"
+              value={localSearch}
+              onChange={(e) => {
+                setLocalSearch(e.target.value);
+                setFormPos(0);
+              }}
+              placeholder={t("grid.searchPlaceholder")}
+              className="w-32 bg-transparent text-[11px] outline-none"
+              style={{ color: "var(--text-primary)" }}
+            />
+            {localSearch && (
+              <>
+                <span className="font-mono text-[10px]" style={{ color: "var(--accent)" }}>
+                  {visibleRowIndices.length}/{totalRowCount}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLocalSearch("");
+                    setFormPos(0);
+                  }}
+                  className="cursor-pointer opacity-70 hover:opacity-100"
+                  title={t("grid.clearSearch")}
+                >
+                  <X className="h-3 w-3" />
+                </button>
+              </>
+            )}
+          </div>
+
+          {/* Grid / Form view switcher */}
+          <div
+            className="inline-flex overflow-hidden rounded border"
+            style={{ borderColor: "var(--border-subtle)" }}
+          >
+            <button
+              type="button"
+              onClick={() => setViewMode("grid")}
+              title={t("grid.viewGrid")}
+              className="flex cursor-pointer items-center gap-1 px-2 py-0.5 text-[11px]"
+              style={{
+                backgroundColor: viewMode === "grid" ? "var(--accent)" : "var(--bg-elevated)",
+                color: viewMode === "grid" ? "var(--accent-fg)" : "var(--text-secondary)",
+              }}
+            >
+              <Table2 className="h-3 w-3" />
+              {t("grid.viewGrid")}
+            </button>
+            <button
+              type="button"
+              onClick={() => openFormAtRow()}
+              title={t("grid.viewForm")}
+              className="flex cursor-pointer items-center gap-1 px-2 py-0.5 text-[11px]"
+              style={{
+                backgroundColor: viewMode === "form" ? "var(--accent)" : "var(--bg-elevated)",
+                color: viewMode === "form" ? "var(--accent-fg)" : "var(--text-secondary)",
+              }}
+            >
+              <LayoutList className="h-3 w-3" />
+              {t("grid.viewForm")}
+            </button>
+          </div>
+
+          <span className="h-4 w-px" style={{ backgroundColor: "var(--border-strong)" }} />
+
           {canEdit && (
             <>
               <button
@@ -593,8 +762,38 @@ export function DataGrid({
         </div>
       )}
 
-      {/* Main grid + optional Cell Inspector */}
+      {/* Main grid + optional Cell Inspector (or Record Form View) */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
+        {viewMode === "form" ? (
+          <div className="min-h-0 flex-1 overflow-hidden">
+            <RecordFormView
+              columns={result.columns}
+              rows={result.rows}
+              visibleRowIndices={visibleRowIndices}
+              pendingInserts={pendingInserts}
+              dirtyEdits={dirtyEdits}
+              pendingDeletes={pendingDeletes}
+              primaryKeyColumns={primaryKeyColumns}
+              canEdit={canEdit}
+              activePos={formPos}
+              onChangePos={setFormPos}
+              onEditCell={applyCellDraft}
+              onToggleDelete={(rowIdx) =>
+                setPendingDeletes((prev) => {
+                  const next = { ...prev };
+                  if (next[rowIdx]) delete next[rowIdx];
+                  else next[rowIdx] = true;
+                  return next;
+                })
+              }
+              onCopyValue={(txt) => {
+                void navigator.clipboard.writeText(txt).then(() => flashCopied("cell"));
+              }}
+              onClose={() => setViewMode("grid")}
+            />
+          </div>
+        ) : (
+        <>
         <div
           ref={scrollRef}
           className="relative min-h-0 flex-1 overflow-auto font-mono text-xs select-text"
@@ -669,12 +868,12 @@ export function DataGrid({
             </div>
 
             {/* Virtual rows */}
-            {totalRowCount === 0 ? (
+            {visibleRowIndices.length === 0 ? (
               <div
                 className="p-6 text-center font-sans text-xs"
                 style={{ color: "var(--text-muted)" }}
               >
-                {t("grid.noRows")}
+                {localSearch.trim() ? t("grid.noSearchMatches") : t("grid.noRows")}
               </div>
             ) : (
               <div
@@ -682,9 +881,10 @@ export function DataGrid({
                 style={{ height: rowVirtualizer.getTotalSize(), width: "100%" }}
               >
                 {rowVirtualizer.getVirtualItems().map((vRow) => {
-                  const isNewRow = vRow.index >= result.rows.length;
-                  const newRowIdx = vRow.index - result.rows.length;
-                  const isDeleted = !isNewRow && Boolean(pendingDeletes[vRow.index]);
+                  const actualRowIdx = visibleRowIndices[vRow.index];
+                  const isNewRow = actualRowIdx >= result.rows.length;
+                  const newRowIdx = actualRowIdx - result.rows.length;
+                  const isDeleted = !isNewRow && Boolean(pendingDeletes[actualRowIdx]);
                   const isEven = vRow.index % 2 === 0;
                   return (
                     <div
@@ -716,17 +916,17 @@ export function DataGrid({
                         {isNewRow
                           ? "+"
                           : (pagination ? (pagination.page - 1) * pagination.pageSize : 0) +
-                            vRow.index +
+                            actualRowIdx +
                             1}
                       </div>
                       {result.columns.map((_, colIdx) => {
                         const width = colWidths[colIdx] ?? DEFAULT_COL_WIDTH;
                         const isSelected =
-                          selectedCell?.rowIdx === vRow.index && selectedCell?.colIdx === colIdx;
+                          selectedCell?.rowIdx === actualRowIdx && selectedCell?.colIdx === colIdx;
                         const isEditing =
                           editingCell !== null &&
                           editingCell.isNew === isNewRow &&
-                          editingCell.rowIdx === (isNewRow ? newRowIdx : vRow.index) &&
+                          editingCell.rowIdx === (isNewRow ? newRowIdx : actualRowIdx) &&
                           editingCell.colIdx === colIdx;
 
                         let displayText = "";
@@ -745,8 +945,8 @@ export function DataGrid({
                             displayText = isNull ? "NULL" : d.value;
                           }
                         } else {
-                          const dirty = dirtyEdits[vRow.index]?.[colIdx];
-                          const origCell = result.rows[vRow.index][colIdx] ?? {
+                          const dirty = dirtyEdits[actualRowIdx]?.[colIdx];
+                          const origCell = result.rows[actualRowIdx][colIdx] ?? {
                             type: "null" as const,
                           };
                           if (dirty) {
@@ -824,11 +1024,11 @@ export function DataGrid({
                         return (
                           <div
                             key={colIdx}
-                            onClick={() => setSelectedCell({ rowIdx: vRow.index, colIdx })}
+                            onClick={() => setSelectedCell({ rowIdx: actualRowIdx, colIdx })}
                             onContextMenu={(e) => {
                               e.preventDefault();
                               e.stopPropagation();
-                              setSelectedCell({ rowIdx: vRow.index, colIdx });
+                              setSelectedCell({ rowIdx: actualRowIdx, colIdx });
 
                               const effectiveRowCells: CellValue[] = result.columns.map((_, cIdx) => {
                                 if (isNewRow) {
@@ -836,16 +1036,17 @@ export function DataGrid({
                                   if (!d || d.isNull) return { type: "null" as const };
                                   return { type: "text" as const, value: d.value };
                                 }
-                                const dirty = dirtyEdits[vRow.index]?.[cIdx];
+                                const dirty = dirtyEdits[actualRowIdx]?.[cIdx];
                                 if (dirty) {
                                   return dirty.isNull
                                     ? { type: "null" as const }
                                     : { type: "text" as const, value: dirty.value };
                                 }
-                                return result.rows[vRow.index][cIdx] ?? { type: "null" as const };
+                                return result.rows[actualRowIdx][cIdx] ?? { type: "null" as const };
                               });
 
                               const cellVal = effectiveRowCells[colIdx] ?? { type: "null" as const };
+                              const colMeta = result.columns[colIdx];
                               const items: ContextMenuItem[] = [
                                 {
                                   label: t("grid.ctxCopyCell"),
@@ -854,6 +1055,11 @@ export function DataGrid({
                                       .writeText(formatCellPretty(cellVal))
                                       .then(() => flashCopied("cell"));
                                   },
+                                },
+                                {
+                                  label: t("grid.ctxOpenFormView"),
+                                  icon: <LayoutList className="h-3.5 w-3.5" />,
+                                  onClick: () => openFormAtRow(actualRowIdx),
                                 },
                                 {
                                   label: t("grid.ctxCopyRowTsv"),
@@ -892,6 +1098,59 @@ export function DataGrid({
                                       .then(() => flashCopied("json"));
                                   },
                                 },
+                                {
+                                  label: t("grid.ctxCopyInsert"),
+                                  dividerBefore: true,
+                                  onClick: () => {
+                                    const sql = buildInsertSql(
+                                      sqlTarget,
+                                      result.columns,
+                                      [effectiveRowCells],
+                                      dialect,
+                                    );
+                                    void navigator.clipboard
+                                      .writeText(sql)
+                                      .then(() => flashCopied("sql"));
+                                  },
+                                },
+                                {
+                                  label: t("grid.ctxCopyUpdate"),
+                                  onClick: () => {
+                                    const sql = buildUpdateSql(
+                                      sqlTarget,
+                                      result.columns,
+                                      effectiveRowCells,
+                                      primaryKeyColumns,
+                                      dialect,
+                                    );
+                                    void navigator.clipboard
+                                      .writeText(sql)
+                                      .then(() => flashCopied("sql"));
+                                  },
+                                },
+                                {
+                                  label: t("grid.ctxCopyInClause"),
+                                  onClick: () => {
+                                    const vals: CellValue[] = visibleRowIndices.map((rIdx) => {
+                                      if (rIdx >= result.rows.length) {
+                                        const d = pendingInserts[rIdx - result.rows.length]?.[colIdx];
+                                        if (!d || d.isNull) return { type: "null" as const };
+                                        return { type: "text" as const, value: d.value };
+                                      }
+                                      const d = dirtyEdits[rIdx]?.[colIdx];
+                                      if (d) {
+                                        return d.isNull
+                                          ? { type: "null" as const }
+                                          : { type: "text" as const, value: d.value };
+                                      }
+                                      return result.rows[rIdx]?.[colIdx] ?? { type: "null" as const };
+                                    });
+                                    const clause = buildInClauseSql(colMeta.name, vals, dialect);
+                                    void navigator.clipboard
+                                      .writeText(clause)
+                                      .then(() => flashCopied("sql"));
+                                  },
+                                },
                               ];
 
                               if (canEdit) {
@@ -906,15 +1165,15 @@ export function DataGrid({
                                             value: "",
                                             isNull: false,
                                           })
-                                        : (dirtyEdits[vRow.index]?.[colIdx] ??
+                                        : (dirtyEdits[actualRowIdx]?.[colIdx] ??
                                           cellToDraft(
-                                            result.rows[vRow.index][colIdx] ?? {
+                                            result.rows[actualRowIdx][colIdx] ?? {
                                               type: "null" as const,
                                             },
                                           ));
                                       setEditingCell({
                                         isNew: isNewRow,
-                                        rowIdx: isNewRow ? newRowIdx : vRow.index,
+                                        rowIdx: isNewRow ? newRowIdx : actualRowIdx,
                                         colIdx,
                                         draft: { ...draft },
                                       });
@@ -938,8 +1197,8 @@ export function DataGrid({
                                       } else {
                                         setDirtyEdits((prev) => ({
                                           ...prev,
-                                          [vRow.index]: {
-                                            ...(prev[vRow.index] ?? {}),
+                                          [actualRowIdx]: {
+                                            ...(prev[actualRowIdx] ?? {}),
                                             [colIdx]: { value: "", isNull: true },
                                           },
                                         }));
@@ -957,8 +1216,8 @@ export function DataGrid({
                                     onClick: () => {
                                       setPendingDeletes((prev) => {
                                         const next = { ...prev };
-                                        if (next[vRow.index]) delete next[vRow.index];
-                                        else next[vRow.index] = true;
+                                        if (next[actualRowIdx]) delete next[actualRowIdx];
+                                        else next[actualRowIdx] = true;
                                         return next;
                                       });
                                     },
@@ -975,13 +1234,13 @@ export function DataGrid({
                                     value: "",
                                     isNull: false,
                                   })
-                                : (dirtyEdits[vRow.index]?.[colIdx] ??
+                                : (dirtyEdits[actualRowIdx]?.[colIdx] ??
                                   cellToDraft(
-                                    result.rows[vRow.index][colIdx] ?? { type: "null" as const },
+                                    result.rows[actualRowIdx][colIdx] ?? { type: "null" as const },
                                   ));
                               setEditingCell({
                                 isNew: isNewRow,
-                                rowIdx: isNewRow ? newRowIdx : vRow.index,
+                                rowIdx: isNewRow ? newRowIdx : actualRowIdx,
                                 colIdx,
                                 draft: { ...draft },
                               });
@@ -1076,6 +1335,8 @@ export function DataGrid({
               {formatCellPretty(inspectedCell)}
             </pre>
           </aside>
+        )}
+        </>
         )}
       </div>
 

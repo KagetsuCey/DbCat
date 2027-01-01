@@ -18,9 +18,11 @@ interface SqlEditorProps {
   value: string;
   onChange: (nextValue: string) => void;
   onRun: (selectedText?: string) => void;
+  onRunCurrent?: (cursorOffset: number) => void;
+  onCursorChange?: (cursorOffset: number) => void;
   onFormat?: () => void;
   theme: ThemeMode;
-  dialect: "mysql" | "mariadb" | "postgres" | "sqlite" | "mssql";
+  dialect: "mysql" | "mariadb" | "postgres" | "sqlite" | "mssql" | "clickhouse";
   schema?: Record<string, string[]>;
   defaultSchema?: string;
   onSelectionChange?: (selection: string) => void;
@@ -73,6 +75,8 @@ export function SqlEditor({
   value,
   onChange,
   onRun,
+  onRunCurrent,
+  onCursorChange,
   onFormat,
   theme,
   dialect,
@@ -87,10 +91,14 @@ export function SqlEditor({
 
   const onChangeRef = useRef(onChange);
   const onRunRef = useRef(onRun);
+  const onRunCurrentRef = useRef(onRunCurrent);
+  const onCursorChangeRef = useRef(onCursorChange);
   const onFormatRef = useRef(onFormat);
   const onSelectionRef = useRef(onSelectionChange);
   onChangeRef.current = onChange;
   onRunRef.current = onRun;
+  onRunCurrentRef.current = onRunCurrent;
+  onCursorChangeRef.current = onCursorChange;
   onFormatRef.current = onFormat;
   onSelectionRef.current = onSelectionChange;
 
@@ -100,7 +108,7 @@ export function SqlEditor({
       : [syntaxHighlighting(defaultHighlightStyle, { fallback: true }), lightEditorTheme, baseEditorTheme];
 
   const buildSqlExtension = (
-    d: "mysql" | "mariadb" | "postgres" | "sqlite" | "mssql",
+    d: "mysql" | "mariadb" | "postgres" | "sqlite" | "mssql" | "clickhouse",
     s?: Record<string, string[]>,
     def?: string,
   ) =>
@@ -134,6 +142,16 @@ export function SqlEditor({
         },
       },
       {
+        key: "Mod-Shift-Enter",
+        run: (view) => {
+          if (onRunCurrentRef.current) {
+            onRunCurrentRef.current(view.state.selection.main.head);
+            return true;
+          }
+          return false;
+        },
+      },
+      {
         key: "Mod-Shift-f",
         run: () => {
           if (onFormatRef.current) {
@@ -162,6 +180,9 @@ export function SqlEditor({
         EditorView.updateListener.of((update) => {
           if (update.docChanged) {
             onChangeRef.current(update.state.doc.toString());
+          }
+          if (update.selectionSet || update.docChanged) {
+            onCursorChangeRef.current?.(update.state.selection.main.head);
           }
           if (update.selectionSet && onSelectionRef.current) {
             const sel = update.state.selection.main;

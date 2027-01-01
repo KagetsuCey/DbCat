@@ -101,11 +101,11 @@
 - [x] **ClickHouse**: Streaming table & query export (CSV/JSON/NDJSON/XLSX/SQL), `system.parts` partition & compression storage statistics viewer (`clickhouse_table_stats`).
 - [x] **MongoDB**: Visual index management (`createIndexes` / `dropIndexes` protecting `_id_`), JSON/NDJSON collection import & export, AI filter/aggregation generation (`generate_mongo_query`), and read-only MCP `mongo_inspect` tool (`find`/`count`/`aggregate`/`list_indexes`).
 
-### Milestone P4 — SQL Editor & Result Grid Pro (Planned)
-- [ ] Run Current Statement (execute only the statement under cursor).
-- [ ] Single-record vertical Form View (Navicat-style row inspection & editing).
-- [ ] Local result-grid filter/search & copy-as-SQL (`INSERT` / `UPDATE` / `IN (...)`).
-- [ ] Zero-dependency lightweight SVG Chart View (Bar / Line / Pie) directly inside query results.
+### Milestone P4 — SQL Editor & Result Grid Pro (Completed)
+- [x] Run Current Statement (execute only the statement under cursor via `Mod+Shift+Enter` or toolbar button, respecting quotes, comments, dollar quotes, compound `BEGIN ... END` blocks, and MSSQL `GO` batches).
+- [x] Single-record vertical Form View (`RecordFormView`, Navicat-style row inspection & inline editing with `NULL` toggle, field search, and prev/next navigation).
+- [x] Local result-grid filter/search & dialect-aware copy-as-SQL (`INSERT` / `UPDATE` / `IN (...)` across MySQL/MariaDB/PostgreSQL/SQLite/ClickHouse/MSSQL).
+- [x] Zero-dependency lightweight SVG Chart View (`ResultChartView`: Bar / Line / Pie charts with auto numeric column detection, duplicate-label sum aggregation, Top-N cap, and interactive hover tooltips) directly inside query results.
 
 ### Milestone P5 — Data Operations & Administration (Planned)
 - [ ] Saved Task Profiles / Batch Jobs (reusable export/dump/diff/sync runs with history).
