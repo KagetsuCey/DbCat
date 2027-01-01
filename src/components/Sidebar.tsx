@@ -26,12 +26,14 @@ import {
   RefreshCw,
   Repeat2,
   Search,
+  ShieldCheck,
   Sparkles,
   Table2,
   Terminal,
   Trash2,
   Unplug,
   Upload,
+  Users,
   X,
 } from "lucide-react";
 import { ActionDialog, ContextMenu, type ContextMenuItem } from "@/components/ContextMenu";
@@ -192,6 +194,8 @@ export function Sidebar() {
   const openImportModal = useWorkbenchStore((s) => s.openImportModal);
   const openNcxModal = useWorkbenchStore((s) => s.openNcxModal);
   const openProcesslistModal = useWorkbenchStore((s) => s.openProcesslistModal);
+  const openUsersModal = useWorkbenchStore((s) => s.openUsersModal);
+  const openWorkspaceBundleModal = useWorkbenchStore((s) => s.openWorkspaceBundleModal);
   const openAiAssistantModal = useWorkbenchStore((s) => s.openAiAssistantModal);
   const createDatabaseAction = useWorkbenchStore((s) => s.createDatabaseAction);
   const dropDatabaseAction = useWorkbenchStore((s) => s.dropDatabaseAction);
@@ -484,6 +488,19 @@ export function Sidebar() {
             },
           ]
         : []),
+      ...(isConnected &&
+      (conn.db_type === "mysql" ||
+        conn.db_type === "mariadb" ||
+        conn.db_type === "postgres" ||
+        conn.db_type === "mssql")
+        ? [
+            {
+              label: t("sidebar.actionUsers"),
+              icon: <Users className="h-3.5 w-3.5" />,
+              onClick: () => openUsersModal(conn.id),
+            },
+          ]
+        : []),
       {
         label: t("sidebar.ctxCopyHost"),
         icon: <Copy className="h-3.5 w-3.5" />,
@@ -572,6 +589,11 @@ export function Sidebar() {
           label: t("sidebar.importNcx"),
           icon: <FolderInput className="h-3.5 w-3.5" />,
           onClick: () => openNcxModal(),
+        },
+        {
+          label: t("sidebar.workspaceBundle"),
+          icon: <ShieldCheck className="h-3.5 w-3.5" />,
+          onClick: () => openWorkspaceBundleModal(),
         },
         {
           label: t("sidebar.ctxRefreshAll"),

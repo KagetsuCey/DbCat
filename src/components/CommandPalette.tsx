@@ -10,13 +10,16 @@ import {
   GitCompareArrows,
   GitFork,
   Languages,
+  ListChecks,
   Moon,
   Plug,
   Plus,
   Repeat2,
   Search,
   Shield,
+  ShieldCheck,
   Table2,
+  Users,
 } from "lucide-react";
 import { DbEngineIcon } from "@/components/DbEngineIcon";
 import { useI18n } from "@/i18n";
@@ -44,6 +47,9 @@ export function CommandPalette() {
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
   const openTableTab = useWorkbenchStore((s) => s.openTableTab);
   const openSnippetsModal = useWorkbenchStore((s) => s.openSnippetsModal);
+  const openTaskProfilesModal = useWorkbenchStore((s) => s.openTaskProfilesModal);
+  const openUsersModal = useWorkbenchStore((s) => s.openUsersModal);
+  const openWorkspaceBundleModal = useWorkbenchStore((s) => s.openWorkspaceBundleModal);
   const openProcesslistModal = useWorkbenchStore((s) => s.openProcesslistModal);
   const openSchemaDiffTab = useWorkbenchStore((s) => s.openSchemaDiffTab);
   const openDataDiffTab = useWorkbenchStore((s) => s.openDataDiffTab);
@@ -98,6 +104,36 @@ export function CommandPalette() {
         icon: <BookMarked className="h-3.5 w-3.5" />,
         run: () => openSnippetsModal(null),
       },
+      {
+        id: "act-task-profiles",
+        category: t("palette.catActions"),
+        label: t("palette.actionTaskProfiles"),
+        icon: <ListChecks className="h-3.5 w-3.5" />,
+        run: () => openTaskProfilesModal(),
+      },
+      {
+        id: "act-workspace-bundle",
+        category: t("palette.catActions"),
+        label: t("palette.actionWorkspaceBundle"),
+        icon: <ShieldCheck className="h-3.5 w-3.5" />,
+        run: () => openWorkspaceBundleModal(),
+      },
+      ...connections
+        .filter(
+          (c) =>
+            Boolean(databasesByConn[c.id]) &&
+            (c.db_type === "mysql" ||
+              c.db_type === "mariadb" ||
+              c.db_type === "postgres" ||
+              c.db_type === "mssql"),
+        )
+        .map((c) => ({
+          id: `act-users-${c.id}`,
+          category: t("palette.catActions"),
+          label: `${t("palette.actionUsers")}: ${c.name}`,
+          icon: <Users className="h-3.5 w-3.5" />,
+          run: () => openUsersModal(c.id),
+        })),
       {
         id: "act-processlist",
         category: t("palette.catActions"),

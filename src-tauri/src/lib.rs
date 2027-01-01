@@ -7,6 +7,7 @@ mod mcp;
 mod navicat;
 mod portable;
 mod storage;
+mod workspace_bundle;
 
 use std::sync::Arc;
 
@@ -195,6 +196,19 @@ pub fn run() {
             commands::mongo_drop_index,
             commands::mongo_export_collection,
             commands::mongo_import_collection,
+            commands::list_task_profiles,
+            commands::save_task_profile,
+            commands::delete_task_profile,
+            commands::list_task_runs,
+            commands::clear_task_runs,
+            commands::run_task_profile,
+            commands::list_db_users,
+            commands::list_db_user_grants,
+            commands::preview_user_management_sql,
+            commands::apply_user_management,
+            commands::export_workspace_bundle,
+            commands::preview_workspace_bundle,
+            commands::import_workspace_bundle,
         ])
         .setup(move |app| {
             // Programmatically create the main window so WebView2 user data is strictly

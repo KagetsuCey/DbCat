@@ -18,8 +18,55 @@ const MAX_SNIPPET_TITLE_LEN: usize = 200;
 const MAX_SNIPPET_DESC_LEN: usize = 1_000;
 const MAX_SNIPPET_TAGS_LEN: usize = 500;
 const MAX_SNIPPET_SQL_LEN: usize = 200_000;
+const MAX_TASK_NAME_LEN: usize = 160;
+const MAX_TASK_DESC_LEN: usize = 1_000;
+const MAX_TASK_CONFIG_LEN: usize = 262_144;
+const MAX_TASK_RUNS_PER_PROFILE: usize = 50;
 
 pub const SETTING_WORKSPACE_SESSION: &str = "workspace.session";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskProfile {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub description: String,
+    pub config_json: String,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_run_at: Option<String>,
+    pub last_status: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertTaskProfileRecord {
+    pub id: String,
+    pub name: String,
+    pub kind: String,
+    pub description: String,
+    pub config_json: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskRun {
+    pub id: String,
+    pub profile_id: String,
+    pub status: String,
+    pub summary: String,
+    pub error_message: Option<String>,
+    pub duration_ms: i64,
+    pub executed_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewTaskRunRecord {
+    pub id: String,
+    pub profile_id: String,
+    pub status: String,
+    pub summary: String,
+    pub error_message: Option<String>,
+    pub duration_ms: i64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionGroup {
@@ -245,6 +292,31 @@ impl LocalStorage {
                 params![SCHEMA_VERSION, now],
             )?;
         }
+
+        // Additive tables for P5: created in place so existing Schema v2 data is preserved.
+        tx.execute_batch(
+            "CREATE TABLE IF NOT EXISTS task_profiles (
+                 id TEXT PRIMARY KEY,
+                 name TEXT NOT NULL,
+                 kind TEXT NOT NULL,
+                 description TEXT NOT NULL DEFAULT '',
+                 config_json TEXT NOT NULL,
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL,
+                 last_run_at TEXT,
+                 last_status TEXT
+             );
+             CREATE TABLE IF NOT EXISTS task_runs (
+                 id TEXT PRIMARY KEY,
+                 profile_id TEXT NOT NULL,
+                 status TEXT NOT NULL,
+                 summary TEXT NOT NULL DEFAULT '',
+                 error_message TEXT,
+                 duration_ms INTEGER NOT NULL DEFAULT 0,
+                 executed_at TEXT NOT NULL,
+                 FOREIGN KEY(profile_id) REFERENCES task_profiles(id) ON DELETE CASCADE
+             );",
+        )?;
 
         tx.commit()?;
         Ok(())
@@ -828,6 +900,232 @@ impl LocalStorage {
         conn.execute("DELETE FROM sql_snippets WHERE id = ?1", params![id])?;
         Ok(())
     }
+
+    pub fn list_task_profiles(&self) -> Result<Vec<TaskProfile>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, kind, description, config_json, created_at, updated_at, last_run_at, last_status
+             FROM task_profiles
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt.query_map([], map_task_profile)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn get_task_profile(&self, id: &str) -> Result<Option<TaskProfile>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let item = conn
+            .query_row(
+                "SELECT id, name, kind, description, config_json, created_at, updated_at, last_run_at, last_status
+                 FROM task_profiles
+                 WHERE id = ?1",
+                params![id],
+                map_task_profile,
+            )
+            .optional()?;
+        Ok(item)
+    }
+
+    pub fn save_task_profile(&self, rec: &UpsertTaskProfileRecord) -> Result<TaskProfile, AppError> {
+        let name = rec.name.trim();
+        if name.is_empty() || name.len() > MAX_TASK_NAME_LEN {
+            return Err(AppError::InvalidInput(format!(
+                "Task profile name must be between 1 and {MAX_TASK_NAME_LEN} bytes"
+            )));
+        }
+        let kind = rec.kind.trim();
+        if !matches!(
+            kind,
+            "export_table" | "export_query" | "export_sql_dump" | "schema_diff" | "data_diff"
+        ) {
+            return Err(AppError::InvalidInput(format!(
+                "Unsupported task profile kind: {kind}"
+            )));
+        }
+        if rec.description.len() > MAX_TASK_DESC_LEN {
+            return Err(AppError::InvalidInput(format!(
+                "Task description exceeds {MAX_TASK_DESC_LEN} bytes"
+            )));
+        }
+        if rec.config_json.len() > MAX_TASK_CONFIG_LEN {
+            return Err(AppError::InvalidInput(format!(
+                "Task config exceeds {MAX_TASK_CONFIG_LEN} bytes"
+            )));
+        }
+        let parsed: serde_json::Value = serde_json::from_str(&rec.config_json)
+            .map_err(|e| AppError::InvalidInput(format!("Task config must be valid JSON: {e}")))?;
+        if !parsed.is_object() {
+            return Err(AppError::InvalidInput(
+                "Task config JSON must be an object".into(),
+            ));
+        }
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO task_profiles (id, name, kind, description, config_json, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                kind = excluded.kind,
+                description = excluded.description,
+                config_json = excluded.config_json,
+                updated_at = excluded.updated_at",
+            params![rec.id, name, kind, rec.description.trim(), rec.config_json, now],
+        )?;
+        let saved = conn.query_row(
+            "SELECT id, name, kind, description, config_json, created_at, updated_at, last_run_at, last_status
+             FROM task_profiles
+             WHERE id = ?1",
+            params![rec.id],
+            map_task_profile,
+        )?;
+        Ok(saved)
+    }
+
+    pub fn delete_task_profile(&self, id: &str) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        conn.execute("DELETE FROM task_profiles WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
+    pub fn record_task_run(&self, rec: &NewTaskRunRecord) -> Result<TaskRun, AppError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let tx = conn.transaction()?;
+        let now = Utc::now().to_rfc3339();
+        tx.execute(
+            "INSERT INTO task_runs (id, profile_id, status, summary, error_message, duration_ms, executed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                rec.id,
+                rec.profile_id,
+                rec.status,
+                rec.summary,
+                rec.error_message,
+                rec.duration_ms,
+                now
+            ],
+        )?;
+        tx.execute(
+            "UPDATE task_profiles SET last_run_at = ?1, last_status = ?2 WHERE id = ?3",
+            params![now, rec.status, rec.profile_id],
+        )?;
+        tx.execute(
+            "DELETE FROM task_runs
+             WHERE profile_id = ?1
+               AND id NOT IN (
+                   SELECT id FROM task_runs
+                   WHERE profile_id = ?1
+                   ORDER BY executed_at DESC, rowid DESC
+                   LIMIT ?2
+               )",
+            params![rec.profile_id, MAX_TASK_RUNS_PER_PROFILE as i64],
+        )?;
+        let saved = tx.query_row(
+            "SELECT id, profile_id, status, summary, error_message, duration_ms, executed_at
+             FROM task_runs WHERE id = ?1",
+            params![rec.id],
+            map_task_run,
+        )?;
+        tx.commit()?;
+        Ok(saved)
+    }
+
+    pub fn list_task_runs(
+        &self,
+        profile_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<TaskRun>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let clamped = limit.clamp(1, 200) as i64;
+        let mut out = Vec::new();
+        if let Some(pid) = profile_id {
+            let mut stmt = conn.prepare(
+                "SELECT id, profile_id, status, summary, error_message, duration_ms, executed_at
+                 FROM task_runs
+                 WHERE profile_id = ?1
+                 ORDER BY executed_at DESC, rowid DESC
+                 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![pid, clamped], map_task_run)?;
+            for row in rows {
+                out.push(row?);
+            }
+        } else {
+            let mut stmt = conn.prepare(
+                "SELECT id, profile_id, status, summary, error_message, duration_ms, executed_at
+                 FROM task_runs
+                 ORDER BY executed_at DESC, rowid DESC
+                 LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![clamped], map_task_run)?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn clear_task_runs(&self, profile_id: Option<&str>) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        if let Some(pid) = profile_id {
+            conn.execute("DELETE FROM task_runs WHERE profile_id = ?1", params![pid])?;
+        } else {
+            conn.execute("DELETE FROM task_runs", [])?;
+        }
+        Ok(())
+    }
+}
+
+fn map_task_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskProfile> {
+    Ok(TaskProfile {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        kind: row.get(2)?,
+        description: row.get(3)?,
+        config_json: row.get(4)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+        last_run_at: row.get(7)?,
+        last_status: row.get(8)?,
+    })
+}
+
+fn map_task_run(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskRun> {
+    Ok(TaskRun {
+        id: row.get(0)?,
+        profile_id: row.get(1)?,
+        status: row.get(2)?,
+        summary: row.get(3)?,
+        error_message: row.get(4)?,
+        duration_ms: row.get(5)?,
+        executed_at: row.get(6)?,
+    })
 }
 
 fn map_connection_group(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionGroup> {
@@ -1172,6 +1470,73 @@ mod tests {
 
         storage.delete_snippet("s1").unwrap();
         assert!(storage.list_snippets().unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_profiles_and_runs_crud_and_cascade() {
+        let (dir, db_path) = temp_db_path();
+        let storage = LocalStorage::open(&db_path).unwrap();
+
+        // Validation
+        assert!(storage
+            .save_task_profile(&UpsertTaskProfileRecord {
+                id: "bad-kind".into(),
+                name: "Bad".into(),
+                kind: "unknown_kind".into(),
+                description: "".into(),
+                config_json: "{}".into(),
+            })
+            .is_err());
+        assert!(storage
+            .save_task_profile(&UpsertTaskProfileRecord {
+                id: "bad-json".into(),
+                name: "Bad".into(),
+                kind: "export_table".into(),
+                description: "".into(),
+                config_json: "[1,2]".into(),
+            })
+            .is_err());
+
+        let p = storage
+            .save_task_profile(&UpsertTaskProfileRecord {
+                id: "p1".into(),
+                name: "Nightly Users CSV".into(),
+                kind: "export_table".into(),
+                description: "Export users table".into(),
+                config_json: r#"{"connection_id":"c1","database":"app","table":"users"}"#.into(),
+            })
+            .unwrap();
+        assert_eq!(p.kind, "export_table");
+        assert!(p.last_run_at.is_none());
+        assert_eq!(storage.list_task_profiles().unwrap().len(), 1);
+
+        // Record 52 runs; only latest 50 should remain
+        for i in 0..52 {
+            storage
+                .record_task_run(&NewTaskRunRecord {
+                    id: format!("r{i}"),
+                    profile_id: "p1".into(),
+                    status: if i % 2 == 0 { "success" } else { "error" }.into(),
+                    summary: format!("run {i}"),
+                    error_message: None,
+                    duration_ms: i as i64,
+                })
+                .unwrap();
+        }
+        let runs = storage.list_task_runs(Some("p1"), 100).unwrap();
+        assert_eq!(runs.len(), MAX_TASK_RUNS_PER_PROFILE);
+        assert_eq!(runs[0].id, "r51");
+
+        let refreshed = storage.get_task_profile("p1").unwrap().unwrap();
+        assert_eq!(refreshed.last_status.as_deref(), Some("error"));
+        assert!(refreshed.last_run_at.is_some());
+
+        // Deleting profile cascades to task_runs
+        storage.delete_task_profile("p1").unwrap();
+        assert!(storage.list_task_profiles().unwrap().is_empty());
+        assert!(storage.list_task_runs(None, 100).unwrap().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

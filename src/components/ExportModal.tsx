@@ -41,6 +41,7 @@ export function ExportModal() {
   const { t } = useI18n();
   const target = useWorkbenchStore((s) => s.exportModal);
   const close = useWorkbenchStore((s) => s.closeExportModal);
+  const openTaskProfilesModal = useWorkbenchStore((s) => s.openTaskProfilesModal);
   const addLogKey = useWorkbenchStore((s) => s.addLogKey);
 
   const [format, setFormat] = useState<ExportFormat>("csv");
@@ -556,9 +557,65 @@ export function ExportModal() {
         </div>
 
         <div
-          className="flex items-center justify-end gap-2 border-t px-5 py-3"
+          className="flex items-center justify-between gap-2 border-t px-5 py-3"
           style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-elevated)" }}
         >
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              if (!target) return;
+              const kind =
+                target.kind === "table"
+                  ? "export_table"
+                  : target.kind === "query"
+                    ? "export_query"
+                    : "export_sql_dump";
+              const config: Record<string, unknown> =
+                target.kind === "table"
+                  ? {
+                      connection_id: target.connectionId,
+                      database: target.database,
+                      schema: target.schema ?? "",
+                      table: target.table,
+                      format,
+                      output_path: outputPath.trim(),
+                    }
+                  : target.kind === "query"
+                    ? {
+                        connection_id: target.connectionId,
+                        database: target.database ?? "",
+                        schema: target.schema ?? "",
+                        sql: target.sql,
+                        format,
+                        output_path: outputPath.trim(),
+                      }
+                    : {
+                        connection_id: target.connectionId,
+                        database: target.database,
+                        schema: target.schema ?? "",
+                        tables: Object.entries(selectedTables)
+                          .filter(([, v]) => v)
+                          .map(([k]) => k),
+                        include_ddl: includeDdl,
+                        include_data: includeData,
+                        output_path: outputPath.trim(),
+                      };
+              const suggestedName =
+                target.kind === "table"
+                  ? `Export ${target.table}`
+                  : target.kind === "database"
+                    ? `Dump ${target.database}`
+                    : "Export Query";
+              close();
+              openTaskProfilesModal({ kind, name: suggestedName, config });
+            }}
+            className="cursor-pointer rounded border px-3 py-1.5 text-xs disabled:opacity-50"
+            style={{ borderColor: "var(--border-subtle)", color: "var(--accent)" }}
+          >
+            {t("tasks.saveAsProfile")}
+          </button>
+          <div className="flex items-center gap-2">
           {busy ? (
             <button
               type="button"
@@ -592,6 +649,7 @@ export function ExportModal() {
             {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             {busy ? t("export.exporting") : t("export.start")}
           </button>
+          </div>
         </div>
       </div>
     </div>

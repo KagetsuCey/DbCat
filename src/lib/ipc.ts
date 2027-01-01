@@ -2215,3 +2215,241 @@ export async function applyDataSync(
     confirmDestructive: confirmDestructive ?? false,
   });
 }
+
+// ---------- Phase 6 P5: Task Profiles, Users & Privileges, Workspace Bundle ----------
+
+export type TaskProfileKind =
+  | "export_table"
+  | "export_query"
+  | "export_sql_dump"
+  | "schema_diff"
+  | "data_diff";
+
+export interface TaskProfile {
+  id: string;
+  name: string;
+  kind: TaskProfileKind;
+  description: string;
+  config_json: string;
+  created_at: string;
+  updated_at: string;
+  last_run_at: string | null;
+  last_status: string | null;
+}
+
+export interface TaskRun {
+  id: string;
+  profile_id: string;
+  status: string;
+  summary: string;
+  error_message: string | null;
+  duration_ms: number;
+  executed_at: string;
+}
+
+export async function listTaskProfiles(): Promise<TaskProfile[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<TaskProfile[]>("list_task_profiles");
+}
+
+export async function saveTaskProfile(input: {
+  id?: string | null;
+  name: string;
+  kind: TaskProfileKind;
+  description?: string;
+  config_json: string;
+}): Promise<TaskProfile> {
+  requireTauri();
+  return invoke<TaskProfile>("save_task_profile", {
+    id: input.id ?? null,
+    name: input.name,
+    kind: input.kind,
+    description: input.description ?? null,
+    configJson: input.config_json,
+  });
+}
+
+export async function deleteTaskProfile(id: string): Promise<void> {
+  requireTauri();
+  await invoke<void>("delete_task_profile", { id });
+}
+
+export async function listTaskRuns(profileId?: string | null, limit = 50): Promise<TaskRun[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<TaskRun[]>("list_task_runs", {
+    profileId: profileId ?? null,
+    limit,
+  });
+}
+
+export async function clearTaskRuns(profileId?: string | null): Promise<void> {
+  requireTauri();
+  await invoke<void>("clear_task_runs", { profileId: profileId ?? null });
+}
+
+export async function runTaskProfile(profileId: string, taskId?: string | null): Promise<TaskRun> {
+  requireTauri();
+  return invoke<TaskRun>("run_task_profile", {
+    profileId,
+    taskId: taskId ?? null,
+  });
+}
+
+export interface DbUserInfo {
+  name: string;
+  host: string | null;
+  is_superuser: boolean;
+  can_login: boolean;
+  is_locked: boolean;
+  auth_plugin: string | null;
+  roles: string[];
+  summary: string;
+}
+
+export interface DbUserGrant {
+  scope: string;
+  privileges: string[];
+  grant_option: boolean;
+  raw_sql: string;
+}
+
+export type UserManagementAction =
+  | {
+      kind: "create_user";
+      username: string;
+      host?: string | null;
+      password?: string | null;
+      is_superuser?: boolean;
+      can_login?: boolean;
+      default_database?: string | null;
+    }
+  | {
+      kind: "alter_password";
+      username: string;
+      host?: string | null;
+      password: string;
+    }
+  | {
+      kind: "drop_user";
+      username: string;
+      host?: string | null;
+    }
+  | {
+      kind: "change_privileges";
+      username: string;
+      host?: string | null;
+      mode: "grant" | "revoke";
+      privileges: string[];
+      database?: string | null;
+      schema?: string | null;
+      table?: string | null;
+      with_grant_option?: boolean;
+    };
+
+export async function listDbUsers(connectionId: string): Promise<DbUserInfo[]> {
+  requireTauri();
+  return invoke<DbUserInfo[]>("list_db_users", { connectionId });
+}
+
+export async function listDbUserGrants(
+  connectionId: string,
+  username: string,
+  host?: string | null,
+  database?: string | null,
+): Promise<DbUserGrant[]> {
+  requireTauri();
+  return invoke<DbUserGrant[]>("list_db_user_grants", {
+    connectionId,
+    username,
+    host: host ?? null,
+    database: database ?? null,
+  });
+}
+
+export async function previewUserManagementSql(
+  connectionId: string,
+  action: UserManagementAction,
+): Promise<string[]> {
+  requireTauri();
+  return invoke<string[]>("preview_user_management_sql", { connectionId, action });
+}
+
+export async function applyUserManagement(
+  connectionId: string,
+  action: UserManagementAction,
+): Promise<string[]> {
+  requireTauri();
+  return invoke<string[]>("apply_user_management", { connectionId, action });
+}
+
+export interface WorkspaceBundleExportOptions {
+  output_path: string;
+  mode: "sanitized" | "encrypted";
+  passphrase?: string | null;
+  include_connections: boolean;
+  include_snippets: boolean;
+  include_task_profiles: boolean;
+  include_settings: boolean;
+}
+
+export interface WorkspaceBundleExportResult {
+  output_path: string;
+  mode: string;
+  bytes_written: number;
+  groups_count: number;
+  connections_count: number;
+  snippets_count: number;
+  task_profiles_count: number;
+  settings_count: number;
+}
+
+export interface WorkspaceBundlePreview {
+  mode: string;
+  exported_at: string;
+  groups_count: number;
+  connections_count: number;
+  snippets_count: number;
+  task_profiles_count: number;
+  settings_count: number;
+  includes_secrets: boolean;
+}
+
+export interface WorkspaceBundleImportOptions {
+  input_path: string;
+  passphrase?: string | null;
+  conflict_strategy: "skip" | "overwrite";
+}
+
+export interface WorkspaceBundleImportResult {
+  groups_imported: number;
+  connections_imported: number;
+  snippets_imported: number;
+  task_profiles_imported: number;
+  settings_imported: number;
+  skipped: number;
+}
+
+export async function exportWorkspaceBundle(
+  options: WorkspaceBundleExportOptions,
+): Promise<WorkspaceBundleExportResult> {
+  requireTauri();
+  return invoke<WorkspaceBundleExportResult>("export_workspace_bundle", { options });
+}
+
+export async function previewWorkspaceBundle(
+  inputPath: string,
+  passphrase?: string | null,
+): Promise<WorkspaceBundlePreview> {
+  requireTauri();
+  return invoke<WorkspaceBundlePreview>("preview_workspace_bundle", {
+    inputPath,
+    passphrase: passphrase ?? null,
+  });
+}
+
+export async function importWorkspaceBundle(
+  options: WorkspaceBundleImportOptions,
+): Promise<WorkspaceBundleImportResult> {
+  requireTauri();
+  return invoke<WorkspaceBundleImportResult>("import_workspace_bundle", { options });
+}

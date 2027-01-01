@@ -15,6 +15,7 @@ export function SecurityModal() {
   const close = useWorkbenchStore((s) => s.closeSecurityModal);
   const vaultStatus = useWorkbenchStore((s) => s.vaultStatus);
   const refreshVaultStatus = useWorkbenchStore((s) => s.refreshVaultStatus);
+  const openWorkspaceBundleModal = useWorkbenchStore((s) => s.openWorkspaceBundleModal);
 
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
@@ -251,9 +252,21 @@ export function SecurityModal() {
         </div>
 
         <div
-          className="flex justify-end gap-2 border-t px-5 py-3"
+          className="flex items-center justify-between gap-2 border-t px-5 py-3"
           style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-elevated)" }}
         >
+          <button
+            type="button"
+            onClick={() => {
+              handleClose();
+              openWorkspaceBundleModal();
+            }}
+            className="cursor-pointer rounded border px-2.5 py-1.5 text-xs"
+            style={{ borderColor: "var(--border-subtle)", color: "var(--accent)" }}
+          >
+            {t("bundle.openFromSecurity")}
+          </button>
+          <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={handleClose}
@@ -275,6 +288,7 @@ export function SecurityModal() {
                 ? t("security.change")
                 : t("security.disable")}
           </button>
+          </div>
         </div>
       </form>
     </div>

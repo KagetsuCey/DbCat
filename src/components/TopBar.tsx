@@ -9,6 +9,7 @@ import {
   GitFork,
   Repeat2,
   Languages,
+  ListChecks,
   Moon,
   Palette,
   PanelBottom,
@@ -63,6 +64,7 @@ export function TopBar() {
   const openAiAssistantModal = useWorkbenchStore((s) => s.openAiAssistantModal);
   const openCommandPalette = useWorkbenchStore((s) => s.openCommandPalette);
   const openSnippetsModal = useWorkbenchStore((s) => s.openSnippetsModal);
+  const openTaskProfilesModal = useWorkbenchStore((s) => s.openTaskProfilesModal);
   const openProcesslistModal = useWorkbenchStore((s) => s.openProcesslistModal);
   const openSchemaDiffTab = useWorkbenchStore((s) => s.openSchemaDiffTab);
   const openDataDiffTab = useWorkbenchStore((s) => s.openDataDiffTab);
@@ -174,6 +176,16 @@ export function TopBar() {
           style={{ color: "var(--text-secondary)" }}
         >
           <BookMarked className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => openTaskProfilesModal()}
+          title={t("topBar.taskProfiles")}
+          className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          <ListChecks className="h-4 w-4" />
         </button>
 
         <button

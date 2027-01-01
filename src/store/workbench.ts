@@ -421,6 +421,10 @@ interface WorkbenchState {
   runtimeInfo: RuntimeInfo | null;
   vaultStatus: VaultStatus | null;
   securityModalOpen: boolean;
+  taskProfilesModalOpen: boolean;
+  taskProfileDraft: { kind: "export_table" | "export_query" | "export_sql_dump" | "schema_diff" | "data_diff"; name?: string; config?: Record<string, unknown> } | null;
+  usersModalConnectionId: string | null;
+  workspaceBundleModalOpen: boolean;
   pendingDestructive: PendingDestructiveState | null;
   connectionGroups: ConnectionGroup[];
   collapsedGroupIds: string[];
@@ -458,6 +462,12 @@ interface WorkbenchState {
   refreshVaultStatus: () => Promise<void>;
   openSecurityModal: () => void;
   closeSecurityModal: () => void;
+  openTaskProfilesModal: (draft?: { kind: "export_table" | "export_query" | "export_sql_dump" | "schema_diff" | "data_diff"; name?: string; config?: Record<string, unknown> } | null) => void;
+  closeTaskProfilesModal: () => void;
+  openUsersModal: (connectionId: string) => void;
+  closeUsersModal: () => void;
+  openWorkspaceBundleModal: () => void;
+  closeWorkspaceBundleModal: () => void;
   cancelPendingDestructive: () => void;
   confirmPendingDestructive: () => Promise<void>;
   setTheme: (theme: ThemeMode) => Promise<void>;
@@ -642,6 +652,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   runtimeInfo: null,
   vaultStatus: null,
   securityModalOpen: false,
+  taskProfilesModalOpen: false,
+  taskProfileDraft: null,
+  usersModalConnectionId: null,
+  workspaceBundleModalOpen: false,
   pendingDestructive: null,
   connectionGroups: [],
   collapsedGroupIds: [],
@@ -836,6 +850,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   openSecurityModal: () => set({ securityModalOpen: true }),
   closeSecurityModal: () => set({ securityModalOpen: false }),
+  openTaskProfilesModal: (draft = null) =>
+    set({ taskProfilesModalOpen: true, taskProfileDraft: draft }),
+  closeTaskProfilesModal: () => set({ taskProfilesModalOpen: false, taskProfileDraft: null }),
+  openUsersModal: (connectionId) => set({ usersModalConnectionId: connectionId }),
+  closeUsersModal: () => set({ usersModalConnectionId: null }),
+  openWorkspaceBundleModal: () => set({ workspaceBundleModalOpen: true }),
+  closeWorkspaceBundleModal: () => set({ workspaceBundleModalOpen: false }),
   cancelPendingDestructive: () => set({ pendingDestructive: null }),
   confirmPendingDestructive: async () => {
     const pending = get().pendingDestructive;

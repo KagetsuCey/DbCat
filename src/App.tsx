@@ -43,6 +43,15 @@ const AiSettingsModal = lazy(() =>
 const AiAssistantModal = lazy(() =>
   import("@/components/AiAssistantModal").then((m) => ({ default: m.AiAssistantModal })),
 );
+const TaskProfilesModal = lazy(() =>
+  import("@/components/TaskProfilesModal").then((m) => ({ default: m.TaskProfilesModal })),
+);
+const UsersPrivilegesModal = lazy(() =>
+  import("@/components/UsersPrivilegesModal").then((m) => ({ default: m.UsersPrivilegesModal })),
+);
+const WorkspaceBundleModal = lazy(() =>
+  import("@/components/WorkspaceBundleModal").then((m) => ({ default: m.WorkspaceBundleModal })),
+);
 
 export function App() {
   const hydrate = useWorkbenchStore((s) => s.hydrate);
@@ -120,6 +129,9 @@ export function App() {
         <McpModal />
         <AiSettingsModal />
         <AiAssistantModal />
+        <TaskProfilesModal />
+        <UsersPrivilegesModal />
+        <WorkspaceBundleModal />
       </Suspense>
       <GlobalContextMenu />
       <ToastContainer />

@@ -3143,3 +3143,408 @@ pub async fn mongo_import_collection(
     let path = std::path::PathBuf::from(input_path.trim());
     mongo::import_collection(&handle, read_only, &database, &collection, &path, &format).await
 }
+
+// ---------- Phase 6 P5: Task Profiles, Users & Privileges, Workspace Bundle ----------
+
+#[tauri::command]
+pub fn list_task_profiles(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::storage::TaskProfile>, AppError> {
+    ensure_unlocked(&state)?;
+    state.storage.list_task_profiles()
+}
+
+#[tauri::command]
+pub fn save_task_profile(
+    state: State<'_, AppState>,
+    id: Option<String>,
+    name: String,
+    kind: String,
+    description: Option<String>,
+    config_json: String,
+) -> Result<crate::storage::TaskProfile, AppError> {
+    ensure_unlocked(&state)?;
+    let profile_id = id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    state.storage.save_task_profile(&crate::storage::UpsertTaskProfileRecord {
+        id: profile_id,
+        name,
+        kind,
+        description: description.unwrap_or_default(),
+        config_json,
+    })
+}
+
+#[tauri::command]
+pub fn delete_task_profile(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
+    state.storage.delete_task_profile(&id)
+}
+
+#[tauri::command]
+pub fn list_task_runs(
+    state: State<'_, AppState>,
+    profile_id: Option<String>,
+    limit: Option<usize>,
+) -> Result<Vec<crate::storage::TaskRun>, AppError> {
+    ensure_unlocked(&state)?;
+    state
+        .storage
+        .list_task_runs(profile_id.as_deref(), limit.unwrap_or(50))
+}
+
+#[tauri::command]
+pub fn clear_task_runs(
+    state: State<'_, AppState>,
+    profile_id: Option<String>,
+) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
+    state.storage.clear_task_runs(profile_id.as_deref())
+}
+
+fn default_export_options_from_json(cfg: &serde_json::Value) -> ExportOptions {
+    if let Some(opts_val) = cfg.get("options") {
+        if let Ok(parsed) = serde_json::from_value::<ExportOptions>(opts_val.clone()) {
+            return parsed;
+        }
+    }
+    let fmt = match cfg
+        .get("format")
+        .and_then(|v| v.as_str())
+        .unwrap_or("csv")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "json" => crate::driver::transfer::ExportFormat::Json,
+        "ndjson" => crate::driver::transfer::ExportFormat::Ndjson,
+        "xlsx" => crate::driver::transfer::ExportFormat::Xlsx,
+        "sql" => crate::driver::transfer::ExportFormat::Sql,
+        _ => crate::driver::transfer::ExportFormat::Csv,
+    };
+    ExportOptions {
+        format: fmt,
+        csv_delimiter: cfg
+            .get("csv_delimiter")
+            .and_then(|v| v.as_str())
+            .unwrap_or(",")
+            .to_string(),
+        include_header: cfg
+            .get("include_header")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        csv_bom: cfg
+            .get("csv_bom")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        null_string: cfg
+            .get("null_string")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        include_ddl: cfg
+            .get("include_ddl")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        include_data: cfg
+            .get("include_data")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        drop_table: cfg
+            .get("drop_table")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        disable_fk_checks: cfg
+            .get("disable_fk_checks")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+        batch_size: cfg
+            .get("batch_size")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(200) as usize,
+        json_pretty: cfg
+            .get("json_pretty")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true),
+    }
+}
+
+#[tauri::command]
+pub async fn run_task_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+    task_id: Option<String>,
+) -> Result<crate::storage::TaskRun, AppError> {
+    ensure_unlocked(&state)?;
+    let profile = state
+        .storage
+        .get_task_profile(&profile_id)?
+        .ok_or_else(|| AppError::NotFound(format!("Task profile not found: {profile_id}")))?;
+    let cfg: serde_json::Value = serde_json::from_str(&profile.config_json)
+        .map_err(|e| AppError::InvalidInput(format!("Invalid task profile config JSON: {e}")))?;
+    let tid = task_id
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let started = std::time::Instant::now();
+
+    let req_field = |k: &str| -> Result<String, AppError> {
+        cfg.get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .ok_or_else(|| AppError::InvalidInput(format!("Task config missing '{k}'")))
+    };
+    let opt_field = |k: &str| -> Option<String> {
+        cfg.get(k)
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+    };
+
+    let exec_res: Result<(String, String), AppError> = match profile.kind.as_str() {
+        "export_table" => {
+            let conn_id = req_field("connection_id")?;
+            let database = req_field("database")?;
+            let table = req_field("table")?;
+            let output_path = req_field("output_path")?;
+            let schema = opt_field("schema");
+            let opts = default_export_options_from_json(&cfg);
+            let res = export_table(
+                app.clone(),
+                state.clone(),
+                conn_id,
+                database,
+                table,
+                None,
+                None,
+                opts,
+                output_path,
+                tid.clone(),
+                schema,
+            )
+            .await?;
+            let st = if res.cancelled { "cancelled" } else { "success" };
+            Ok((
+                st.into(),
+                format!("{} rows, {} bytes", res.processed_rows, res.bytes_written),
+            ))
+        }
+        "export_query" => {
+            let conn_id = req_field("connection_id")?;
+            let database = opt_field("database");
+            let sql = req_field("sql")?;
+            let output_path = req_field("output_path")?;
+            let schema = opt_field("schema");
+            let opts = default_export_options_from_json(&cfg);
+            let res = export_query(
+                app.clone(),
+                state.clone(),
+                conn_id,
+                database,
+                sql,
+                opts,
+                output_path,
+                tid.clone(),
+                schema,
+            )
+            .await?;
+            let st = if res.cancelled { "cancelled" } else { "success" };
+            Ok((
+                st.into(),
+                format!("{} rows, {} bytes", res.processed_rows, res.bytes_written),
+            ))
+        }
+        "export_sql_dump" => {
+            let conn_id = req_field("connection_id")?;
+            let database = req_field("database")?;
+            let output_path = req_field("output_path")?;
+            let schema = opt_field("schema");
+            let mut tables: Vec<String> = cfg
+                .get("tables")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if tables.is_empty() {
+                let active = ensure_active_connection(&state, &conn_id).await?;
+                let objs = match &active.backend {
+                    DriverBackend::Mysql(pool) => mysql::list_database_objects(pool, &database).await?,
+                    DriverBackend::Postgres(h) => {
+                        postgres::list_database_objects(h, &database, schema.as_deref()).await?
+                    }
+                    DriverBackend::Sqlite(h) => sqlite::list_database_objects(h, &database).await?,
+                    _ => {
+                        return Err(AppError::InvalidInput(
+                            "SQL dump task is supported for MySQL, MariaDB, PostgreSQL, and SQLite".into(),
+                        ));
+                    }
+                };
+                tables = objs.tables.into_iter().map(|t| t.name).collect();
+            }
+            let mut opts = default_export_options_from_json(&cfg);
+            opts.format = crate::driver::transfer::ExportFormat::Sql;
+            let res = export_database_sql(
+                app.clone(),
+                state.clone(),
+                conn_id,
+                database,
+                tables,
+                opts,
+                output_path,
+                tid.clone(),
+                schema,
+            )
+            .await?;
+            let st = if res.cancelled { "cancelled" } else { "success" };
+            Ok((
+                st.into(),
+                format!("{} rows, {} bytes", res.processed_rows, res.bytes_written),
+            ))
+        }
+        "schema_diff" => {
+            let src = crate::driver::schema_diff::SchemaEndpoint {
+                connection_id: req_field("source_connection_id")?,
+                database: req_field("source_database")?,
+                schema: opt_field("source_schema"),
+            };
+            let dst = crate::driver::schema_diff::SchemaEndpoint {
+                connection_id: req_field("target_connection_id")?,
+                database: req_field("target_database")?,
+                schema: opt_field("target_schema"),
+            };
+            let res = compare_schemas(state.clone(), src, dst, None).await?;
+            Ok((
+                "success".into(),
+                format!(
+                    "{} diff items ({} identical tables, {} identical views)",
+                    res.items.len(),
+                    res.identical_tables,
+                    res.identical_views
+                ),
+            ))
+        }
+        "data_diff" => {
+            let src = crate::driver::data_diff::DataEndpoint {
+                connection_id: req_field("source_connection_id")?,
+                database: req_field("source_database")?,
+                schema: opt_field("source_schema"),
+                table: req_field("source_table")?,
+            };
+            let dst = crate::driver::data_diff::DataEndpoint {
+                connection_id: req_field("target_connection_id")?,
+                database: req_field("target_database")?,
+                schema: opt_field("target_schema"),
+                table: req_field("target_table")?,
+            };
+            let res = compare_table_data(app.clone(), state.clone(), src, dst, None, tid).await?;
+            Ok((
+                "success".into(),
+                format!(
+                    "{} inserts, {} updates, {} deletes ({} identical)",
+                    res.insert_count, res.update_count, res.delete_count, res.identical_count
+                ),
+            ))
+        }
+        other => Err(AppError::InvalidInput(format!(
+            "Unsupported task profile kind: {other}"
+        ))),
+    };
+
+    let duration_ms = started.elapsed().as_millis() as i64;
+    let (status, summary, error_message) = match exec_res {
+        Ok((st, sum)) => (st, sum, None),
+        Err(err) => ("error".into(), String::new(), Some(err.to_string())),
+    };
+    state.storage.record_task_run(&crate::storage::NewTaskRunRecord {
+        id: uuid::Uuid::new_v4().to_string(),
+        profile_id,
+        status,
+        summary,
+        error_message,
+        duration_ms,
+    })
+}
+
+#[tauri::command]
+pub async fn list_db_users(
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> Result<Vec<crate::driver::users::DbUserInfo>, AppError> {
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    crate::driver::users::list_users(&active.backend).await
+}
+
+#[tauri::command]
+pub async fn list_db_user_grants(
+    state: State<'_, AppState>,
+    connection_id: String,
+    username: String,
+    host: Option<String>,
+    database: Option<String>,
+) -> Result<Vec<crate::driver::users::DbUserGrant>, AppError> {
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    crate::driver::users::list_user_grants(
+        &active.backend,
+        &username,
+        host.as_deref(),
+        database.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn preview_user_management_sql(
+    state: State<'_, AppState>,
+    connection_id: String,
+    action: crate::driver::users::UserManagementAction,
+) -> Result<Vec<String>, AppError> {
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    crate::driver::users::build_user_action_sql(active.db_type, &action, true)
+}
+
+#[tauri::command]
+pub async fn apply_user_management(
+    state: State<'_, AppState>,
+    connection_id: String,
+    action: crate::driver::users::UserManagementAction,
+) -> Result<Vec<String>, AppError> {
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    crate::driver::users::apply_user_action(&active.backend, active.db_type, active.read_only, &action)
+        .await
+}
+
+#[tauri::command]
+pub async fn export_workspace_bundle(
+    state: State<'_, AppState>,
+    options: crate::workspace_bundle::WorkspaceBundleExportOptions,
+) -> Result<crate::workspace_bundle::WorkspaceBundleExportResult, AppError> {
+    ensure_unlocked(&state)?;
+    crate::workspace_bundle::export_bundle(&state.storage, &state.vault, &options).await
+}
+
+#[tauri::command]
+pub async fn preview_workspace_bundle(
+    state: State<'_, AppState>,
+    input_path: String,
+    passphrase: Option<String>,
+) -> Result<crate::workspace_bundle::WorkspaceBundlePreview, AppError> {
+    ensure_unlocked(&state)?;
+    crate::workspace_bundle::preview_bundle(&input_path, passphrase).await
+}
+
+#[tauri::command]
+pub async fn import_workspace_bundle(
+    state: State<'_, AppState>,
+    options: crate::workspace_bundle::WorkspaceBundleImportOptions,
+) -> Result<crate::workspace_bundle::WorkspaceBundleImportResult, AppError> {
+    ensure_unlocked(&state)?;
+    crate::workspace_bundle::import_bundle(&state.storage, &state.vault, &options).await
+}

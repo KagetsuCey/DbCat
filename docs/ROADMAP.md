@@ -107,10 +107,10 @@
 - [x] Local result-grid filter/search & dialect-aware copy-as-SQL (`INSERT` / `UPDATE` / `IN (...)` across MySQL/MariaDB/PostgreSQL/SQLite/ClickHouse/MSSQL).
 - [x] Zero-dependency lightweight SVG Chart View (`ResultChartView`: Bar / Line / Pie charts with auto numeric column detection, duplicate-label sum aggregation, Top-N cap, and interactive hover tooltips) directly inside query results.
 
-### Milestone P5 — Data Operations & Administration (Planned)
-- [ ] Saved Task Profiles / Batch Jobs (reusable export/dump/diff/sync runs with history).
-- [ ] Users & Privileges management UI (MySQL / MariaDB / PostgreSQL / SQL Server) with SQL preview.
-- [ ] Sanitized / master-password-encrypted Workspace Config Export/Import bundle.
+### Milestone P5 — Data Operations & Administration (Completed)
+- [x] Saved Task Profiles / Batch Jobs (`task_profiles` & `task_runs` tables, reusable `export_table`/`export_query`/`export_sql_dump`/`schema_diff`/`data_diff` profiles, multi-select batch execution, run history capped at 50/profile, and "Save as Task Profile" shortcut from `ExportModal`).
+- [x] Users & Privileges management UI (`driver/users.rs` + `UsersPrivilegesModal` for MySQL / MariaDB / PostgreSQL / SQL Server with masked SQL preview, strict privilege allowlists, protected system account guards, and read-only enforcement).
+- [x] Sanitized / master-password-encrypted Workspace Config Export/Import bundle (`workspace_bundle.rs` + `WorkspaceBundleModal` using Argon2id + ChaCha20-Poly1305, strict settings allowlist excluding AI/MCP tokens & session drafts, preview, and `skip`/`overwrite` conflict resolution preserving local secrets on sanitized imports).
 
 ### Milestone P6 — AI Copilot & MCP Expansion (Planned)
 - [ ] Multi-turn conversational AI sidebar with ClickHouse dialect & follow-up context.

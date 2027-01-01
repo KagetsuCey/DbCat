@@ -17,6 +17,7 @@ pub mod sqlite;
 pub mod transfer;
 pub mod transfer_multi;
 pub mod tunnel;
+pub mod users;
 
 use serde::{Deserialize, Serialize};
 
