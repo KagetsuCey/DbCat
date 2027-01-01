@@ -1,14 +1,47 @@
-import { HardDrive } from "lucide-react";
+import { HardDrive, Lock, Plug, ShieldCheck } from "lucide-react";
+import { DbEngineIcon } from "@/components/DbEngineIcon";
 import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/store/workbench";
 
 export function StatusBar() {
   const { t } = useI18n();
   const runtimeInfo = useWorkbenchStore((s) => s.runtimeInfo);
+  const connectedIds = useWorkbenchStore((s) => s.connectedIds);
+  const connections = useWorkbenchStore((s) => s.connections);
+  const tabs = useWorkbenchStore((s) => s.tabs);
+  const activeTabId = useWorkbenchStore((s) => s.activeTabId);
+  const mcpRunning = useWorkbenchStore((s) => s.mcpRunning);
+  const openMcpModal = useWorkbenchStore((s) => s.openMcpModal);
+  const vaultStatus = useWorkbenchStore((s) => s.vaultStatus);
+  const openSecurityModal = useWorkbenchStore((s) => s.openSecurityModal);
+
+  const connectedCount = Object.keys(connectedIds).length;
+  const activeTab = tabs.find((tab) => tab.id === activeTabId);
+  const activeConnId =
+    activeTab &&
+    (activeTab.type === "query" ||
+      activeTab.type === "table" ||
+      activeTab.type === "designer" ||
+      activeTab.type === "redis" ||
+      activeTab.type === "er_diagram")
+      ? activeTab.connectionId
+      : undefined;
+  const activeConn = activeConnId ? connections.find((c) => c.id === activeConnId) : undefined;
+  const activeDb =
+    activeTab &&
+    (activeTab.type === "query" ||
+      activeTab.type === "table" ||
+      activeTab.type === "designer" ||
+      activeTab.type === "er_diagram")
+      ? activeTab.database
+      : activeTab?.type === "redis"
+        ? `db${activeTab.dbIndex}`
+        : undefined;
+  const isMasterVault = vaultStatus?.mode === "master_password";
 
   return (
     <footer
-      className="flex h-7 shrink-0 items-center justify-between border-t px-3.5 text-xs"
+      className="flex h-7 shrink-0 items-center justify-between gap-3 border-t px-3 text-xs"
       style={{
         backgroundColor: "var(--bg-elevated)",
         borderColor: "var(--border-subtle)",
@@ -28,12 +61,79 @@ export function StatusBar() {
         </span>
       </div>
 
-      <div
-        className="flex shrink-0 items-center gap-3 font-mono text-xs"
-        style={{ color: "var(--text-muted)" }}
-      >
-        <span>{runtimeInfo?.supported_drivers.join(" / ") ?? "MySQL / MariaDB"}</span>
-        <span>v{runtimeInfo?.app_version ?? "0.1.0"}</span>
+      <div className="flex shrink-0 items-center gap-2.5 text-xs">
+        {activeConn && (
+          <div
+            className="flex items-center gap-1.5 rounded px-1.5 py-0.5 font-mono text-[11px]"
+            style={{
+              backgroundColor: "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
+              color: "var(--text-primary)",
+            }}
+          >
+            <DbEngineIcon dbType={activeConn.db_type} size={13} />
+            <span className="max-w-36 truncate">{activeConn.name}</span>
+            {activeDb && (
+              <>
+                <span style={{ color: "var(--text-muted)" }}>/</span>
+                <span className="max-w-28 truncate" style={{ color: "var(--text-secondary)" }}>
+                  {activeDb}
+                </span>
+              </>
+            )}
+          </div>
+        )}
+
+        {connectedCount > 0 && (
+          <span
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px]"
+            style={{
+              backgroundColor: "rgba(34,197,94,0.12)",
+              color: "var(--success)",
+            }}
+          >
+            <span
+              className="h-1.5 w-1.5 rounded-full"
+              style={{ backgroundColor: "var(--success)" }}
+            />
+            {t("statusBar.connectedCount", { count: connectedCount })}
+          </span>
+        )}
+
+        {mcpRunning && (
+          <button
+            type="button"
+            onClick={openMcpModal}
+            className="dbcat-icon-btn inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 font-mono text-[11px]"
+            style={{
+              backgroundColor: "rgba(34,197,94,0.12)",
+              color: "var(--success)",
+            }}
+          >
+            <Plug className="h-3 w-3" />
+            <span>{t("statusBar.mcpActive")}</span>
+          </button>
+        )}
+
+        <button
+          type="button"
+          onClick={openSecurityModal}
+          className="dbcat-icon-btn inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px]"
+          style={{
+            color: isMasterVault ? "var(--success)" : "var(--text-muted)",
+          }}
+        >
+          {isMasterVault ? (
+            <ShieldCheck className="h-3 w-3" />
+          ) : (
+            <Lock className="h-3 w-3" />
+          )}
+          <span>{isMasterVault ? t("statusBar.vaultMaster") : t("statusBar.vaultPortable")}</span>
+        </button>
+
+        <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
+          v{runtimeInfo?.app_version ?? "0.1.0"}
+        </span>
       </div>
     </footer>
   );

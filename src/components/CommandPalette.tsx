@@ -14,10 +14,10 @@ import {
   Plug,
   Plus,
   Search,
-  Server,
   Shield,
   Table2,
 } from "lucide-react";
+import { DbEngineIcon } from "@/components/DbEngineIcon";
 import { useI18n } from "@/i18n";
 import { useWorkbenchStore } from "@/store/workbench";
 
@@ -190,7 +190,7 @@ export function CommandPalette() {
         category: t("palette.catConnections"),
         label: c.name,
         hint: `${c.db_type.toUpperCase()} · ${c.host}:${c.port}`,
-        icon: <Server className="h-3.5 w-3.5" />,
+        icon: <DbEngineIcon dbType={c.db_type} size={15} />,
         run: () => {
           void connectAction(c.id);
         },
@@ -315,13 +315,13 @@ export function CommandPalette() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-start justify-center bg-black/55 px-4 pt-[12vh]"
+      className="dbcat-backdrop fixed inset-0 z-50 flex items-start justify-center px-4 pt-[12vh]"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) close();
       }}
     >
       <div
-        className="flex w-full max-w-xl flex-col overflow-hidden rounded-xl border shadow-2xl"
+        className="dbcat-modal flex w-full max-w-xl flex-col overflow-hidden rounded-xl border"
         style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
       >
         <div

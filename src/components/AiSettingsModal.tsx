@@ -222,13 +222,13 @@ export function AiSettingsModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+      className="dbcat-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) close();
       }}
     >
       <div
-        className="flex h-[84vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border shadow-2xl"
+        className="dbcat-modal flex h-[84vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border"
         style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
       >
         <div
@@ -265,7 +265,7 @@ export function AiSettingsModal() {
                 type="button"
                 onClick={() => selectProfile(null)}
                 className="flex w-full cursor-pointer items-center justify-center gap-1 rounded py-1.5 font-medium"
-                style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+                style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
               >
                 <Plus className="h-3.5 w-3.5" />
                 {t("ai.newProfile")}
@@ -484,7 +484,7 @@ export function AiSettingsModal() {
                 type="submit"
                 disabled={saving}
                 className="flex cursor-pointer items-center gap-1.5 rounded px-4 py-1.5 font-medium disabled:opacity-45"
-                style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+                style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
               >
                 {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
                 {t("ai.saveBtn")}

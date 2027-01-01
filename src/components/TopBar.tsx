@@ -1,13 +1,15 @@
+import { useEffect, useRef, useState } from "react";
 import {
   Activity,
   BookMarked,
   Bot,
-  Database,
+  Check,
   FilePlus2,
   GitCompareArrows,
   GitFork,
   Languages,
   Moon,
+  Palette,
   PanelBottom,
   PanelLeft,
   Plug,
@@ -16,14 +18,38 @@ import {
   Shield,
   Sun,
 } from "lucide-react";
+import { DbCatLogo } from "@/components/DbCatLogo";
 import { useI18n } from "@/i18n";
 import { formatShortcut } from "@/lib/platform";
-import { useWorkbenchStore } from "@/store/workbench";
+import { ACCENT_PRESETS, type AccentPreset, useWorkbenchStore } from "@/store/workbench";
+
+const ACCENT_LABEL_KEYS: Record<
+  AccentPreset,
+  "accent.sky" | "accent.indigo" | "accent.emerald" | "accent.amber" | "accent.rose"
+> = {
+  sky: "accent.sky",
+  indigo: "accent.indigo",
+  emerald: "accent.emerald",
+  amber: "accent.amber",
+  rose: "accent.rose",
+};
+
+function Divider() {
+  return (
+    <span
+      className="mx-1 h-4 w-px shrink-0"
+      style={{ backgroundColor: "var(--border-subtle)" }}
+      aria-hidden="true"
+    />
+  );
+}
 
 export function TopBar() {
   const { locale, toggleLocale, t } = useI18n();
   const theme = useWorkbenchStore((s) => s.theme);
   const toggleTheme = useWorkbenchStore((s) => s.toggleTheme);
+  const accent = useWorkbenchStore((s) => s.accent);
+  const setAccent = useWorkbenchStore((s) => s.setAccent);
   const sidebarCollapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
   const toggleSidebar = useWorkbenchStore((s) => s.toggleSidebar);
   const bottomPanelOpen = useWorkbenchStore((s) => s.bottomPanelOpen);
@@ -45,29 +71,41 @@ export function TopBar() {
   const vaultStatus = useWorkbenchStore((s) => s.vaultStatus);
   const isMasterVault = vaultStatus?.mode === "master_password";
 
-  const handleNewConnection = () => {
-    openNewConnectionModal();
-  };
+  const [accentMenuOpen, setAccentMenuOpen] = useState(false);
+  const accentMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!accentMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (accentMenuRef.current && !accentMenuRef.current.contains(e.target as Node)) {
+        setAccentMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setAccentMenuOpen(false);
+    };
+    window.addEventListener("mousedown", onDown);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onDown);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, [accentMenuOpen]);
 
   return (
     <header
-      className="flex h-12 shrink-0 items-center justify-between border-b px-3.5"
+      className="flex h-12 shrink-0 items-center justify-between gap-2 border-b px-3.5"
       style={{
         backgroundColor: "var(--bg-surface)",
         borderColor: "var(--border-subtle)",
       }}
     >
-      <div className="flex items-center gap-3">
-        <div className="flex items-center gap-2 pr-2">
-          <div
-            className="flex h-7 w-7 items-center justify-center rounded-md"
-            style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
-          >
-            <Database className="h-4 w-4" />
-          </div>
+      <div className="flex items-center gap-2.5">
+        <div className="flex items-center gap-2 pr-1.5">
+          <DbCatLogo size={26} className="shrink-0" />
           <span className="text-[15px] font-semibold tracking-tight">DbCat</span>
           <span
-            className="rounded px-1.5 py-0.5 text-[11px] font-medium uppercase tracking-wider"
+            className="rounded px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wider"
             style={{
               backgroundColor: "var(--bg-elevated)",
               color: "var(--text-muted)",
@@ -80,11 +118,12 @@ export function TopBar() {
 
         <button
           type="button"
-          onClick={handleNewConnection}
-          className="flex cursor-pointer items-center gap-1.5 rounded px-3 py-1.5 text-[13px] font-medium transition-colors hover:opacity-90"
+          onClick={openNewConnectionModal}
+          className="flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] font-medium transition-all hover:opacity-90 active:scale-[0.98]"
           style={{
             backgroundColor: "var(--accent)",
-            color: "#0b1220",
+            color: "var(--accent-fg)",
+            boxShadow: "var(--shadow-sm)",
           }}
         >
           <Plus className="h-4 w-4" />
@@ -95,7 +134,7 @@ export function TopBar() {
           type="button"
           onClick={() => openQueryTab()}
           title={t("topBar.newQuery") + ` (${formatShortcut("Mod+T")})`}
-          className="flex cursor-pointer items-center gap-1.5 rounded border px-3 py-1.5 text-[13px] font-medium transition-colors"
+          className="dbcat-icon-btn flex cursor-pointer items-center gap-1.5 rounded-md border px-3 py-1.5 text-[13px] font-medium"
           style={{
             borderColor: "var(--border-subtle)",
             backgroundColor: "var(--bg-elevated)",
@@ -112,7 +151,7 @@ export function TopBar() {
           type="button"
           onClick={openCommandPalette}
           title={t("topBar.search", { shortcut: formatShortcut("Mod+K") })}
-          className="flex h-8 cursor-pointer items-center gap-1.5 rounded border px-2 text-xs transition-colors"
+          className="dbcat-icon-btn flex h-8 cursor-pointer items-center gap-2 rounded-md border px-2.5 text-xs"
           style={{
             borderColor: "var(--border-subtle)",
             backgroundColor: "var(--bg-canvas)",
@@ -120,14 +159,16 @@ export function TopBar() {
           }}
         >
           <Search className="h-3.5 w-3.5" />
-          <kbd className="font-mono text-[10px] opacity-80">{formatShortcut("Mod+K")}</kbd>
+          <kbd className="dbcat-kbd text-[10px] leading-none">{formatShortcut("Mod+K")}</kbd>
         </button>
+
+        <Divider />
 
         <button
           type="button"
           onClick={() => openSnippetsModal(null)}
           title={t("topBar.snippets")}
-          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors"
+          className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md"
           style={{ color: "var(--text-secondary)" }}
         >
           <BookMarked className="h-4 w-4" />
@@ -138,7 +179,7 @@ export function TopBar() {
           onClick={() => openSchemaDiffTab()}
           disabled={!connections.some((c) => c.db_type !== "redis")}
           title={t("topBar.schemaDiff")}
-          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors disabled:opacity-40"
+          className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md disabled:cursor-default disabled:opacity-40"
           style={{ color: "var(--text-secondary)" }}
         >
           <GitCompareArrows className="h-4 w-4" />
@@ -166,7 +207,7 @@ export function TopBar() {
             openErDiagramTab(cid, db, c?.db_type === "postgres" ? "public" : undefined);
           }}
           title={t("topBar.erDiagram")}
-          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors disabled:opacity-40"
+          className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md disabled:cursor-default disabled:opacity-40"
           style={{ color: "var(--text-secondary)" }}
         >
           <GitFork className="h-4 w-4" />
@@ -177,44 +218,24 @@ export function TopBar() {
           disabled={!connections.some((c) => c.db_type !== "sqlite")}
           onClick={() => openProcesslistModal()}
           title={t("topBar.processlist")}
-          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors disabled:opacity-40"
+          className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md disabled:cursor-default disabled:opacity-40"
           style={{ color: "var(--text-secondary)" }}
         >
           <Activity className="h-4 w-4" />
         </button>
 
-        <button
-          type="button"
-          onClick={toggleSidebar}
-          title={t("topBar.toggleSidebar", { shortcut: formatShortcut("Mod+B") })}
-          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors"
-          style={{
-            color: sidebarCollapsed ? "var(--text-muted)" : "var(--text-primary)",
-            backgroundColor: sidebarCollapsed ? "transparent" : "var(--bg-elevated)",
-          }}
-        >
-          <PanelLeft className="h-4 w-4" />
-        </button>
-
-        <button
-          type="button"
-          onClick={toggleBottomPanel}
-          title={t("topBar.toggleOutput", { shortcut: formatShortcut("Mod+J") })}
-          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors"
-          style={{
-            color: bottomPanelOpen ? "var(--text-primary)" : "var(--text-muted)",
-            backgroundColor: bottomPanelOpen ? "var(--bg-elevated)" : "transparent",
-          }}
-        >
-          <PanelBottom className="h-4 w-4" />
-        </button>
+        <Divider />
 
         <button
           type="button"
           onClick={() => openAiAssistantModal({ task: "generate_sql" })}
           title={t("topBar.aiAssistant")}
-          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors"
-          style={{ color: "var(--accent)" }}
+          className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md border"
+          style={{
+            color: "var(--accent)",
+            backgroundColor: "var(--accent-soft)",
+            borderColor: "var(--accent-border)",
+          }}
         >
           <Bot className="h-4 w-4" />
         </button>
@@ -223,7 +244,7 @@ export function TopBar() {
           type="button"
           onClick={openMcpModal}
           title={t("topBar.mcpServer")}
-          className="relative flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors"
+          className="dbcat-icon-btn relative flex h-8 w-8 cursor-pointer items-center justify-center rounded-md"
           style={{
             color: mcpRunning ? "var(--success)" : "var(--text-secondary)",
             backgroundColor: mcpRunning ? "rgba(34,197,94,0.12)" : "transparent",
@@ -238,11 +259,39 @@ export function TopBar() {
           )}
         </button>
 
+        <Divider />
+
+        <button
+          type="button"
+          onClick={toggleSidebar}
+          title={t("topBar.toggleSidebar", { shortcut: formatShortcut("Mod+B") })}
+          className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md"
+          style={{
+            color: sidebarCollapsed ? "var(--text-muted)" : "var(--text-primary)",
+            backgroundColor: sidebarCollapsed ? "transparent" : "var(--bg-elevated)",
+          }}
+        >
+          <PanelLeft className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={toggleBottomPanel}
+          title={t("topBar.toggleOutput", { shortcut: formatShortcut("Mod+J") })}
+          className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md"
+          style={{
+            color: bottomPanelOpen ? "var(--text-primary)" : "var(--text-muted)",
+            backgroundColor: bottomPanelOpen ? "var(--bg-elevated)" : "transparent",
+          }}
+        >
+          <PanelBottom className="h-4 w-4" />
+        </button>
+
         <button
           type="button"
           onClick={openSecurityModal}
           title={t("topBar.security")}
-          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors"
+          className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md"
           style={{
             color: isMasterVault ? "var(--success)" : "var(--text-secondary)",
             backgroundColor: isMasterVault ? "rgba(34,197,94,0.12)" : "transparent",
@@ -251,16 +300,79 @@ export function TopBar() {
           <Shield className="h-4 w-4" />
         </button>
 
+        <div ref={accentMenuRef} className="relative">
+          <button
+            type="button"
+            onClick={() => setAccentMenuOpen((v) => !v)}
+            title={t("topBar.accentTheme")}
+            aria-haspopup="menu"
+            aria-expanded={accentMenuOpen}
+            className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md"
+            style={{
+              color: "var(--accent)",
+              backgroundColor: accentMenuOpen ? "var(--bg-elevated)" : "transparent",
+            }}
+          >
+            <Palette className="h-4 w-4" />
+          </button>
+
+          {accentMenuOpen && (
+            <div
+              role="menu"
+              className="dbcat-pop absolute top-10 right-0 z-50 w-40 rounded-lg border p-2"
+              style={{
+                backgroundColor: "var(--bg-surface)",
+                borderColor: "var(--border-strong)",
+              }}
+            >
+              <div
+                className="mb-1.5 px-1 text-[11px] font-medium"
+                style={{ color: "var(--text-muted)" }}
+              >
+                {t("topBar.accentTheme")}
+              </div>
+              <div className="space-y-0.5">
+                {ACCENT_PRESETS.map((preset) => {
+                  const swatch = theme === "light" ? preset.lightHex : preset.darkHex;
+                  const active = accent === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={active}
+                      onClick={() => {
+                        void setAccent(preset.id);
+                        setAccentMenuOpen(false);
+                      }}
+                      className="dbcat-row-hover flex w-full cursor-pointer items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-xs"
+                      style={{
+                        backgroundColor: active ? "var(--accent-soft)" : undefined,
+                        color: "var(--text-primary)",
+                      }}
+                    >
+                      <span
+                        className="h-3.5 w-3.5 shrink-0 rounded-full border border-black/15"
+                        style={{ backgroundColor: swatch }}
+                      />
+                      <span className="flex-1">{t(ACCENT_LABEL_KEYS[preset.id])}</span>
+                      {active && <Check className="h-3.5 w-3.5" style={{ color: swatch }} />}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+        </div>
+
         <button
           type="button"
           onClick={() => {
             void toggleLocale();
           }}
           title={t("topBar.switchLanguage")}
-          className="flex h-8 cursor-pointer items-center gap-1.5 rounded px-2.5 text-xs font-medium transition-colors"
-          style={{
-            color: "var(--text-secondary)",
-          }}
+          className="dbcat-icon-btn flex h-8 cursor-pointer items-center gap-1.5 rounded-md px-2.5 text-xs font-medium"
+          style={{ color: "var(--text-secondary)" }}
         >
           <Languages className="h-4 w-4" />
           <span>{locale === "zh-CN" ? "中文" : "EN"}</span>
@@ -272,10 +384,8 @@ export function TopBar() {
             void toggleTheme();
           }}
           title={theme === "dark" ? t("topBar.switchToLight") : t("topBar.switchToDark")}
-          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors"
-          style={{
-            color: "var(--text-secondary)",
-          }}
+          className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md"
+          style={{ color: "var(--text-secondary)" }}
         >
           {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
         </button>

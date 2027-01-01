@@ -630,7 +630,7 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
                     setNewKeyOpen(true);
                   }}
                   className="flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-[11px] font-medium disabled:opacity-40"
-                  style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+                  style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
                 >
                   <Plus className="h-3 w-3" />
                   {t("redis.newKey")}
@@ -893,7 +893,7 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
                             void handleSaveString();
                           }}
                           className="flex cursor-pointer items-center gap-1 rounded px-3 py-1 text-xs font-medium disabled:opacity-40"
-                          style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+                          style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
                         >
                           <Save className="h-3.5 w-3.5" />
                           {savedFlag ? t("redis.saved") : t("redis.save")}
@@ -973,7 +973,7 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
                           <button
                             type="submit"
                             className="cursor-pointer rounded px-3 py-1 font-medium"
-                            style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+                            style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
                           >
                             {t("redis.add")}
                           </button>
@@ -1045,7 +1045,7 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
                               if (newValue) void handleMutate({ kind: "list_push", value: newValue, left: false });
                             }}
                             className="cursor-pointer rounded px-2.5 py-1 font-medium"
-                            style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+                            style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
                           >
                             {t("redis.pushRight")}
                           </button>
@@ -1110,7 +1110,7 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
                           <button
                             type="submit"
                             className="cursor-pointer rounded px-3 py-1 font-medium"
-                            style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+                            style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
                           >
                             {t("redis.add")}
                           </button>
@@ -1177,7 +1177,7 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
                           <button
                             type="submit"
                             className="cursor-pointer rounded px-3 py-1 font-medium"
-                            style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+                            style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
                           >
                             {t("redis.add")}
                           </button>
@@ -1253,7 +1253,7 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
                           <button
                             type="submit"
                             className="cursor-pointer rounded px-3 py-1 font-medium"
-                            style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+                            style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
                           >
                             XADD
                           </button>
@@ -1398,7 +1398,7 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
               type="submit"
               disabled={cmdRunning || !cmdInput.trim()}
               className="cursor-pointer rounded px-3 py-1 font-sans text-xs font-medium disabled:opacity-40"
-              style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+              style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
             >
               {t("redis.consoleRun")}
             </button>
@@ -1506,7 +1506,7 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
       {/* New Key Modal */}
       {newKeyOpen && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+          className="dbcat-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setNewKeyOpen(false);
           }}
@@ -1515,7 +1515,7 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
             onSubmit={(e) => {
               void handleCreateKey(e);
             }}
-            className="w-full max-w-md space-y-3 rounded-xl border p-5 shadow-2xl"
+            className="dbcat-modal w-full max-w-md space-y-3 rounded-xl border p-5"
             style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
           >
             <div className="flex items-center justify-between">
@@ -1641,7 +1641,7 @@ export function RedisBrowserTab({ tab }: { tab: RedisTab }) {
               <button
                 type="submit"
                 className="cursor-pointer rounded px-3.5 py-1.5 text-xs font-medium"
-                style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+                style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
               >
                 {t("dialog.confirm")}
               </button>

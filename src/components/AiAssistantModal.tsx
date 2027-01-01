@@ -155,13 +155,13 @@ export function AiAssistantModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+      className="dbcat-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !running) close();
       }}
     >
       <div
-        className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border shadow-2xl"
+        className="dbcat-modal flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border"
         style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
       >
         <div
@@ -285,7 +285,7 @@ export function AiAssistantModal() {
                   void handleRun();
                 }}
                 className="flex cursor-pointer items-center gap-1.5 rounded px-4 py-1.5 font-medium disabled:opacity-45"
-                style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+                style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
               >
                 {running ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
                 {aiProfiles.length === 0 ? t("ai.configureFirst") : t("ai.runBtn")}
@@ -377,7 +377,7 @@ export function AiAssistantModal() {
                       close();
                     }}
                     className="flex cursor-pointer items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium"
-                    style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+                    style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
                   >
                     <Code2 className="h-3 w-3" />
                     {t("ai.openNewQuery")}

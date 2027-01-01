@@ -16,6 +16,7 @@ DbCat is a lightweight, cross-platform, **portable-first** desktop database tool
 - **Editor, Grid & Lazy Chunking**:
   - **CodeMirror 6** (`@codemirror/lang-sql`), **TableDesigner**, **`sql-formatter`**, **Export/Import/NCX modals**, **SnippetsModal**, **CommandPalette**, **ExplainPanel**, **ProcesslistModal**, **RedisBrowserTab**, **SchemaDiffTab**, **ErDiagramTab**, **MockDataModal**, **McpModal**, **AiSettingsModal**, and **AiAssistantModal** are lazy-loaded via dynamic imports / `React.lazy` so initial startup stays fast and lean.
   - **TanStack Virtual** (`@tanstack/react-virtual`) for constant-DOM virtualized data grids with sorting, inline editing, column resizing, cell inspection, right-click row/cell actions, and TSV/CSV/JSON copy.
+- **Brand Identity, Icons & Theme System (`U1–U4`)**: Custom pure-vector Option A geometric logo (`public/logo.svg`, `DbCatLogo`, and multi-size native icons in `src-tauri/icons/`), colored multi-engine vector icons (`DbEngineIcon` / `DbEnginePill` for MySQL, MariaDB, PostgreSQL, SQLite, and Redis), 5 dark/light-calibrated accent presets (`data-accent`: `sky` / `indigo` / `emerald` / `amber` / `rose`, persisted inside `data/dbcat.db` with contrast-safe `--accent-fg`), backdrop-blurred modal transitions (`prefers-reduced-motion` aware), and non-blocking `ToastContainer` feedback cleared automatically on vault lock.
 - **Custom Context Menus**: `GlobalContextMenu` replaces default browser/WebView2 right-click menus app-wide (including the unlock screen), providing focus-preserving Cut/Copy/Paste/Select All for editable controls (with Cut/Copy strictly disabled on `<input type="password">`) and delegating domain actions to `Sidebar` and `DataGrid`.
 - **CI & Localization**: Node 24-native GitHub Actions (`actions/checkout@v7`, `pnpm/action-setup@v6`, `actions/setup-node@v7`) across Windows/macOS/Linux; zero-dependency, type-safe bilingual i18n (`zh-CN` / `en-US`) persisted in `data/dbcat.db`.
 
@@ -43,7 +44,7 @@ DbCat/
 
 ### WebView2 Cache Isolation
 
-`src-tauri/tauri.conf.json` intentionally declares `"windows": []`. The `main` window is constructed programmatically inside Rust `setup()` using `WebviewWindowBuilder::data_directory(paths.webview_dir.clone())`, redirecting all WebView2 profile/cache/localStorage files inside `data/webview/`.
+`src-tauri/tauri.conf.json` intentionally declares `"windows": []`. The `main` window is constructed programmatically inside Rust `setup()` using `WebviewWindowBuilder::data_directory(paths.webview_dir.clone())`, redirecting all WebView2 profile/cache/localStorage files inside `data/webview/`. `setup()` also explicitly binds `app.default_window_icon()` onto the programmatic window (ensuring titlebar/taskbar icons always match across Windows, macOS, and Linux), while `src-tauri/build.rs` emits `cargo:rerun-if-changed` directives for `icons/` so Cargo always re-embeds updated `.ico` resources into the executable.
 
 ### Windows Distribution & Toolchain-Agnostic Launcher
 

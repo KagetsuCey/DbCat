@@ -599,7 +599,7 @@ export function ErDiagramTab({ tab }: { tab: ErDiagramTabState }) {
               void handleExportPng();
             }}
             className="flex h-7 cursor-pointer items-center gap-1 rounded px-2.5 font-medium disabled:opacity-40"
-            style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+            style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
           >
             <ImageIcon className="h-3.5 w-3.5" />
             PNG

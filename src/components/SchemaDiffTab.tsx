@@ -483,7 +483,7 @@ export function SchemaDiffTab({ tab }: { tab: SchemaDiffTabState }) {
               void runCompare();
             }}
             className="flex h-[30px] shrink-0 cursor-pointer items-center gap-1.5 rounded px-3.5 text-xs font-medium disabled:opacity-45"
-            style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+            style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
           >
             {comparing ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -735,7 +735,7 @@ export function SchemaDiffTab({ tab }: { tab: SchemaDiffTabState }) {
                     void handleApply(false);
                   }}
                   className="flex cursor-pointer items-center gap-1 rounded px-3 py-1 font-medium disabled:opacity-40"
-                  style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+                  style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
                 >
                   {applying ? (
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />

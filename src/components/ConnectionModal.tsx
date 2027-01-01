@@ -10,6 +10,7 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { DbEngineIcon, DB_ENGINE_LIST } from "@/components/DbEngineIcon";
 import { useI18n } from "@/i18n";
 import {
   type DbType,
@@ -34,6 +35,7 @@ export function ConnectionModal() {
   const closeModal = useWorkbenchStore((s) => s.closeConnectionModal);
   const refreshConnections = useWorkbenchStore((s) => s.refreshConnections);
   const addLogKey = useWorkbenchStore((s) => s.addLogKey);
+  const pushToast = useWorkbenchStore((s) => s.pushToast);
 
   const editing = modal.editing;
   const [activeTab, setActiveTab] = useState<ModalTab>("general");
@@ -326,6 +328,7 @@ export function ConnectionModal() {
       });
       await refreshConnections();
       addLogKey("info", "logs.connectionSaved", { name: saved.name });
+      pushToast("success", t("toast.connSaved", { name: saved.name }));
       closeModal();
     } catch (err) {
       setFormError(formatIpcError(err));
@@ -342,7 +345,7 @@ export function ConnectionModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-[1px]"
+      className="dbcat-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) closeModal();
       }}
@@ -351,7 +354,7 @@ export function ConnectionModal() {
         onSubmit={(e) => {
           void handleSave(e);
         }}
-        className="flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border shadow-2xl"
+        className="dbcat-modal flex max-h-[90vh] w-full max-w-xl flex-col overflow-hidden rounded-xl border"
         style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
       >
         {/* Header */}
@@ -359,13 +362,16 @@ export function ConnectionModal() {
           className="flex items-center justify-between border-b px-5 py-3.5"
           style={{ borderColor: "var(--border-subtle)" }}
         >
-          <h2 className="text-[15px] font-semibold">
-            {editing ? t("connModal.editTitle") : t("connModal.newTitle")}
-          </h2>
+          <div className="flex items-center gap-2.5">
+            <DbEngineIcon dbType={dbType} size={20} />
+            <h2 className="text-[15px] font-semibold">
+              {editing ? t("connModal.editTitle") : t("connModal.newTitle")}
+            </h2>
+          </div>
           <button
             type="button"
             onClick={closeModal}
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded opacity-70 hover:opacity-100"
+            className="dbcat-icon-btn flex h-7 w-7 cursor-pointer items-center justify-center rounded-md"
             style={{ color: "var(--text-secondary)" }}
           >
             <X className="h-4 w-4" />
@@ -406,40 +412,47 @@ export function ConnectionModal() {
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4 text-[13px] select-text">
           {activeTab === "general" && (
             <>
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                <label className="sm:col-span-2">
-                  <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
-                    {t("connModal.name")}
-                  </span>
-                  <input
-                    type="text"
-                    required
-                    value={name}
-                    onChange={(e) => setName(e.target.value)}
-                    placeholder={t("connModal.namePlaceholder")}
-                    className="w-full rounded border px-3 py-1.5 outline-none focus:border-sky-400"
-                    style={inputStyle}
-                  />
-                </label>
-
-                <label>
-                  <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
-                    {t("connModal.dbType")}
-                  </span>
-                  <select
-                    value={dbType}
-                    onChange={(e) => handleDbTypeChange(e.target.value as DbType)}
-                    className="w-full rounded border px-2.5 py-1.5 outline-none focus:border-sky-400"
-                    style={inputStyle}
-                  >
-                    <option value="mysql">MySQL</option>
-                    <option value="mariadb">MariaDB</option>
-                    <option value="postgres">PostgreSQL</option>
-                    <option value="sqlite">SQLite</option>
-                    <option value="redis">Redis</option>
-                  </select>
-                </label>
+              <div>
+                <span className="mb-1.5 block text-xs" style={{ color: "var(--text-secondary)" }}>
+                  {t("connModal.dbType")}
+                </span>
+                <div className="grid grid-cols-5 gap-1.5">
+                  {DB_ENGINE_LIST.map((eng) => {
+                    const active = dbType === eng.id;
+                    return (
+                      <button
+                        key={eng.id}
+                        type="button"
+                        onClick={() => handleDbTypeChange(eng.id)}
+                        className="dbcat-row-hover flex cursor-pointer flex-col items-center justify-center gap-1 rounded-lg border px-1.5 py-2 text-[11px] font-medium transition-colors"
+                        style={{
+                          backgroundColor: active ? "var(--accent-soft)" : "var(--bg-canvas)",
+                          borderColor: active ? "var(--accent)" : "var(--border-subtle)",
+                          color: active ? "var(--text-primary)" : "var(--text-secondary)",
+                        }}
+                      >
+                        <DbEngineIcon dbType={eng.id} size={18} />
+                        <span className="truncate">{eng.label}</span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
+
+              <label className="block">
+                <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
+                  {t("connModal.name")}
+                </span>
+                <input
+                  type="text"
+                  required
+                  value={name}
+                  onChange={(e) => setName(e.target.value)}
+                  placeholder={t("connModal.namePlaceholder")}
+                  className="w-full rounded border px-3 py-1.5 outline-none focus:border-[var(--accent)]"
+                  style={inputStyle}
+                />
+              </label>
 
               {isSqlite ? (
                 <div className="space-y-2">
@@ -1060,7 +1073,7 @@ export function ConnectionModal() {
               type="submit"
               disabled={isSaving}
               className="flex cursor-pointer items-center gap-1.5 rounded px-4 py-1.5 text-[13px] font-medium disabled:opacity-50"
-              style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+              style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
             >
               {isSaving && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               {isSaving ? t("connModal.saving") : t("connModal.save")}

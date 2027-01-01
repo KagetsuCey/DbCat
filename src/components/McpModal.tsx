@@ -243,13 +243,13 @@ export function McpModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+      className="dbcat-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) close();
       }}
     >
       <div
-        className="flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border shadow-2xl"
+        className="dbcat-modal flex max-h-[88vh] w-full max-w-4xl flex-col overflow-hidden rounded-xl border"
         style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
       >
         {/* Header */}
@@ -286,7 +286,7 @@ export function McpModal() {
               className="flex cursor-pointer items-center gap-1.5 rounded px-3 py-1.5 text-xs font-medium disabled:opacity-45"
               style={{
                 backgroundColor: status?.running ? "rgba(239,68,68,0.15)" : "var(--accent)",
-                color: status?.running ? "var(--danger)" : "#0b1220",
+                color: status?.running ? "var(--danger)" : "var(--accent-fg)",
               }}
             >
               {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Power className="h-3.5 w-3.5" />}
@@ -446,7 +446,7 @@ export function McpModal() {
                   void handleSaveConfig();
                 }}
                 className="ml-auto flex cursor-pointer items-center gap-1.5 rounded px-3 py-1.5 font-medium disabled:opacity-45"
-                style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+                style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
               >
                 {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
                 {t("mcp.saveConfig")}

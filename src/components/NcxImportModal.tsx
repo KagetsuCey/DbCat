@@ -89,13 +89,13 @@ export function NcxImportModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+      className="dbcat-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget && !importing) close();
       }}
     >
       <div
-        className="flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border shadow-2xl"
+        className="dbcat-modal flex max-h-[85vh] w-full max-w-3xl flex-col overflow-hidden rounded-xl border"
         style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
       >
         <div
@@ -285,7 +285,7 @@ export function NcxImportModal() {
               void handleImport();
             }}
             className="flex cursor-pointer items-center gap-1.5 rounded px-4 py-1.5 text-xs font-medium disabled:opacity-50"
-            style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+            style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
           >
             {importing && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
             {importing

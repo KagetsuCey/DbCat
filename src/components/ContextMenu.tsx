@@ -70,7 +70,7 @@ export function ContextMenu({ x, y, items, onClose }: ContextMenuProps) {
         e.preventDefault();
         e.stopPropagation();
       }}
-      className="fixed z-50 min-w-44 rounded-lg border py-1 text-xs shadow-xl"
+      className="dbcat-pop fixed z-50 min-w-44 rounded-lg border py-1 text-xs"
       style={{
         left: pos.left,
         top: pos.top,
@@ -160,7 +160,7 @@ export function ActionDialog({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+      className="dbcat-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onCancel();
       }}
@@ -169,7 +169,7 @@ export function ActionDialog({
         onSubmit={(e) => {
           void handleSubmit(e);
         }}
-        className="w-full max-w-md overflow-hidden rounded-xl border shadow-2xl"
+        className="dbcat-modal w-full max-w-md overflow-hidden rounded-xl border"
         style={{
           backgroundColor: "var(--bg-surface)",
           borderColor: "var(--border-strong)",
@@ -252,7 +252,7 @@ export function ActionDialog({
             className="flex cursor-pointer items-center gap-1.5 rounded px-3.5 py-1.5 text-xs font-medium disabled:opacity-50"
             style={{
               backgroundColor: danger ? "var(--danger)" : "var(--accent)",
-              color: danger ? "#ffffff" : "#0b1220",
+              color: danger ? "#ffffff" : "var(--accent-fg)",
             }}
           >
             {busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}

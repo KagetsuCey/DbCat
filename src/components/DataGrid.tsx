@@ -812,7 +812,7 @@ export function DataGrid({
                                   backgroundColor: editingCell.draft.isNull
                                     ? "var(--accent)"
                                     : "var(--bg-elevated)",
-                                  color: editingCell.draft.isNull ? "#0b1220" : "var(--text-muted)",
+                                  color: editingCell.draft.isNull ? "var(--accent-fg)" : "var(--text-muted)",
                                 }}
                               >
                                 {t("grid.setNull")}
@@ -1150,13 +1150,13 @@ export function DataGrid({
       {/* Preview SQL Modal */}
       {previewSqls && (
         <div
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+          className="dbcat-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
           onMouseDown={(e) => {
             if (e.target === e.currentTarget) setPreviewSqls(null);
           }}
         >
           <div
-            className="flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border shadow-2xl"
+            className="dbcat-modal flex max-h-[80vh] w-full max-w-2xl flex-col overflow-hidden rounded-xl border"
             style={{
               backgroundColor: "var(--bg-surface)",
               borderColor: "var(--border-strong)",

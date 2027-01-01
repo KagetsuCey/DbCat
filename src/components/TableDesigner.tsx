@@ -273,7 +273,7 @@ export function TableDesigner({ tab }: { tab: DesignerTab }) {
           className="flex cursor-pointer items-center gap-1.5 rounded px-3.5 py-1.5 text-xs font-medium disabled:opacity-50"
           style={{
             backgroundColor: "var(--accent)",
-            color: "#0b1220",
+            color: "var(--accent-fg)",
           }}
         >
           {tab.isSaving ? (

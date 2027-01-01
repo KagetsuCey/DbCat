@@ -173,12 +173,16 @@ pub fn run() {
         .setup(move |app| {
             // Programmatically create the main window so WebView2 user data is strictly
             // isolated inside <data_dir>/webview instead of %LOCALAPPDATA%.
-            WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                .title("DbCat")
-                .inner_size(1280.0, 820.0)
-                .min_inner_size(960.0, 620.0)
-                .data_directory(webview_dir.clone())
-                .build()?;
+            let mut main_window =
+                WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
+                    .title("DbCat")
+                    .inner_size(1280.0, 820.0)
+                    .min_inner_size(960.0, 620.0)
+                    .data_directory(webview_dir.clone());
+            if let Some(icon) = app.default_window_icon() {
+                main_window = main_window.icon(icon.clone())?;
+            }
+            main_window.build()?;
 
             if !vault_for_setup.status().is_locked && mcp_for_setup.get_saved_config().auto_start {
                 let m = mcp_for_setup.clone();

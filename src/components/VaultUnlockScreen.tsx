@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Loader2, Lock } from "lucide-react";
+import { Loader2 } from "lucide-react";
+import { DbCatLogo } from "@/components/DbCatLogo";
 import { useI18n } from "@/i18n";
 import { formatIpcError, unlockVault } from "@/lib/ipc";
 import { useWorkbenchStore } from "@/store/workbench";
@@ -36,16 +37,11 @@ export function VaultUnlockScreen() {
         onSubmit={(e) => {
           void handleSubmit(e);
         }}
-        className="w-full max-w-sm space-y-4 rounded-xl border p-6 shadow-2xl"
+        className="dbcat-modal w-full max-w-sm space-y-4 rounded-xl border p-6"
         style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
       >
         <div className="flex flex-col items-center text-center">
-          <div
-            className="mb-3 flex h-12 w-12 items-center justify-center rounded-full"
-            style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
-          >
-            <Lock className="h-6 w-6" />
-          </div>
+          <DbCatLogo size={52} className="mb-3" />
           <h1 className="text-lg font-semibold">{t("security.unlockTitle")}</h1>
           <p className="mt-1 text-xs" style={{ color: "var(--text-secondary)" }}>
             {t("security.unlockDesc")}
@@ -83,7 +79,7 @@ export function VaultUnlockScreen() {
           type="submit"
           disabled={busy}
           className="flex w-full cursor-pointer items-center justify-center gap-2 rounded py-2 text-sm font-medium disabled:opacity-50"
-          style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+          style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
         >
           {busy && <Loader2 className="h-4 w-4 animate-spin" />}
           {t("security.unlockBtn")}

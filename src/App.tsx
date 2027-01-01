@@ -7,6 +7,7 @@ import { SecurityModal } from "@/components/SecurityModal";
 import { Sidebar } from "@/components/Sidebar";
 import { StatusBar } from "@/components/StatusBar";
 import { TabWorkspace } from "@/components/TabWorkspace";
+import { ToastContainer } from "@/components/ToastContainer";
 import { TopBar } from "@/components/TopBar";
 import { VaultUnlockScreen } from "@/components/VaultUnlockScreen";
 import { isModPressed } from "@/lib/platform";
@@ -115,6 +116,7 @@ export function App() {
         <AiAssistantModal />
       </Suspense>
       <GlobalContextMenu />
+      <ToastContainer />
     </div>
   );
 }

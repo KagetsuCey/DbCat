@@ -100,3 +100,9 @@
 - [x] `QueryTabView` error banner **AI Fix Error** button sending SQL + error details + schema context.
 - [x] `ExplainPanel` **AI Analyze** button diagnosing execution plans & warnings with index/rewrite suggestions.
 - [x] `SchemaDiffTab` **AI Review** button auditing migration SQL for locking, data-loss, and rollback risks.
+
+## UI Polish & Brand Identity (`U1–U4`) (Completed)
+- [x] **U1 — Brand Logo & Native Icons**: Option A geometric tech cat × database cylinder vector mark (`public/logo.svg`, `DbCatLogo` component, favicon) and regenerated native `src-tauri/icons/` (`32x32.png`, `128x128.png`, `128x128@2x.png`, `icon.png`, multi-size `icon.ico`).
+- [x] **U2 — Multi-Engine Vector Icon System**: Custom colored vector glyphs (`DbEngineIcon` & `DbEnginePill`) for MySQL, MariaDB, PostgreSQL, SQLite, and Redis wired across `Sidebar`, `ConnectionModal` (5-card engine selector), `TabWorkspace`, `StatusBar`, and `CommandPalette`.
+- [x] **U3 — Design System, Accent Presets & Toast**: 5 dark/light-calibrated accent presets (`sky` / `indigo` / `emerald` / `amber` / `rose`) persisted in `data/dbcat.db`, `--accent-fg` contrast tokens applied across all components, blurred/animated modals & popovers (`prefers-reduced-motion` aware), theme-aware row/button hover helpers, and `ToastContainer` feedback cleared on vault lock.
+- [x] **U4 — Workbench Polish & Native Window Icon Fix**: Refined `TopBar` (grouped dividers + accent swatch popover), `WelcomeView` (brand hero, Quick Connect cards, 5-engine chips), `Sidebar` (color-tag rails, live connection badges, filter clear button), `TabBar` (color dots + quick new-query button), `StatusBar` (active connection/DB chip, connected count, clickable MCP/Vault badges), `VaultUnlockScreen` logo, explicit `default_window_icon()` binding in `src-tauri/src/lib.rs`, `icons/` `rerun-if-changed` directives in `src-tauri/build.rs`, and full `zh-CN`/`en-US` parity.

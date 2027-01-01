@@ -26,6 +26,8 @@ import {
   X,
 } from "lucide-react";
 import { DataGrid } from "@/components/DataGrid";
+import { DbCatLogo } from "@/components/DbCatLogo";
+import { DB_ENGINE_LIST, DbEngineIcon, DbEnginePill } from "@/components/DbEngineIcon";
 import { useI18n } from "@/i18n";
 
 const SqlEditor = lazy(() =>
@@ -78,8 +80,13 @@ const FILTER_OPS: { value: FilterOp; label: string; needsValue: boolean }[] = [
 function WelcomeView() {
   const { t } = useI18n();
   const runtimeInfo = useWorkbenchStore((s) => s.runtimeInfo);
+  const connections = useWorkbenchStore((s) => s.connections);
+  const connectedIds = useWorkbenchStore((s) => s.connectedIds);
+  const connectAction = useWorkbenchStore((s) => s.connectAction);
   const openNewConnectionModal = useWorkbenchStore((s) => s.openNewConnectionModal);
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
+  const openRedisTab = useWorkbenchStore((s) => s.openRedisTab);
+  const openAiAssistantModal = useWorkbenchStore((s) => s.openAiAssistantModal);
 
   const loadingText = t("welcome.loading");
   const cards = [
@@ -88,24 +95,28 @@ function WelcomeView() {
       label: t("welcome.dataDirLabel"),
       value: runtimeInfo?.data_dir ?? loadingText,
       hint: runtimeInfo?.is_debug ? t("welcome.dataDirDebugHint") : t("welcome.dataDirReleaseHint"),
+      engines: false,
     },
     {
       icon: ShieldCheck,
       label: t("welcome.webviewLabel"),
       value: runtimeInfo?.webview_dir ?? loadingText,
       hint: t("welcome.webviewHint"),
+      engines: false,
     },
     {
       icon: Lock,
       label: t("welcome.vaultLabel"),
       value: runtimeInfo?.encryption_mode ?? "portable (ChaCha20-Poly1305)",
       hint: t("welcome.vaultHint"),
+      engines: false,
     },
     {
       icon: Database,
       label: t("welcome.driversLabel"),
       value: runtimeInfo?.supported_drivers.join(" / ") ?? "MySQL / MariaDB",
       hint: t("welcome.driversHint"),
+      engines: true,
     },
   ];
 
@@ -117,22 +128,38 @@ function WelcomeView() {
     { label: t("welcome.shortcutRunSql"), combo: formatShortcut("Mod+Enter") },
   ];
 
+  const quickConns = connections.slice(0, 6);
+
   return (
     <div className="flex h-full flex-col overflow-y-auto p-6">
       <div className="mx-auto w-full max-w-4xl">
-        <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
-          <div>
-            <h1 className="text-2xl font-semibold tracking-tight">{t("welcome.title")}</h1>
-            <p className="mt-1.5 text-sm" style={{ color: "var(--text-secondary)" }}>
-              {t("welcome.subtitle")}
-            </p>
+        <div
+          className="mb-6 flex flex-wrap items-center justify-between gap-4 rounded-xl border p-5"
+          style={{
+            backgroundColor: "var(--bg-surface)",
+            borderColor: "var(--border-subtle)",
+            boxShadow: "var(--shadow-sm)",
+          }}
+        >
+          <div className="flex items-center gap-4">
+            <DbCatLogo size={48} className="shrink-0" />
+            <div>
+              <h1 className="text-2xl font-semibold tracking-tight">{t("welcome.title")}</h1>
+              <p className="mt-1 text-sm" style={{ color: "var(--text-secondary)" }}>
+                {t("welcome.subtitle")}
+              </p>
+            </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
               onClick={openNewConnectionModal}
-              className="flex cursor-pointer items-center gap-1.5 rounded px-3.5 py-2 text-[13px] font-medium"
-              style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+              className="flex cursor-pointer items-center gap-1.5 rounded-md px-3.5 py-2 text-[13px] font-medium transition-all hover:opacity-90 active:scale-[0.98]"
+              style={{
+                backgroundColor: "var(--accent)",
+                color: "var(--accent-fg)",
+                boxShadow: "var(--shadow-sm)",
+              }}
             >
               <Plus className="h-4 w-4" />
               {t("welcome.newConnection")}
@@ -140,18 +167,112 @@ function WelcomeView() {
             <button
               type="button"
               onClick={() => openQueryTab()}
-              className="flex cursor-pointer items-center gap-1.5 rounded border px-3.5 py-2 text-[13px] font-medium"
+              className="dbcat-icon-btn flex cursor-pointer items-center gap-1.5 rounded-md border px-3.5 py-2 text-[13px] font-medium"
+              style={{
+                backgroundColor: "var(--bg-elevated)",
+                borderColor: "var(--border-strong)",
+                color: "var(--text-primary)",
+              }}
+            >
+              <Code2 className="h-4 w-4" style={{ color: "var(--accent)" }} />
+              {t("welcome.openScratchQuery")}
+            </button>
+            <button
+              type="button"
+              onClick={() => openAiAssistantModal({ task: "generate_sql" })}
+              className="flex cursor-pointer items-center gap-1.5 rounded-md border px-3.5 py-2 text-[13px] font-medium transition-opacity hover:opacity-90"
               style={{
                 backgroundColor: "var(--accent-soft)",
-                borderColor: "var(--accent)",
+                borderColor: "var(--accent-border)",
                 color: "var(--accent)",
               }}
             >
-              <Code2 className="h-4 w-4" />
-              {t("welcome.openScratchQuery")}
+              <Bot className="h-4 w-4" />
+              {t("welcome.aiAssistant")}
             </button>
           </div>
         </div>
+
+        {quickConns.length > 0 && (
+          <div className="mb-5">
+            <h2
+              className="mb-2.5 text-xs font-semibold uppercase tracking-wider"
+              style={{ color: "var(--text-secondary)" }}
+            >
+              {t("welcome.quickConnectTitle")}
+            </h2>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 md:grid-cols-3">
+              {quickConns.map((conn) => {
+                const isConnected = !!connectedIds[conn.id];
+                const subtitle =
+                  conn.db_type === "sqlite"
+                    ? conn.host
+                    : `${conn.host}:${conn.port}`;
+                return (
+                  <button
+                    key={conn.id}
+                    type="button"
+                    onClick={() => {
+                      void (async () => {
+                        const ok = isConnected ? true : await connectAction(conn.id);
+                        if (!ok) return;
+                        if (conn.db_type === "redis") {
+                          openRedisTab(conn.id, 0, "browser");
+                        } else {
+                          openQueryTab({ connectionId: conn.id });
+                        }
+                      })();
+                    }}
+                    className="dbcat-row-hover group flex cursor-pointer items-center gap-3 rounded-lg border px-3.5 py-2.5 text-left"
+                    style={{
+                      backgroundColor: "var(--bg-surface)",
+                      borderColor: "var(--border-subtle)",
+                      borderLeftWidth: conn.color_tag ? "3px" : "1px",
+                      borderLeftColor: conn.color_tag ?? "var(--border-subtle)",
+                    }}
+                  >
+                    <div className="relative shrink-0">
+                      <DbEngineIcon dbType={conn.db_type} size={20} />
+                      {isConnected && (
+                        <span
+                          className="absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full"
+                          style={{
+                            backgroundColor: "var(--success)",
+                            boxShadow: "0 0 0 2px var(--bg-surface)",
+                          }}
+                        />
+                      )}
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-1.5">
+                        <span className="truncate text-[13px] font-medium" style={{ color: "var(--text-primary)" }}>
+                          {conn.name}
+                        </span>
+                        {isConnected && (
+                          <span
+                            className="shrink-0 rounded px-1 py-0.5 text-[10px] font-medium leading-none"
+                            style={{
+                              backgroundColor: "rgba(34,197,94,0.14)",
+                              color: "var(--success)",
+                            }}
+                          >
+                            {t("welcome.connectedTag")}
+                          </span>
+                        )}
+                      </div>
+                      <div
+                        className="truncate font-mono text-[11px]"
+                        style={{ color: "var(--text-muted)" }}
+                      >
+                        {subtitle}
+                      </div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
           {cards.map((card) => {
@@ -169,16 +290,29 @@ function WelcomeView() {
                   className="flex items-center gap-2 text-[13px] font-medium"
                   style={{ color: "var(--text-secondary)" }}
                 >
-                  <Icon className="h-4 w-4" style={{ color: "var(--accent)" }} />
+                  <span
+                    className="flex h-6 w-6 items-center justify-center rounded-md"
+                    style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
+                  >
+                    <Icon className="h-3.5 w-3.5" />
+                  </span>
                   <span>{card.label}</span>
                 </div>
-                <div
-                  className="mt-2.5 truncate font-mono text-[13px] select-text"
-                  title={card.value}
-                  style={{ color: "var(--text-primary)" }}
-                >
-                  {card.value}
-                </div>
+                {card.engines ? (
+                  <div className="mt-2.5 flex flex-wrap gap-1.5">
+                    {DB_ENGINE_LIST.map((eng) => (
+                      <DbEnginePill key={eng.id} dbType={eng.id} showIcon />
+                    ))}
+                  </div>
+                ) : (
+                  <div
+                    className="mt-2.5 truncate font-mono text-[13px] select-text"
+                    title={card.value}
+                    style={{ color: "var(--text-primary)" }}
+                  >
+                    {card.value}
+                  </div>
+                )}
                 <div className="mt-1.5 text-xs" style={{ color: "var(--text-muted)" }}>
                   {card.hint}
                 </div>
@@ -204,16 +338,7 @@ function WelcomeView() {
             {shortcuts.map((s) => (
               <div key={s.label} className="flex items-center justify-between text-[13px]">
                 <span style={{ color: "var(--text-secondary)" }}>{s.label}</span>
-                <kbd
-                  className="rounded border px-2 py-0.5 font-mono text-xs"
-                  style={{
-                    backgroundColor: "var(--bg-elevated)",
-                    borderColor: "var(--border-strong)",
-                    color: "var(--text-primary)",
-                  }}
-                >
-                  {s.combo}
-                </kbd>
+                <kbd className="dbcat-kbd">{s.combo}</kbd>
               </div>
             ))}
           </div>
@@ -690,7 +815,7 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
                   })
                 }
                 className="flex cursor-pointer items-center gap-1 rounded px-2.5 py-1 font-sans text-[11px] font-medium"
-                style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+                style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
               >
                 <Bot className="h-3.5 w-3.5" />
                 {t("query.aiFixError")}
@@ -1149,7 +1274,7 @@ function TableTabView({ tab }: { tab: TableTab }) {
                 void setTableFilters(tab.id, draftFilters);
               }}
               className="cursor-pointer rounded px-2.5 py-1 text-[11px] font-medium"
-              style={{ backgroundColor: "var(--accent)", color: "#0b1220" }}
+              style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
             >
               {t("table.applyFilter")}
             </button>
@@ -1251,6 +1376,8 @@ export function TabWorkspace() {
   const activeTabId = useWorkbenchStore((s) => s.activeTabId);
   const setActiveTab = useWorkbenchStore((s) => s.setActiveTab);
   const closeTab = useWorkbenchStore((s) => s.closeTab);
+  const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
+  const connections = useWorkbenchStore((s) => s.connections);
 
   const activeTab = tabs.find((tab) => tab.id === activeTabId) ?? tabs[0];
 
@@ -1286,11 +1413,23 @@ export function TabWorkspace() {
         {tabs.map((tab) => {
           const isActive = tab.id === activeTab?.id;
           const title = getTabTitle(tab);
+          const tabConnId =
+            tab.type === "query" ||
+            tab.type === "table" ||
+            tab.type === "designer" ||
+            tab.type === "er_diagram"
+              ? tab.connectionId
+              : undefined;
+          const tabColorTag = tabConnId
+            ? connections.find((c) => c.id === tabConnId)?.color_tag
+            : undefined;
           return (
             <div
               key={tab.id}
               onClick={() => setActiveTab(tab.id)}
-              className="group flex h-full cursor-pointer items-center gap-2 border-r px-3.5 text-[13px] transition-colors"
+              className={`group flex h-full cursor-pointer items-center gap-2 border-r px-3.5 text-[13px] transition-colors ${
+                isActive ? "" : "dbcat-row-hover"
+              }`}
               style={{
                 borderColor: "var(--border-subtle)",
                 backgroundColor: isActive ? "var(--bg-canvas)" : "transparent",
@@ -1298,6 +1437,12 @@ export function TabWorkspace() {
                 borderTop: isActive ? "2px solid var(--accent)" : "2px solid transparent",
               }}
             >
+              {tabColorTag && (
+                <span
+                  className="h-1.5 w-1.5 shrink-0 rounded-full"
+                  style={{ backgroundColor: tabColorTag }}
+                />
+              )}
               {tab.type === "query" ? (
                 <Code2 className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               ) : tab.type === "table" ? (
@@ -1305,13 +1450,13 @@ export function TabWorkspace() {
               ) : tab.type === "designer" ? (
                 <Wrench className="h-4 w-4 shrink-0" style={{ color: "var(--warning)" }} />
               ) : tab.type === "redis" ? (
-                <Database className="h-4 w-4 shrink-0" style={{ color: "#f43f5e" }} />
+                <DbEngineIcon dbType="redis" size={14} className="shrink-0" />
               ) : tab.type === "schema_diff" ? (
                 <GitCompareArrows className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               ) : tab.type === "er_diagram" ? (
                 <GitFork className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               ) : (
-                <Database className="h-4 w-4 shrink-0" style={{ color: "var(--text-muted)" }} />
+                <DbCatLogo size={15} withBackground={false} className="shrink-0" />
               )}
               <span className="whitespace-nowrap">{title}</span>
               <button
@@ -1321,13 +1466,22 @@ export function TabWorkspace() {
                   e.stopPropagation();
                   closeTab(tab.id);
                 }}
-                className="ml-1 flex h-5 w-5 cursor-pointer items-center justify-center rounded opacity-60 transition-opacity hover:opacity-100"
+                className="dbcat-icon-btn ml-1 flex h-5 w-5 cursor-pointer items-center justify-center rounded opacity-60 transition-opacity hover:opacity-100"
               >
                 <X className="h-3.5 w-3.5" />
               </button>
             </div>
           );
         })}
+        <button
+          type="button"
+          onClick={() => openQueryTab()}
+          title={t("tabs.newQueryTooltip", { shortcut: formatShortcut("Mod+T") })}
+          className="dbcat-icon-btn mx-1.5 flex h-7 w-7 shrink-0 cursor-pointer items-center justify-center rounded-md"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          <Plus className="h-4 w-4" />
+        </button>
       </div>
 
       {/* Tab content */}

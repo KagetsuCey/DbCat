@@ -16,12 +16,14 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Server,
   Table2,
   Trash2,
   Unplug,
+  X,
 } from "lucide-react";
 import { ActionDialog, ContextMenu, type ContextMenuItem } from "@/components/ContextMenu";
+import { DbCatLogo } from "@/components/DbCatLogo";
+import { DbEngineIcon, DbEnginePill } from "@/components/DbEngineIcon";
 import { useI18n } from "@/i18n";
 import { formatIpcError, redisFlushDb } from "@/lib/ipc";
 import { dbCacheKey, tableCacheKey, useWorkbenchStore } from "@/store/workbench";
@@ -34,21 +36,6 @@ type PendingDialog =
   | { kind: "truncate"; connId: string; db: string; schema?: string; table: string }
   | { kind: "drop_table"; connId: string; db: string; schema?: string; table: string }
   | { kind: "drop_view"; connId: string; db: string; schema?: string; table: string };
-
-function engineBadge(dbType: string): string {
-  switch (dbType) {
-    case "postgres":
-      return "PG";
-    case "sqlite":
-      return "SQLite";
-    case "redis":
-      return "Redis";
-    case "mariadb":
-      return "Maria";
-    default:
-      return "MySQL";
-  }
-}
 
 function buildSelectTopSql(dbType: string, table: string, schema?: string): string {
   if (dbType === "postgres") {
@@ -593,7 +580,7 @@ export function Sidebar() {
       >
         {/* Tables Folder */}
         <div
-          className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
+          className="dbcat-row-hover flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs"
           style={{ color: "var(--text-secondary)" }}
           onClick={() => toggleNode(tablesFolderKey)}
           onContextMenu={(e) => openDbContextMenu(e, connId, db, isPostgres, schema)}
@@ -626,7 +613,7 @@ export function Sidebar() {
                 return (
                   <li key={tbl.name}>
                     <div
-                      className="group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
+                      className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs"
                       onClick={() => {
                         void openTableTab(connId, db, tbl.name, schema);
                       }}
@@ -728,7 +715,7 @@ export function Sidebar() {
         {objs.views.length > 0 && (
           <>
             <div
-              className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
+              className="dbcat-row-hover flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs"
               style={{ color: "var(--text-secondary)" }}
               onClick={() => toggleNode(viewsFolderKey)}
             >
@@ -748,7 +735,7 @@ export function Sidebar() {
                 {objs.views.map((v) => (
                   <li
                     key={v.name}
-                    className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 font-mono text-xs hover:bg-white/5"
+                    className="dbcat-row-hover flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 font-mono text-xs"
                     onClick={() => {
                       void openTableTab(connId, db, v.name, schema);
                     }}
@@ -769,7 +756,7 @@ export function Sidebar() {
         {objs.routines.length > 0 && (
           <>
             <div
-              className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
+              className="dbcat-row-hover flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs"
               style={{ color: "var(--text-secondary)" }}
               onClick={() => toggleNode(routinesFolderKey)}
             >
@@ -806,7 +793,7 @@ export function Sidebar() {
   };
 
   const iconBtnClass =
-    "flex h-5 w-5 cursor-pointer items-center justify-center rounded opacity-70 hover:opacity-100";
+    "dbcat-icon-btn flex h-5 w-5 cursor-pointer items-center justify-center rounded opacity-75 hover:opacity-100";
 
   return (
     <aside
@@ -849,7 +836,7 @@ export function Sidebar() {
 
       <div className="p-2.5">
         <div
-          className="flex items-center gap-2 rounded border px-2.5 py-1.5"
+          className="flex items-center gap-2 rounded-md border px-2.5 py-1.5 transition-colors focus-within:border-[var(--accent)]"
           style={{
             backgroundColor: "var(--bg-canvas)",
             borderColor: "var(--border-subtle)",
@@ -864,16 +851,27 @@ export function Sidebar() {
             className="w-full bg-transparent text-[13px] outline-none select-text"
             style={{ color: "var(--text-primary)" }}
           />
+          {filter.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setFilter("")}
+              aria-label={t("sidebar.clearFilter")}
+              className="dbcat-icon-btn flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center rounded"
+              style={{ color: "var(--text-muted)" }}
+            >
+              <X className="h-3 w-3" />
+            </button>
+          )}
         </div>
       </div>
 
       <div className="flex-1 overflow-y-auto px-1.5 pb-3 text-[13px]">
         {filtered.length === 0 ? (
           <div
-            className="mx-1 mt-6 flex flex-col items-center rounded-md border border-dashed px-4 py-6 text-center"
+            className="mx-1 mt-6 flex flex-col items-center rounded-lg border border-dashed px-4 py-6 text-center"
             style={{ borderColor: "var(--border-strong)", color: "var(--text-muted)" }}
           >
-            <Server className="mb-2 h-7 w-7 opacity-60" />
+            <DbCatLogo size={40} className="mb-2.5 opacity-90" />
             <p className="text-[13px] font-medium" style={{ color: "var(--text-secondary)" }}>
               {t("sidebar.emptyTitle")}
             </p>
@@ -900,7 +898,10 @@ export function Sidebar() {
               return (
                 <li key={conn.id}>
                   <div
-                    className="group flex cursor-pointer items-center gap-1.5 rounded px-2 py-1.5 transition-colors hover:bg-white/5"
+                    className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded-r border-l-2 py-1.5 pr-2 pl-1.5"
+                    style={{
+                      borderLeftColor: conn.color_tag ?? "transparent",
+                    }}
                     onClick={() => {
                       void handleToggleConn(conn.id);
                     }}
@@ -913,24 +914,20 @@ export function Sidebar() {
                     ) : (
                       <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-70" />
                     )}
-                    <span
-                      className="h-2 w-2 shrink-0 rounded-full"
-                      style={{
-                        backgroundColor: isConnected
-                          ? "var(--success)"
-                          : (conn.color_tag ?? "var(--text-muted)"),
-                      }}
-                    />
-                    <span className="truncate font-medium">{conn.name}</span>
-                    <span
-                      className="rounded px-1 font-mono text-[9px] font-medium opacity-70"
-                      style={{
-                        backgroundColor: "var(--bg-elevated)",
-                        color: "var(--text-muted)",
-                      }}
-                    >
-                      {engineBadge(conn.db_type)}
+                    <span className="relative flex shrink-0 items-center justify-center">
+                      <DbEngineIcon dbType={conn.db_type} size={16} />
+                      {isConnected && (
+                        <span
+                          className="absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full ring-1"
+                          style={{
+                            backgroundColor: "var(--success)",
+                            boxShadow: "0 0 0 1px var(--bg-surface)",
+                          }}
+                        />
+                      )}
                     </span>
+                    <span className="truncate font-medium">{conn.name}</span>
+                    <DbEnginePill dbType={conn.db_type} compact />
                     {conn.read_only && (
                       <span
                         className="rounded px-1 text-[10px] font-medium"
@@ -1040,14 +1037,11 @@ export function Sidebar() {
                       {(redisDbsByConn[conn.id] ?? []).map((rdb) => (
                         <li key={rdb.index}>
                           <div
-                            className="group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 hover:bg-white/5"
+                            className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1"
                             onClick={() => openRedisTab(conn.id, rdb.index, "browser")}
                             onContextMenu={(e) => openRedisDbContextMenu(e, conn.id, rdb.index)}
                           >
-                            <Database
-                              className="h-3.5 w-3.5 shrink-0"
-                              style={{ color: "#f43f5e" }}
-                            />
+                            <DbEngineIcon dbType="redis" size={14} className="shrink-0" />
                             <span className="truncate font-mono text-xs">{rdb.name}</span>
                             {rdb.keys > 0 && (
                               <span
@@ -1082,7 +1076,7 @@ export function Sidebar() {
                         return (
                           <li key={db}>
                             <div
-                              className="group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 hover:bg-white/5"
+                              className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1"
                               onClick={() => {
                                 void handleToggleDb(conn.id, db, isPostgres);
                               }}
@@ -1154,7 +1148,7 @@ export function Sidebar() {
                                   return (
                                     <li key={sch}>
                                       <div
-                                        className="group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 hover:bg-white/5"
+                                        className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1"
                                         onClick={() => {
                                           void handleToggleSchema(conn.id, db, sch);
                                         }}
@@ -1242,7 +1236,7 @@ export function Sidebar() {
         role="separator"
         aria-orientation="vertical"
         onMouseDown={startResize}
-        className="absolute top-0 right-0 h-full w-1 cursor-col-resize transition-colors hover:bg-sky-400/50"
+        className="absolute top-0 right-0 h-full w-1 cursor-col-resize transition-colors hover:bg-[var(--accent)]/40"
       />
 
       {ctxMenu && (

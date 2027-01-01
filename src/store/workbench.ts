@@ -52,7 +52,32 @@ import {
 } from "@/lib/ipc";
 
 export type ThemeMode = "dark" | "light";
+export type AccentPreset = "sky" | "indigo" | "emerald" | "amber" | "rose";
 export type BottomPanelTab = "logs" | "history";
+
+export const ACCENT_PRESETS: { id: AccentPreset; darkHex: string; lightHex: string }[] = [
+  { id: "sky", darkHex: "#38bdf8", lightHex: "#0284c7" },
+  { id: "indigo", darkHex: "#818cf8", lightHex: "#4f46e5" },
+  { id: "emerald", darkHex: "#34d399", lightHex: "#059669" },
+  { id: "amber", darkHex: "#fbbf24", lightHex: "#d97706" },
+  { id: "rose", darkHex: "#fb7185", lightHex: "#e11d48" },
+];
+
+export interface ToastItem {
+  id: string;
+  level: "success" | "info" | "warn" | "error";
+  message: string;
+}
+
+const VALID_ACCENTS = new Set<string>(ACCENT_PRESETS.map((p) => p.id));
+const toastTimers = new Map<string, ReturnType<typeof setTimeout>>();
+
+function clearAllToastTimers() {
+  for (const timer of toastTimers.values()) {
+    clearTimeout(timer);
+  }
+  toastTimers.clear();
+}
 
 export interface WelcomeTab {
   id: string;
@@ -244,6 +269,12 @@ function applyThemeAttr(theme: ThemeMode) {
   }
 }
 
+function applyAccentAttr(accent: AccentPreset) {
+  if (typeof document !== "undefined") {
+    document.documentElement.setAttribute("data-accent", accent);
+  }
+}
+
 function applyLocaleAttr(locale: Locale) {
   if (typeof document !== "undefined") {
     document.documentElement.lang = locale;
@@ -335,7 +366,9 @@ interface PendingDestructiveState {
 
 interface WorkbenchState {
   theme: ThemeMode;
+  accent: AccentPreset;
   locale: Locale;
+  toasts: ToastItem[];
   sidebarWidth: number;
   sidebarCollapsed: boolean;
   bottomPanelHeight: number;
@@ -384,6 +417,9 @@ interface WorkbenchState {
   confirmPendingDestructive: () => Promise<void>;
   setTheme: (theme: ThemeMode) => Promise<void>;
   toggleTheme: () => Promise<void>;
+  setAccent: (accent: AccentPreset) => Promise<void>;
+  pushToast: (level: ToastItem["level"], message: string, durationMs?: number) => void;
+  dismissToast: (id: string) => void;
   setLocale: (locale: Locale) => Promise<void>;
   toggleLocale: () => Promise<void>;
   setSidebarWidth: (width: number) => void;
@@ -501,7 +537,9 @@ interface WorkbenchState {
 
 export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   theme: "dark",
+  accent: "sky",
   locale: initialLocale,
+  toasts: [],
   sidebarWidth: 290,
   sidebarCollapsed: false,
   bottomPanelHeight: 200,
@@ -559,12 +597,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       ]);
 
       const nextTheme: ThemeMode = settings.theme === "light" ? "light" : "dark";
+      const nextAccent: AccentPreset =
+        settings.accent && VALID_ACCENTS.has(settings.accent)
+          ? (settings.accent as AccentPreset)
+          : "sky";
       const nextLocale: Locale =
         settings.locale === "zh-CN" || settings.locale === "en-US"
           ? settings.locale
           : get().locale;
 
       applyThemeAttr(nextTheme);
+      applyAccentAttr(nextAccent);
       applyLocaleAttr(nextLocale);
 
       const [connections, history, snippets] = vaultStatus.is_locked
@@ -578,6 +621,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         queryHistory: history,
         snippets,
         theme: nextTheme,
+        accent: nextAccent,
         locale: nextLocale,
         hydrated: true,
         logs: [
@@ -627,7 +671,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   refreshVaultStatus: async () => {
     try {
       const [vaultStatus, runtimeInfo] = await Promise.all([getVaultStatus(), getRuntimeInfo()]);
-      set({ vaultStatus, runtimeInfo });
+      if (vaultStatus.is_locked) {
+        clearAllToastTimers();
+        set({ vaultStatus, runtimeInfo, toasts: [] });
+      } else {
+        set({ vaultStatus, runtimeInfo });
+      }
     } catch (err) {
       get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
     }
@@ -655,6 +704,50 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   toggleTheme: async () => {
     await get().setTheme(get().theme === "dark" ? "light" : "dark");
+  },
+
+  setAccent: async (accent) => {
+    applyAccentAttr(accent);
+    set({ accent });
+    try {
+      await setSetting("accent", accent);
+    } catch (err) {
+      get().addLogKey("warn", "logs.themePersistFailed", { error: formatIpcError(err) });
+    }
+  },
+
+  pushToast: (level, message, durationMs = 3200) => {
+    const id = `toast-${Date.now()}-${Math.random().toString(16).slice(2)}`;
+    set((state) => {
+      const next = [...state.toasts, { id, level, message }];
+      if (next.length > 4) {
+        const evicted = next.splice(0, next.length - 4);
+        for (const item of evicted) {
+          const t = toastTimers.get(item.id);
+          if (t) {
+            clearTimeout(t);
+            toastTimers.delete(item.id);
+          }
+        }
+      }
+      return { toasts: next };
+    });
+    if (durationMs > 0) {
+      const timer = setTimeout(() => {
+        toastTimers.delete(id);
+        set((state) => ({ toasts: state.toasts.filter((t) => t.id !== id) }));
+      }, durationMs);
+      toastTimers.set(id, timer);
+    }
+  },
+
+  dismissToast: (id) => {
+    const timer = toastTimers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      toastTimers.delete(id);
+    }
+    set((state) => ({ toasts: state.toasts.filter((t) => t.id !== id) }));
   },
 
   setLocale: async (locale) => {
@@ -797,6 +890,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         };
       });
       get().addLogKey("info", "logs.connectionDeleted", { name: conn?.name ?? id });
+      get().pushToast("info", translate(get().locale, "toast.connDeleted"));
     } catch (err) {
       get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
     }
@@ -817,6 +911,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         version: ping.server_version,
         ms: ping.latency_ms,
       });
+      get().pushToast(
+        "success",
+        translate(get().locale, "toast.connected", { name: conn?.name ?? id }),
+      );
       if (conn?.db_type === "redis") {
         await get().loadRedisDatabases(id);
       } else {
@@ -824,7 +922,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
       return true;
     } catch (err) {
-      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+      const errMsg = formatIpcError(err);
+      get().addLogKey("error", "logs.actionFailed", { error: errMsg });
+      get().pushToast(
+        "error",
+        translate(get().locale, "toast.connectFailed", { error: errMsg }),
+        4800,
+      );
       set({ bottomPanelOpen: true, bottomPanelTab: "logs" });
       return false;
     }
@@ -840,6 +944,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         return { connectedIds: nextConnected };
       });
       get().addLogKey("info", "logs.disconnected", { name: conn?.name ?? id });
+      get().pushToast(
+        "info",
+        translate(get().locale, "toast.disconnected", { name: conn?.name ?? id }),
+      );
     } catch (err) {
       get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
     }
@@ -1285,6 +1393,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         table: nextName,
         count: executed.length,
       });
+      get().pushToast("success", translate(get().locale, "toast.tableSaved"));
     } catch (err) {
       const msg = formatIpcError(err);
       set((state) => ({
@@ -1342,6 +1451,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
 
       get().addLogKey("info", "logs.maintenanceDone", { table });
+      get().pushToast("success", translate(get().locale, "toast.maintenanceDone"));
       return true;
     } catch (err) {
       get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });

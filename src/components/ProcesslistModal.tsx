@@ -138,13 +138,13 @@ export function ProcesslistModal() {
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+      className="dbcat-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) close();
       }}
     >
       <div
-        className="flex h-[82vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border shadow-2xl"
+        className="dbcat-modal flex h-[82vh] w-full max-w-6xl flex-col overflow-hidden rounded-xl border"
         style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
       >
         <div
