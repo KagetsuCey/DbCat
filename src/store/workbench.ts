@@ -208,6 +208,13 @@ export interface ErDiagramTab {
   schema?: string;
 }
 
+export interface MonitorTab {
+  id: string;
+  type: "monitor";
+  connectionId: string;
+  initialView?: "overview" | "locks" | "slow_queries";
+}
+
 export interface MockDataModalTarget {
   connectionId: string;
   database: string;
@@ -251,7 +258,8 @@ export type WorkbenchTab =
   | MongoTab
   | SchemaDiffTab
   | DataDiffTab
-  | ErDiagramTab;
+  | ErDiagramTab
+  | MonitorTab;
 
 export interface LogEntry {
   id: string;
@@ -646,6 +654,10 @@ interface WorkbenchState {
     table?: string;
   }) => void;
   openErDiagramTab: (connectionId: string, database: string, schema?: string) => void;
+  openMonitorTab: (
+    connectionId?: string,
+    initialView?: "overview" | "locks" | "slow_queries",
+  ) => void;
   openQueryTab: (opts?: {
     connectionId?: string;
     database?: string;
@@ -1562,6 +1574,42 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       connectionId,
       database,
       schema,
+    };
+    set((state) => ({
+      tabs: [...state.tabs, newTab],
+      activeTabId: id,
+    }));
+  },
+
+  openMonitorTab: (connectionId, initialView = "overview") => {
+    const targetConnId =
+      connectionId ??
+      Object.keys(get().connectedIds).find(
+        (cid) => get().connections.find((c) => c.id === cid)?.db_type !== "sqlite",
+      ) ??
+      get().connections.find((c) => c.db_type !== "sqlite")?.id ??
+      "";
+    const existing = get().tabs.find(
+      (t): t is MonitorTab =>
+        t.type === "monitor" && (!targetConnId || t.connectionId === targetConnId),
+    );
+    if (existing) {
+      set((state) => ({
+        activeTabId: existing.id,
+        tabs: state.tabs.map((t) =>
+          t.id === existing.id && t.type === "monitor"
+            ? { ...t, initialView }
+            : t,
+        ),
+      }));
+      return;
+    }
+    const id = `monitor-${targetConnId || Date.now()}`;
+    const newTab: MonitorTab = {
+      id,
+      type: "monitor",
+      connectionId: targetConnId,
+      initialView,
     };
     set((state) => ({
       tabs: [...state.tabs, newTab],

@@ -18,6 +18,7 @@ import {
   GitCompareArrows,
   GitFork,
   Hash,
+  HeartPulse,
   KeyRound,
   Layers,
   Loader2,
@@ -197,6 +198,7 @@ export function Sidebar() {
   const openImportModal = useWorkbenchStore((s) => s.openImportModal);
   const openNcxModal = useWorkbenchStore((s) => s.openNcxModal);
   const openProcesslistModal = useWorkbenchStore((s) => s.openProcesslistModal);
+  const openMonitorTab = useWorkbenchStore((s) => s.openMonitorTab);
   const openUsersModal = useWorkbenchStore((s) => s.openUsersModal);
   const openWorkspaceBundleModal = useWorkbenchStore((s) => s.openWorkspaceBundleModal);
   const openAiAssistantModal = useWorkbenchStore((s) => s.openAiAssistantModal);
@@ -488,6 +490,11 @@ export function Sidebar() {
               label: t("sidebar.actionProcesslist"),
               icon: <Activity className="h-3.5 w-3.5" />,
               onClick: () => openProcesslistModal(conn.id),
+            },
+            {
+              label: t("sidebar.actionServerMonitor"),
+              icon: <HeartPulse className="h-3.5 w-3.5" />,
+              onClick: () => openMonitorTab(conn.id, "overview"),
             },
           ]
         : []),

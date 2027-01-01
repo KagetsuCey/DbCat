@@ -11,6 +11,7 @@ import {
   FolderOpen,
   GitCompareArrows,
   GitFork,
+  HeartPulse,
   Languages,
   ListChecks,
   Lock,
@@ -60,6 +61,7 @@ export function CommandPalette() {
   const openSchemaDiffTab = useWorkbenchStore((s) => s.openSchemaDiffTab);
   const openDataDiffTab = useWorkbenchStore((s) => s.openDataDiffTab);
   const openErDiagramTab = useWorkbenchStore((s) => s.openErDiagramTab);
+  const openMonitorTab = useWorkbenchStore((s) => s.openMonitorTab);
   const openDbSearchModal = useWorkbenchStore((s) => s.openDbSearchModal);
   const openDataTransferModal = useWorkbenchStore((s) => s.openDataTransferModal);
   const openNcxModal = useWorkbenchStore((s) => s.openNcxModal);
@@ -183,6 +185,13 @@ export function CommandPalette() {
         label: t("palette.actionProcesslist"),
         icon: <Activity className="h-3.5 w-3.5" />,
         run: () => openProcesslistModal(),
+      },
+      {
+        id: "act-server-monitor",
+        category: t("palette.catActions"),
+        label: t("palette.actionServerMonitor"),
+        icon: <HeartPulse className="h-3.5 w-3.5" />,
+        run: () => openMonitorTab(),
       },
       {
         id: "act-schema-diff",

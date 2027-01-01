@@ -13,6 +13,7 @@ import {
   Gauge,
   GitCompareArrows,
   GitFork,
+  HeartPulse,
   Loader2,
   Lock,
   Pin,
@@ -71,6 +72,9 @@ const DataDiffTab = lazy(() =>
 );
 const ErDiagramTab = lazy(() =>
   import("@/components/ErDiagramTab").then((m) => ({ default: m.ErDiagramTab })),
+);
+const ServerMonitorTab = lazy(() =>
+  import("@/components/ServerMonitorTab").then((m) => ({ default: m.ServerMonitorTab })),
 );
 import {
   type ClickHouseTableStats,
@@ -1975,6 +1979,10 @@ export function TabWorkspace() {
     if (tab.type === "er_diagram") {
       return `${t("tabs.erDiagramTitle")}: ${tab.schema ? `${tab.database}.${tab.schema}` : tab.database}`;
     }
+    if (tab.type === "monitor") {
+      const cname = connections.find((c) => c.id === tab.connectionId)?.name ?? "";
+      return cname ? `${t("tabs.monitorTitle")}: ${cname}` : t("tabs.monitorTitle");
+    }
     if (tab.type === "designer") {
       return tab.mode === "create"
         ? t("designer.newTableTitle")
@@ -2005,7 +2013,8 @@ export function TabWorkspace() {
             tab.type === "designer" ||
             tab.type === "redis" ||
             tab.type === "mongo" ||
-            tab.type === "er_diagram"
+            tab.type === "er_diagram" ||
+            tab.type === "monitor"
               ? tab.connectionId
               : undefined;
           const tabColorTag = tabConnId
@@ -2054,6 +2063,8 @@ export function TabWorkspace() {
                 <Repeat2 className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               ) : tab.type === "er_diagram" ? (
                 <GitFork className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+              ) : tab.type === "monitor" ? (
+                <HeartPulse className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               ) : (
                 <DbCatLogo size={15} withBackground={false} className="shrink-0" />
               )}
@@ -2166,6 +2177,19 @@ export function TabWorkspace() {
             }
           >
             <ErDiagramTab key={activeTab.id} tab={activeTab} />
+          </Suspense>
+        ) : activeTab?.type === "monitor" ? (
+          <Suspense
+            fallback={
+              <div
+                className="flex h-full items-center justify-center gap-2 text-xs"
+                style={{ color: "var(--text-muted)" }}
+              >
+                <Loader2 className="h-4 w-4 animate-spin" />
+              </div>
+            }
+          >
+            <ServerMonitorTab key={activeTab.id} tab={activeTab} />
           </Suspense>
         ) : activeTab?.type === "designer" ? (
           <Suspense

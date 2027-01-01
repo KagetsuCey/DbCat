@@ -1909,6 +1909,55 @@ pub async fn kill_session(
     Ok(())
 }
 
+/// Reads Redis `SLOWLOG GET <limit>` entries as `(duration_us, timestamp_secs, command_summary)`.
+pub(crate) async fn get_slowlog(
+    handle: &RedisHandle,
+    limit: usize,
+) -> Result<Vec<(u64, u64, String)>, AppError> {
+    let lim = limit.clamp(1, 200).to_string();
+    let resp = ensure_ok(
+        handle
+            .exec(handle.default_db, &[b"SLOWLOG", b"GET", lim.as_bytes()], true)
+            .await?,
+        "SLOWLOG GET",
+    )?;
+    let RespValue::Array(Some(items)) = resp else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for entry in items {
+        let RespValue::Array(Some(fields)) = entry else {
+            continue;
+        };
+        let ts = fields
+            .get(1)
+            .and_then(|v| match v {
+                RespValue::Integer(n) if *n >= 0 => Some(*n as u64),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let duration_us = fields
+            .get(2)
+            .and_then(|v| match v {
+                RespValue::Integer(n) if *n >= 0 => Some(*n as u64),
+                _ => None,
+            })
+            .unwrap_or(0);
+        let cmd = match fields.get(3) {
+            Some(RespValue::Array(Some(parts))) => parts
+                .iter()
+                .filter_map(|p| p.as_string_lossy())
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => String::new(),
+        };
+        if !cmd.is_empty() {
+            out.push((duration_us, ts, cmd));
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

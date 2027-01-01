@@ -163,9 +163,9 @@
 - [x] **MSSQL & ClickHouse Parity**: Complete visual Table Designer (`CREATE`/`ALTER` DDL generation, strict validation, engine-specific presets & `TableDesigner` UI) and Schema Diff parity (tables & views) for SQL Server and ClickHouse.
 - [x] **Security & Vault Controls**: SSH `known_hosts` management UI in `SecurityModal` (`list/remove/clear_ssh_known_hosts`) and manual Vault Lock (`lock_vault` disconnecting active connections and zeroizing DEK) surfaced in `SecurityModal`, `TopBar`, `StatusBar`, and `CommandPalette`.
 
-### Milestone P7C — Real-Time Server Diagnostics (Planned)
-- [ ] **Live Server Monitor**: Lightweight zero-dependency SVG real-time dashboards (QPS, connections, memory, replication/cache hit ratio) for MySQL/MariaDB, PostgreSQL, Redis, ClickHouse, MSSQL, and MongoDB.
-- [ ] **Slow Query & Lock Analyzers**: Dedicated lock-wait tree / blocking session viewer and slow-query digest inspector.
+### Milestone P7C — Real-Time Server Diagnostics (Completed)
+- [x] **Live Server Monitor**: Lightweight zero-dependency SVG real-time dashboards (`driver/monitor.rs` + lazy `ServerMonitorTab`: QPS/Ops/s, active/total/max connections, memory, cache hit ratio, network KB/s, uptime) for MySQL/MariaDB, PostgreSQL, Redis, ClickHouse, MSSQL, and MongoDB.
+- [x] **Slow Query & Lock Analyzers**: Dedicated lock-wait / blocking session viewer (with 2-click read-only-guarded **Kill Blocker**) and slow-query digest inspector (with filter, **Open in Query**, and **AI Optimize**).
 
 ### Milestone P7D — Task Automation 2.0 (Planned)
 - [ ] **Scheduled Pipelines**: Local cron/interval task scheduling, multi-step chained job pipelines, failure notifications, and log retention policies building on `task_profiles`.

@@ -2580,3 +2580,69 @@ export async function clearSshKnownHosts(): Promise<number> {
   requireTauri();
   return invoke<number>("clear_ssh_known_hosts");
 }
+
+export interface MetricKv {
+  label: string;
+  value: string;
+}
+
+export interface ServerMetricsSnapshot {
+  timestamp_ms: number;
+  engine: string;
+  uptime_secs?: number | null;
+  connections_active: number;
+  connections_total: number;
+  connections_max?: number | null;
+  queries_total?: number | null;
+  instant_ops_per_sec?: number | null;
+  memory_used_bytes?: number | null;
+  cache_hit_ratio?: number | null;
+  bytes_in_total?: number | null;
+  bytes_out_total?: number | null;
+  extra_kpis: MetricKv[];
+}
+
+export interface LockWaitInfo {
+  waiting_pid: string;
+  waiting_user: string;
+  waiting_query: string;
+  blocking_pid: string;
+  blocking_user: string;
+  blocking_query: string;
+  wait_duration_ms: number;
+  lock_type: string;
+  object_name?: string | null;
+}
+
+export interface SlowQueryEntry {
+  digest: string;
+  database?: string | null;
+  calls: number;
+  total_time_ms: number;
+  avg_time_ms: number;
+  max_time_ms?: number | null;
+  rows_examined?: number | null;
+}
+
+export interface ServerDiagnosticsReport {
+  locks: LockWaitInfo[];
+  slow_queries: SlowQueryEntry[];
+  locks_note?: string | null;
+  slow_queries_note?: string | null;
+}
+
+export async function getServerMetrics(connectionId: string): Promise<ServerMetricsSnapshot> {
+  requireTauri();
+  return invoke<ServerMetricsSnapshot>("get_server_metrics", { connectionId });
+}
+
+export async function getServerDiagnostics(
+  connectionId: string,
+  limit?: number,
+): Promise<ServerDiagnosticsReport> {
+  requireTauri();
+  return invoke<ServerDiagnosticsReport>("get_server_diagnostics", {
+    connectionId,
+    limit: limit ?? 50,
+  });
+}

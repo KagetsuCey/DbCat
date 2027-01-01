@@ -91,6 +91,12 @@ export type PersistedTab =
       connectionId: string;
       database: string;
       schema?: string;
+    }
+  | {
+      id: string;
+      type: "monitor";
+      connectionId: string;
+      initialView?: "overview" | "locks" | "slow_queries";
     };
 
 export interface PersistedWorkspaceSession {
@@ -192,6 +198,13 @@ export function buildPersistedSession(input: SessionSnapshotInput): PersistedWor
         connectionId: tab.connectionId,
         database: tab.database,
         schema: tab.schema,
+      });
+    } else if (tab.type === "monitor") {
+      tabs.push({
+        id: tab.id,
+        type: "monitor",
+        connectionId: tab.connectionId,
+        initialView: tab.initialView,
       });
     }
     // Transient `designer` tabs are intentionally skipped to prevent stale DDL drafts.
@@ -464,6 +477,23 @@ export function sanitizeSession(
         connectionId: item.connectionId,
         database: item.database,
         schema: typeof item.schema === "string" ? item.schema : undefined,
+      });
+    } else if (item.type === "monitor") {
+      if (
+        typeof item.connectionId !== "string" ||
+        !validConnectionIds.has(item.connectionId)
+      ) {
+        continue;
+      }
+      seenIds.add(item.id);
+      restoredTabs.push({
+        id: item.id,
+        type: "monitor",
+        connectionId: item.connectionId,
+        initialView:
+          item.initialView === "locks" || item.initialView === "slow_queries"
+            ? item.initialView
+            : "overview",
       });
     }
   }

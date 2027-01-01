@@ -7,6 +7,7 @@ pub mod er_diagram;
 pub mod manager;
 pub mod mock_data;
 pub mod mongo;
+pub mod monitor;
 pub mod mssql;
 pub mod mutate;
 pub mod mysql;

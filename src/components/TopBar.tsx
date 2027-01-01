@@ -9,6 +9,7 @@ import {
   FolderOpen,
   GitCompareArrows,
   GitFork,
+  HeartPulse,
   Repeat2,
   Languages,
   ListChecks,
@@ -76,6 +77,7 @@ export function TopBar() {
   const openSchemaDiffTab = useWorkbenchStore((s) => s.openSchemaDiffTab);
   const openDataDiffTab = useWorkbenchStore((s) => s.openDataDiffTab);
   const openErDiagramTab = useWorkbenchStore((s) => s.openErDiagramTab);
+  const openMonitorTab = useWorkbenchStore((s) => s.openMonitorTab);
   const openDbSearchModal = useWorkbenchStore((s) => s.openDbSearchModal);
   const openDataTransferModal = useWorkbenchStore((s) => s.openDataTransferModal);
   const connectedIds = useWorkbenchStore((s) => s.connectedIds);
@@ -316,6 +318,17 @@ export function TopBar() {
           style={{ color: "var(--text-secondary)" }}
         >
           <Activity className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          disabled={!connections.some((c) => c.db_type !== "sqlite")}
+          onClick={() => openMonitorTab()}
+          title={t("topBar.serverMonitor")}
+          className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md disabled:cursor-default disabled:opacity-40"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          <HeartPulse className="h-4 w-4" />
         </button>
 
         <Divider />

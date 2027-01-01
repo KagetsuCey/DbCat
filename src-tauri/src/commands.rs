@@ -3899,3 +3899,22 @@ pub async fn transfer_data_direct(
     }
     res
 }
+
+#[tauri::command]
+pub async fn get_server_metrics(
+    state: State<'_, AppState>,
+    connection_id: String,
+) -> Result<crate::driver::monitor::ServerMetricsSnapshot, AppError> {
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    crate::driver::monitor::collect_server_metrics(&active).await
+}
+
+#[tauri::command]
+pub async fn get_server_diagnostics(
+    state: State<'_, AppState>,
+    connection_id: String,
+    limit: Option<usize>,
+) -> Result<crate::driver::monitor::ServerDiagnosticsReport, AppError> {
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    crate::driver::monitor::collect_server_diagnostics(&active, limit).await
+}

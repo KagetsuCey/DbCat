@@ -218,6 +218,8 @@ pub fn run() {
             commands::write_sql_file,
             commands::search_database_objects,
             commands::transfer_data_direct,
+            commands::get_server_metrics,
+            commands::get_server_diagnostics,
         ])
         .setup(move |app| {
             // Programmatically create the main window so WebView2 user data is strictly

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, Loader2, RefreshCw, Search, X } from "lucide-react";
+import { Activity, HeartPulse, Loader2, RefreshCw, Search, X } from "lucide-react";
 import { useI18n } from "@/i18n";
 import {
   type ProcessInfo,
@@ -13,6 +13,7 @@ export function ProcesslistModal() {
   const { t } = useI18n();
   const initialConnId = useWorkbenchStore((s) => s.processlistConnId);
   const close = useWorkbenchStore((s) => s.closeProcesslistModal);
+  const openMonitorTab = useWorkbenchStore((s) => s.openMonitorTab);
   const connections = useWorkbenchStore((s) => s.connections);
 
   const [connId, setConnId] = useState("");
@@ -158,13 +159,29 @@ export function ProcesslistModal() {
               ({filtered.length})
             </span>
           </div>
-          <button
-            type="button"
-            onClick={close}
-            className="flex h-7 w-7 cursor-pointer items-center justify-center rounded opacity-70 hover:opacity-100"
-          >
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex items-center gap-2">
+            {connId && (
+              <button
+                type="button"
+                onClick={() => {
+                  openMonitorTab(connId, "overview");
+                  close();
+                }}
+                className="dbcat-icon-btn flex cursor-pointer items-center gap-1 rounded border px-2 py-1 text-[11px]"
+                style={{ borderColor: "var(--border-subtle)", color: "var(--accent)" }}
+              >
+                <HeartPulse className="h-3.5 w-3.5" />
+                {t("topBar.serverMonitor")}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={close}
+              className="flex h-7 w-7 cursor-pointer items-center justify-center rounded opacity-70 hover:opacity-100"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         {/* Toolbar */}
