@@ -30,6 +30,9 @@ const CommandPalette = lazy(() =>
 const ProcesslistModal = lazy(() =>
   import("@/components/ProcesslistModal").then((m) => ({ default: m.ProcesslistModal })),
 );
+const MockDataModal = lazy(() =>
+  import("@/components/MockDataModal").then((m) => ({ default: m.MockDataModal })),
+);
 
 export function App() {
   const hydrate = useWorkbenchStore((s) => s.hydrate);
@@ -97,6 +100,7 @@ export function App() {
         <SnippetsModal />
         <CommandPalette />
         <ProcesslistModal />
+        <MockDataModal />
       </Suspense>
       <GlobalContextMenu />
     </div>

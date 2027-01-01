@@ -1967,3 +1967,127 @@ pub async fn apply_schema_diff(
     )
     .await
 }
+
+// ---------- Milestone 4D: ER Diagram & Mock Data Generator ----------
+
+#[tauri::command]
+pub async fn get_er_diagram(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    schema: Option<String>,
+) -> Result<crate::driver::er_diagram::ErDiagramResponse, AppError> {
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    crate::driver::er_diagram::load_er_diagram(&active, &database, schema.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn save_er_export_file(
+    state: State<'_, AppState>,
+    file_path: String,
+    format: String,
+    content_base64: String,
+) -> Result<usize, AppError> {
+    ensure_unlocked(&state)?;
+    tokio::task::spawn_blocking(move || {
+        crate::driver::er_diagram::save_er_export_file(
+            std::path::Path::new(file_path.trim()),
+            &format,
+            &content_base64,
+        )
+    })
+    .await
+    .map_err(|e| AppError::Storage(format!("ER export task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn infer_mock_rules(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    table: String,
+    schema: Option<String>,
+) -> Result<Vec<crate::driver::mock_data::MockColumnConfig>, AppError> {
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    let draft = crate::driver::mock_data::load_table_design_for_mock(
+        &active,
+        &database,
+        schema.as_deref(),
+        &table,
+    )
+    .await?;
+    Ok(crate::driver::mock_data::infer_mock_configs(&draft))
+}
+
+#[tauri::command]
+pub async fn preview_mock_data(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    table: String,
+    schema: Option<String>,
+    input: crate::driver::mock_data::MockGenerateInput,
+) -> Result<crate::driver::mock_data::MockPreviewResponse, AppError> {
+    let _ = table;
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    let fk_samples = crate::driver::mock_data::sample_fk_values(
+        &active,
+        &database,
+        schema.as_deref(),
+        &input.columns,
+    )
+    .await
+    .unwrap_or_default();
+    Ok(crate::driver::mock_data::preview_mock_rows(
+        &input.columns,
+        input.row_count as usize,
+        input.seed,
+        &fk_samples,
+    ))
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn generate_mock_data(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    table: String,
+    schema: Option<String>,
+    input: crate::driver::mock_data::MockGenerateInput,
+    task_id: String,
+) -> Result<crate::driver::mock_data::MockGenerateResult, AppError> {
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    let flag = state.transfers.register(task_id.clone()).await;
+    let app_cb = app.clone();
+    let res = crate::driver::mock_data::generate_mock_data(
+        &active,
+        &database,
+        schema.as_deref(),
+        &table,
+        &input,
+        &task_id,
+        &flag,
+        move |p| emit_progress(&app_cb, p),
+    )
+    .await;
+    state.transfers.unregister(&task_id).await;
+    if let Err(ref err) = res {
+        emit_progress(
+            &app,
+            TransferProgress {
+                task_id,
+                direction: "import".into(),
+                processed_rows: 0,
+                total_rows: Some(input.row_count as u64),
+                bytes_processed: 0,
+                current_item: Some(table),
+                done: true,
+                cancelled: false,
+                error: Some(err.to_string()),
+            },
+        );
+    }
+    res
+}

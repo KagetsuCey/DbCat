@@ -68,10 +68,15 @@
 - [x] Table and view comparison with `include_drops`, `include_views`, `ignore_comments`, and `ignore_table_options` toggles.
 - [x] Lazy-loaded `SchemaDiffTab` UI with Source/Target selectors, Swap, diff filter/selection, combined Migration SQL preview, Copy SQL, Open in Query Tab, and Apply to Target with read-only & destructive confirmation guards.
 
+### Milestone 4D — ER Diagram Viewer & Mock Data Generator (Completed)
+- [x] Zero-extra-dependency pure-Rust ER diagram metadata builder (`er_diagram.rs`) with PK/FK/unique detection, `1:1`/`1:N` cardinality inference, bounded concurrent schema loading, and validated SVG/PNG export writer.
+- [x] Lazy-loaded pure SVG interactive `ErDiagramTab` (topological layered auto-layout, draggable cards, pan/zoom/fit, table filter panel, relation highlight, double-click open table, standalone SVG & 2x Canvas PNG export).
+- [x] Zero-extra-dependency mock data generator (`mock_data.rs`) with `SplitMix64` PRNG, auto rule inference (`skip`/`sequence`/`uuid`/`int_range`/`float_range`/`bool`/`name`/`email`/`phone`/`word`/`sentence`/`text_template`/`date_range`/`date_time_range`/`enum_values`/`foreign_key_sample`/`static`), `varchar(N)` length clamping, FK sampling, `NULL` ratio, read-only guard, and batched parameterized streaming inserts reusing `TransferManager` progress & cancellation.
+- [x] Lazy-loaded `MockDataModal` wired from table toolbar & Sidebar context menu, with editable column rules, 5-row live preview, progress bar, cancel button, and auto table refresh.
+
 ### Upcoming Milestones
 - ClickHouse, MongoDB, SQL Server.
-- Reverse-engineered ER diagram viewer/exporter (PNG/SVG).
-- Data sync and mock data generator.
+- Data sync between heterogeneous tables/databases.
 
 ## Phase 5 — AI-Native Capabilities
 - Schema-aware Text-to-SQL generation.

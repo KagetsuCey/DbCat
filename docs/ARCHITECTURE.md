@@ -6,7 +6,7 @@ DbCat is a lightweight, cross-platform, **portable-first** desktop database tool
 
 - **Desktop Runtime**: Tauri v2 with strict local CSP (`src-tauri/tauri.conf.json`).
 - **Backend Language**: Rust (edition 2021), `tokio` async runtime, bundled SQLite via `rusqlite`.
-- **Database Drivers (Phase 1–4A)**:
+- **Database Drivers (Phase 1–4D)**:
   - **MySQL / MariaDB**: `mysql_async 0.37` with `default-rustls-ring` + `client_ed25519` (pure Rust TLS — zero OpenSSL dependency).
   - **PostgreSQL**: `tokio-postgres 0.7` (`with-chrono-0_4`, `with-serde_json-1`, `with-uuid-1`) + `tokio-postgres-rustls 0.14` (`ring`, SNI override over tunnels), per-database cached `Arc<Client>` + dedicated sessions for transactions/queries/EXPLAIN.
   - **SQLite**: Already-bundled `rusqlite 0.44` executed off-thread via `tokio::task::spawn_blocking`, enforcing `SQLITE_OPEN_READ_ONLY` when read-only.
@@ -14,7 +14,7 @@ DbCat is a lightweight, cross-platform, **portable-first** desktop database tool
   - **Tunneling & Proxy**: Pure-Rust `russh 0.67` SSH tunneling and HTTP/HTTPS/SOCKS5 proxy chaining (`tokio-rustls` + `ring`), shared across MySQL/MariaDB, PostgreSQL, and Redis.
 - **Frontend**: React 19, TypeScript 7, Vite 8 (dev port `34210`), Tailwind CSS v4, Zustand, `lucide-react`.
 - **Editor, Grid & Lazy Chunking**:
-  - **CodeMirror 6** (`@codemirror/lang-sql`), **TableDesigner**, **`sql-formatter`**, **Export/Import/NCX modals**, **SnippetsModal**, **CommandPalette**, **ExplainPanel**, and **ProcesslistModal** are lazy-loaded via dynamic imports / `React.lazy` so initial startup stays fast and lean.
+  - **CodeMirror 6** (`@codemirror/lang-sql`), **TableDesigner**, **`sql-formatter`**, **Export/Import/NCX modals**, **SnippetsModal**, **CommandPalette**, **ExplainPanel**, **ProcesslistModal**, **RedisBrowserTab**, **SchemaDiffTab**, **ErDiagramTab**, and **MockDataModal** are lazy-loaded via dynamic imports / `React.lazy` so initial startup stays fast and lean.
   - **TanStack Virtual** (`@tanstack/react-virtual`) for constant-DOM virtualized data grids with sorting, inline editing, column resizing, cell inspection, right-click row/cell actions, and TSV/CSV/JSON copy.
 - **Custom Context Menus**: `GlobalContextMenu` replaces default browser/WebView2 right-click menus app-wide (including the unlock screen), providing focus-preserving Cut/Copy/Paste/Select All for editable controls (with Cut/Copy strictly disabled on `<input type="password">`) and delegating domain actions to `Sidebar` and `DataGrid`.
 - **CI & Localization**: Node 24-native GitHub Actions (`actions/checkout@v7`, `pnpm/action-setup@v6`, `actions/setup-node@v7`) across Windows/macOS/Linux; zero-dependency, type-safe bilingual i18n (`zh-CN` / `en-US`) persisted in `data/dbcat.db`.
@@ -79,6 +79,8 @@ Prior to the first formal release, `LocalStorage::migrate()` cleanly drops and r
 - **`sqlite.rs`**: Local SQLite driver using bundled `rusqlite` via `spawn_blocking` (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` in read-only mode, `PRAGMA database_list` / `table_info` / `index_list` / `foreign_key_list`, tables/views/triggers/DDL, filtered/sorted pagination, transactional inline editing, Table Designer with direct `ALTER TABLE` and transactional table-rebuild fallback, maintenance, `execute_statements`, `EXPLAIN QUERY PLAN` with scan/temp B-tree warnings).
 - **`redis.rs`**: Pure-Rust async RESP2 Redis/Valkey driver (plain/TLS with SNI override, ACL & legacy `AUTH`, pipelined `SCAN`/`TYPE`/`TTL`, command/pipeline timeouts with stream reset on timeout/error, `SELECT` DB state sync, `string`/`hash`/`list`/`set`/`zset`/`stream` CRUD + TTL/Rename/FlushDB, interactive console tokenizer with read-only allowlist, streaming/pub-sub rejection & destructive confirmation, `INFO` metrics, and `CLIENT LIST`/`CLIENT KILL ID`).
 - **`schema_diff.rs`**: Multi-engine schema diff & migration SQL generator (MySQL/MariaDB, PostgreSQL including FK diffs, SQLite) with pure `diff_table_designs` / `diff_views`, bounded concurrent schema loading, `ignore_comments` / `ignore_table_options` / `include_drops` / `include_views`, read-only guard, and destructive statement confirmation before executing migration SQL on target.
+- **`er_diagram.rs`**: Pure-Rust ER diagram metadata builder (`build_er_diagram` inferring `1:1`/`1:N` cardinality and PK/FK/UQ flags), bounded concurrent table loading across MySQL/MariaDB/PostgreSQL/SQLite, and validated base64 SVG/PNG export writer (32 MB cap, extension check).
+- **`mock_data.rs`**: Zero-extra-crate mock data generator using deterministic `SplitMix64` PRNG, automatic column rule inference (`ENUM`, FK sampling, `varchar(N)` length clamping, name/email/phone/date/number/template heuristics), 5-row preview, read-only guard, and batched parameterized streaming inserts across MySQL/MariaDB, PostgreSQL (`CAST($n::text AS <type>)`), and SQLite reusing `TransferManager` progress & cancellation.
 - **`mutate.rs`**: Parameterized transactional batch editor for MySQL/MariaDB (`INSERT` / `UPDATE` / `DELETE` with atomic commit/rollback) and human-readable SQL preview.
 - **`ddl.rs`**: Strict-validated MySQL/MariaDB `CREATE TABLE` and diff-based `ALTER TABLE` generator (safe `engine`/`charset`/`collation` identifiers, balanced/comment-free/backtick-free `column_type` with escape-aware quote tracking, safe allowlisted `DEFAULT` keywords and finite numeric literals, foreign-key drop-before-alter ordering).
 - **`manager.rs`**: Multi-engine `ConnectionManager` storing `ActiveConnection` (`DriverBackend::Mysql | Postgres | Sqlite | Redis`) with `connect_timeout_secs` enforcement and unified `CancelHandle` (`Mysql` `KILL QUERY <thread_id>` + `Postgres` `CancelToken::cancel_query`).
@@ -109,12 +111,15 @@ UI shortcuts use a `Mod` abstraction mapped to `⌘` on macOS and `Ctrl` on Wind
 Env-driven `#[ignore]` integration tests verify plain/TLS ping, metadata, DDL, filtered/sorted pagination, precision-safe decoding, read-only guard, query cancellation, transactional mutations & rollback, Table Designer create/alter, import/export, and table maintenance against live servers, always dropping temporary databases/schemas afterward:
 
 - MySQL / MariaDB (`driver::mysql::tests::live_e2e_suite`): `DBCAT_TEST_HOST`, `DBCAT_TEST_PORT`, `DBCAT_TEST_TYPE` (`mysql` or `mariadb`), `DBCAT_TEST_USER`, `DBCAT_TEST_PASS`.
-- PostgreSQL (`driver::postgres::tests::live_pg_e2e_suite`): `DBCAT_PG_HOST`, `DBCAT_PG_PORT`, `DBCAT_PG_USER`, `DBCAT_PG_PASS`.
+- PostgreSQL (`driver::postgres::tests::live_pg_e2e_suite`, `driver::schema_diff::tests::live_pg_schema_diff_e2e`, `driver::mock_data::tests::live_pg_mock_and_er_e2e`): `DBCAT_PG_HOST`, `DBCAT_PG_PORT`, `DBCAT_PG_USER`, `DBCAT_PG_PASS` (optional `DBCAT_PG_DB`).
 - Redis (`driver::redis::tests::live_redis_e2e_suite`): `DBCAT_REDIS_HOST`, `DBCAT_REDIS_PORT`, `DBCAT_REDIS_PASS` (optional `DBCAT_REDIS_USER`).
 
-Pass target credentials strictly via per-command environment variables (never store them in the repo):
+Pass target credentials strictly via per-command environment variables (or a gitignored local `.env.test.local` loaded into the process environment — never commit credentials into the repo):
 
 ```powershell
-cargo test --manifest-path src-tauri/Cargo.toml live_e2e_suite -- --ignored --nocapture
-cargo test --manifest-path src-tauri/Cargo.toml live_pg_e2e_suite -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --lib live_e2e_suite -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --lib live_pg_e2e_suite -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --lib live_redis_e2e_suite -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --lib live_pg_schema_diff_e2e -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml --lib live_pg_mock_and_er_e2e -- --ignored --nocapture
 ```

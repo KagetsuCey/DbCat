@@ -190,7 +190,7 @@ export function SchemaDiffTab({ tab }: { tab: SchemaDiffTabState }) {
     };
   };
 
-  const runCompare = async () => {
+  const runCompare = async (preserveNotice = false) => {
     const eps = buildEndpoints();
     if (!eps) {
       setError(t("diff.selectBothHint"));
@@ -198,7 +198,9 @@ export function SchemaDiffTab({ tab }: { tab: SchemaDiffTabState }) {
     }
     setComparing(true);
     setError(null);
-    setApplyNotice(null);
+    if (!preserveNotice) {
+      setApplyNotice(null);
+    }
     try {
       await ensureLoaded(srcConnId, srcDb, srcConn?.db_type === "postgres");
       await ensureLoaded(tgtConnId, tgtDb, tgtConn?.db_type === "postgres");
@@ -286,7 +288,7 @@ export function SchemaDiffTab({ tab }: { tab: SchemaDiffTabState }) {
         eps.target.database,
         eps.target.schema ?? undefined,
       );
-      await runCompare();
+      await runCompare(true);
     } catch (err) {
       const msg = formatIpcError(err);
       if (msg.startsWith("DESTRUCTIVE_SCHEMA_DIFF:")) {

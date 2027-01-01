@@ -139,6 +139,11 @@ pub fn run() {
             commands::redis_get_server_info,
             commands::compare_schemas,
             commands::apply_schema_diff,
+            commands::get_er_diagram,
+            commands::save_er_export_file,
+            commands::infer_mock_rules,
+            commands::preview_mock_data,
+            commands::generate_mock_data,
         ])
         .setup(move |app| {
             // Programmatically create the main window so WebView2 user data is strictly

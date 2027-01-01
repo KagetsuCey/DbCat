@@ -9,6 +9,7 @@ import {
   FolderOpen,
   Gauge,
   GitCompareArrows,
+  GitFork,
   Loader2,
   Lock,
   Play,
@@ -40,6 +41,9 @@ const RedisBrowserTab = lazy(() =>
 );
 const SchemaDiffTab = lazy(() =>
   import("@/components/SchemaDiffTab").then((m) => ({ default: m.SchemaDiffTab })),
+);
+const ErDiagramTab = lazy(() =>
+  import("@/components/ErDiagramTab").then((m) => ({ default: m.ErDiagramTab })),
 );
 import {
   type FilterOp,
@@ -755,6 +759,7 @@ function TableTabView({ tab }: { tab: TableTab }) {
   const openDesignTableTab = useWorkbenchStore((s) => s.openDesignTableTab);
   const openExportModal = useWorkbenchStore((s) => s.openExportModal);
   const openImportModal = useWorkbenchStore((s) => s.openImportModal);
+  const openMockDataModal = useWorkbenchStore((s) => s.openMockDataModal);
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
   const addLogKey = useWorkbenchStore((s) => s.addLogKey);
 
@@ -879,6 +884,26 @@ function TableTabView({ tab }: { tab: TableTab }) {
           >
             <Upload className="h-3.5 w-3.5" />
             {t("table.importBtn")}
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              openMockDataModal({
+                connectionId: tab.connectionId,
+                database: tab.database,
+                schema: tab.schema,
+                table: tab.table,
+              })
+            }
+            className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
+            style={{
+              borderColor: "var(--border-subtle)",
+              backgroundColor: "var(--bg-elevated)",
+            }}
+          >
+            <Sparkles className="h-3.5 w-3.5" />
+            {t("table.mockData")}
           </button>
 
           <button
@@ -1171,6 +1196,9 @@ export function TabWorkspace() {
     if (tab.type === "table") return tab.table;
     if (tab.type === "redis") return `db${tab.dbIndex}`;
     if (tab.type === "schema_diff") return t("tabs.schemaDiffTitle");
+    if (tab.type === "er_diagram") {
+      return `${t("tabs.erDiagramTitle")}: ${tab.schema ? `${tab.database}.${tab.schema}` : tab.database}`;
+    }
     if (tab.type === "designer") {
       return tab.mode === "create"
         ? t("designer.newTableTitle")
@@ -1217,6 +1245,8 @@ export function TabWorkspace() {
                 <Database className="h-4 w-4 shrink-0" style={{ color: "#f43f5e" }} />
               ) : tab.type === "schema_diff" ? (
                 <GitCompareArrows className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
+              ) : tab.type === "er_diagram" ? (
+                <GitFork className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
               ) : (
                 <Database className="h-4 w-4 shrink-0" style={{ color: "var(--text-muted)" }} />
               )}
@@ -1270,6 +1300,19 @@ export function TabWorkspace() {
             }
           >
             <SchemaDiffTab key={activeTab.id} tab={activeTab} />
+          </Suspense>
+        ) : activeTab?.type === "er_diagram" ? (
+          <Suspense
+            fallback={
+              <div
+                className="flex h-full items-center justify-center gap-2 text-xs"
+                style={{ color: "var(--text-muted)" }}
+              >
+                <Loader2 className="h-4 w-4 animate-spin" />
+              </div>
+            }
+          >
+            <ErDiagramTab key={activeTab.id} tab={activeTab} />
           </Suspense>
         ) : activeTab?.type === "designer" ? (
           <Suspense

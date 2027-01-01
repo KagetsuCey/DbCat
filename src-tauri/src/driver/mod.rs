@@ -1,5 +1,7 @@
 pub mod ddl;
+pub mod er_diagram;
 pub mod manager;
+pub mod mock_data;
 pub mod mutate;
 pub mod mysql;
 pub mod postgres;

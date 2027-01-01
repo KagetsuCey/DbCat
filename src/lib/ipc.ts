@@ -1368,3 +1368,163 @@ export async function applySchemaDiff(
     confirmDestructive,
   });
 }
+
+// ---------- Milestone 4D: ER Diagram & Mock Data Generator ----------
+
+export interface ErColumn {
+  name: string;
+  column_type: string;
+  nullable: boolean;
+  primary_key: boolean;
+  foreign_key: boolean;
+  unique: boolean;
+}
+
+export interface ErTableNode {
+  name: string;
+  comment: string;
+  columns: ErColumn[];
+}
+
+export interface ErRelation {
+  id: string;
+  name: string;
+  source_table: string;
+  source_columns: string[];
+  target_table: string;
+  target_columns: string[];
+  cardinality: string;
+  on_delete: string;
+  on_update: string;
+}
+
+export interface ErDiagramResponse {
+  engine: string;
+  database: string;
+  schema: string | null;
+  tables: ErTableNode[];
+  relations: ErRelation[];
+  duration_ms: number;
+}
+
+export type MockRuleKind =
+  | { kind: "skip" }
+  | { kind: "sequence"; start: number; step: number }
+  | { kind: "uuid" }
+  | { kind: "int_range"; min: number; max: number }
+  | { kind: "float_range"; min: number; max: number; decimals: number }
+  | { kind: "bool" }
+  | { kind: "name" }
+  | { kind: "email" }
+  | { kind: "phone" }
+  | { kind: "word" }
+  | { kind: "sentence" }
+  | { kind: "text_template"; template: string }
+  | { kind: "date_range"; start: string; end: string }
+  | { kind: "date_time_range"; start: string; end: string }
+  | { kind: "enum_values"; values: string[] }
+  | { kind: "foreign_key_sample"; ref_table: string; ref_column: string }
+  | { kind: "static"; value: string };
+
+export interface MockColumnConfig {
+  column: string;
+  column_type: string;
+  nullable: boolean;
+  rule: MockRuleKind;
+  null_ratio: number;
+}
+
+export interface MockGenerateInput {
+  columns: MockColumnConfig[];
+  row_count: number;
+  batch_size?: number | null;
+  seed?: number | null;
+}
+
+export interface MockPreviewResponse {
+  columns: string[];
+  rows: (string | null)[][];
+}
+
+export interface MockGenerateResult {
+  inserted_rows: number;
+  cancelled: boolean;
+  duration_ms: number;
+}
+
+export async function getErDiagram(
+  connectionId: string,
+  database: string,
+  schema?: string | null,
+): Promise<ErDiagramResponse> {
+  requireTauri();
+  return invoke<ErDiagramResponse>("get_er_diagram", {
+    connectionId,
+    database,
+    schema: schema ?? null,
+  });
+}
+
+export async function saveErExportFile(
+  filePath: string,
+  format: "svg" | "png",
+  contentBase64: string,
+): Promise<number> {
+  requireTauri();
+  return invoke<number>("save_er_export_file", {
+    filePath,
+    format,
+    contentBase64,
+  });
+}
+
+export async function inferMockRules(
+  connectionId: string,
+  database: string,
+  table: string,
+  schema?: string | null,
+): Promise<MockColumnConfig[]> {
+  requireTauri();
+  return invoke<MockColumnConfig[]>("infer_mock_rules", {
+    connectionId,
+    database,
+    table,
+    schema: schema ?? null,
+  });
+}
+
+export async function previewMockData(
+  connectionId: string,
+  database: string,
+  table: string,
+  input: MockGenerateInput,
+  schema?: string | null,
+): Promise<MockPreviewResponse> {
+  requireTauri();
+  return invoke<MockPreviewResponse>("preview_mock_data", {
+    connectionId,
+    database,
+    table,
+    schema: schema ?? null,
+    input,
+  });
+}
+
+export async function generateMockData(params: {
+  connectionId: string;
+  database: string;
+  table: string;
+  schema?: string | null;
+  input: MockGenerateInput;
+  taskId: string;
+}): Promise<MockGenerateResult> {
+  requireTauri();
+  return invoke<MockGenerateResult>("generate_mock_data", {
+    connectionId: params.connectionId,
+    database: params.database,
+    table: params.table,
+    schema: params.schema ?? null,
+    input: params.input,
+    taskId: params.taskId,
+  });
+}

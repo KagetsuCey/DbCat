@@ -4,6 +4,7 @@ import {
   Database,
   FilePlus2,
   GitCompareArrows,
+  GitFork,
   Languages,
   Moon,
   PanelBottom,
@@ -32,6 +33,9 @@ export function TopBar() {
   const openSnippetsModal = useWorkbenchStore((s) => s.openSnippetsModal);
   const openProcesslistModal = useWorkbenchStore((s) => s.openProcesslistModal);
   const openSchemaDiffTab = useWorkbenchStore((s) => s.openSchemaDiffTab);
+  const openErDiagramTab = useWorkbenchStore((s) => s.openErDiagramTab);
+  const connectedIds = useWorkbenchStore((s) => s.connectedIds);
+  const databasesByConn = useWorkbenchStore((s) => s.databasesByConn);
   const connections = useWorkbenchStore((s) => s.connections);
   const vaultStatus = useWorkbenchStore((s) => s.vaultStatus);
   const isMasterVault = vaultStatus?.mode === "master_password";
@@ -133,6 +137,34 @@ export function TopBar() {
           style={{ color: "var(--text-secondary)" }}
         >
           <GitCompareArrows className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          disabled={
+            !Object.keys(connectedIds).some(
+              (cid) =>
+                connections.find((c) => c.id === cid)?.db_type !== "redis" &&
+                (databasesByConn[cid]?.length ?? 0) > 0,
+            )
+          }
+          onClick={() => {
+            const cid = Object.keys(connectedIds).find(
+              (id) =>
+                connections.find((c) => c.id === id)?.db_type !== "redis" &&
+                (databasesByConn[id]?.length ?? 0) > 0,
+            );
+            if (!cid) return;
+            const c = connections.find((x) => x.id === cid);
+            const db = databasesByConn[cid]?.[0];
+            if (!db) return;
+            openErDiagramTab(cid, db, c?.db_type === "postgres" ? "public" : undefined);
+          }}
+          title={t("topBar.erDiagram")}
+          className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors disabled:opacity-40"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          <GitFork className="h-4 w-4" />
         </button>
 
         <button

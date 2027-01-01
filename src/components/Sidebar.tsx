@@ -90,6 +90,8 @@ export function Sidebar() {
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
   const openRedisTab = useWorkbenchStore((s) => s.openRedisTab);
   const openSchemaDiffTab = useWorkbenchStore((s) => s.openSchemaDiffTab);
+  const openErDiagramTab = useWorkbenchStore((s) => s.openErDiagramTab);
+  const openMockDataModal = useWorkbenchStore((s) => s.openMockDataModal);
   const openTableTab = useWorkbenchStore((s) => s.openTableTab);
   const openDdlTab = useWorkbenchStore((s) => s.openDdlTab);
   const openCreateTableTab = useWorkbenchStore((s) => s.openCreateTableTab);
@@ -430,6 +432,10 @@ export function Sidebar() {
                   }),
               },
               {
+                label: t("sidebar.ctxErDiagram"),
+                onClick: () => openErDiagramTab(connId, db, schema),
+              },
+              {
                 label: t("sidebar.actionRefresh"),
                 dividerBefore: true,
                 onClick: () => {
@@ -507,6 +513,16 @@ export function Sidebar() {
               onClick: () =>
                 openImportModal({
                   kind: "table",
+                  connectionId: connId,
+                  database: db,
+                  schema,
+                  table,
+                }),
+            },
+            {
+              label: t("sidebar.ctxMockData"),
+              onClick: () =>
+                openMockDataModal({
                   connectionId: connId,
                   database: db,
                   schema,

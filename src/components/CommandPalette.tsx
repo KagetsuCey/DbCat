@@ -7,6 +7,7 @@ import {
   FilePlus2,
   FolderInput,
   GitCompareArrows,
+  GitFork,
   Languages,
   Moon,
   Plus,
@@ -42,6 +43,7 @@ export function CommandPalette() {
   const openSnippetsModal = useWorkbenchStore((s) => s.openSnippetsModal);
   const openProcesslistModal = useWorkbenchStore((s) => s.openProcesslistModal);
   const openSchemaDiffTab = useWorkbenchStore((s) => s.openSchemaDiffTab);
+  const openErDiagramTab = useWorkbenchStore((s) => s.openErDiagramTab);
   const openNcxModal = useWorkbenchStore((s) => s.openNcxModal);
   const openSecurityModal = useWorkbenchStore((s) => s.openSecurityModal);
   const toggleTheme = useWorkbenchStore((s) => s.toggleTheme);
@@ -102,6 +104,23 @@ export function CommandPalette() {
         label: t("palette.actionSchemaDiff"),
         icon: <GitCompareArrows className="h-3.5 w-3.5" />,
         run: () => openSchemaDiffTab(),
+      },
+      {
+        id: "act-er-diagram",
+        category: t("palette.catActions"),
+        label: t("palette.actionErDiagram"),
+        icon: <GitFork className="h-3.5 w-3.5" />,
+        run: () => {
+          const cid = Object.keys(databasesByConn).find(
+            (id) =>
+              connections.find((c) => c.id === id)?.db_type !== "redis" &&
+              (databasesByConn[id]?.length ?? 0) > 0,
+          );
+          if (!cid) return;
+          const c = connections.find((x) => x.id === cid);
+          const db = databasesByConn[cid]?.[0];
+          if (db) openErDiagramTab(cid, db, c?.db_type === "postgres" ? "public" : undefined);
+        },
       },
       {
         id: "act-ncx",
@@ -232,6 +251,7 @@ export function CommandPalette() {
     openSnippetsModal,
     openProcesslistModal,
     openSchemaDiffTab,
+    openErDiagramTab,
     openNcxModal,
     openSecurityModal,
     toggleTheme,

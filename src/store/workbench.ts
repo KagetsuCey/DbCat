@@ -124,13 +124,29 @@ export interface SchemaDiffTab {
   };
 }
 
+export interface ErDiagramTab {
+  id: string;
+  type: "er_diagram";
+  connectionId: string;
+  database: string;
+  schema?: string;
+}
+
+export interface MockDataModalTarget {
+  connectionId: string;
+  database: string;
+  schema?: string;
+  table: string;
+}
+
 export type WorkbenchTab =
   | WelcomeTab
   | QueryTab
   | TableTab
   | DesignerTab
   | RedisTab
-  | SchemaDiffTab;
+  | SchemaDiffTab
+  | ErDiagramTab;
 
 export interface LogEntry {
   id: string;
@@ -325,6 +341,7 @@ interface WorkbenchState {
   connectionModal: ConnectionModalState;
   exportModal: ExportModalTarget | null;
   importModal: ImportModalTarget | null;
+  mockDataModal: MockDataModalTarget | null;
   ncxModalOpen: boolean;
   snippets: SqlSnippet[];
   snippetsModalOpen: boolean;
@@ -360,6 +377,8 @@ interface WorkbenchState {
   closeExportModal: () => void;
   openImportModal: (target: ImportModalTarget) => void;
   closeImportModal: () => void;
+  openMockDataModal: (target: MockDataModalTarget) => void;
+  closeMockDataModal: () => void;
   openNcxModal: () => void;
   closeNcxModal: () => void;
   refreshSnippets: () => Promise<void>;
@@ -390,6 +409,7 @@ interface WorkbenchState {
     database: string;
     schema?: string;
   }) => void;
+  openErDiagramTab: (connectionId: string, database: string, schema?: string) => void;
   openQueryTab: (opts?: {
     connectionId?: string;
     database?: string;
@@ -472,6 +492,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   connectionModal: { open: false, editing: null },
   exportModal: null,
   importModal: null,
+  mockDataModal: null,
   ncxModalOpen: false,
   snippets: [],
   snippetsModalOpen: false,
@@ -623,6 +644,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   closeExportModal: () => set({ exportModal: null }),
   openImportModal: (target) => set({ importModal: target }),
   closeImportModal: () => set({ importModal: null }),
+  openMockDataModal: (target) => set({ mockDataModal: target }),
+  closeMockDataModal: () => set({ mockDataModal: null }),
   openNcxModal: () => set({ ncxModalOpen: true }),
   closeNcxModal: () => set({ ncxModalOpen: false }),
 
@@ -861,6 +884,26 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       id,
       type: "schema_diff",
       initialSource,
+    };
+    set((state) => ({
+      tabs: [...state.tabs, newTab],
+      activeTabId: id,
+    }));
+  },
+
+  openErDiagramTab: (connectionId, database, schema) => {
+    const id = `er-${connectionId}-${database}-${schema ?? ""}`;
+    const existing = get().tabs.find((t) => t.id === id);
+    if (existing) {
+      set({ activeTabId: existing.id });
+      return;
+    }
+    const newTab: ErDiagramTab = {
+      id,
+      type: "er_diagram",
+      connectionId,
+      database,
+      schema,
     };
     set((state) => ({
       tabs: [...state.tabs, newTab],

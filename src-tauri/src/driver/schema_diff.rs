@@ -616,6 +616,10 @@ fn find_top_level_as_keyword(sql: &str) -> Option<usize> {
         let b = bytes[i];
         if in_single {
             if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
                 in_single = false;
             }
             i += 1;
@@ -623,6 +627,10 @@ fn find_top_level_as_keyword(sql: &str) -> Option<usize> {
         }
         if in_double {
             if b == b'"' {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    i += 2;
+                    continue;
+                }
                 in_double = false;
             }
             i += 1;
@@ -933,6 +941,13 @@ pub async fn apply_migration_statements(
     if clean.is_empty() {
         return Err(AppError::InvalidInput(
             "No migration statements selected".into(),
+        ));
+    }
+
+    let total_bytes: usize = clean.iter().map(|s| s.len()).sum();
+    if total_bytes > 2_000_000 {
+        return Err(AppError::InvalidInput(
+            "Migration SQL payload exceeds maximum allowed size (2 MB)".into(),
         ));
     }
 
