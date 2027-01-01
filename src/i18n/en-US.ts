@@ -1105,6 +1105,21 @@ export const enUS = {
   "resultDiff.status": "Status",
   "resultDiff.noDiffs": "No differences found between the selected result sets.",
   "resultDiff.needTwoSets": "Pin or run at least two result sets to compare.",
+  "topBar.lockVault": "Lock Vault",
+  "palette.actionLockVault": "Lock Vault Now",
+  "security.tabVault": "Master Password",
+  "security.tabSshHosts": "SSH Known Hosts",
+  "security.lockNow": "Lock Now",
+  "security.sshHostsHint": "Trusted TOFU SSH server host-key fingerprints stored locally in ssh_known_hosts.json. Remove an entry if a server was intentionally rebuilt.",
+  "security.sshHostsEmpty": "No SSH host keys recorded yet.",
+  "security.sshRemoveHost": "Remove host key",
+  "security.sshHostRemoved": "Removed SSH host key for {host}.",
+  "security.sshClearAll": "Clear All",
+  "security.sshClearConfirmTitle": "Clear All SSH Known Hosts?",
+  "security.sshClearConfirmDesc": "This removes {count} trusted SSH host-key fingerprint(s). You will re-trust servers on next connect.",
+  "security.sshHostsCleared": "Cleared {count} SSH host key(s).",
+  "security.copyFingerprint": "Copy fingerprint",
+  "security.fingerprintCopied": "Fingerprint copied.",
 } as const;
 
 export type MessageKey = keyof typeof enUS;

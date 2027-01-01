@@ -54,6 +54,7 @@ import {
   listSnippets,
   listTableColumns,
   listTableIndexes,
+  lockVault,
   moveConnectionToGroup,
   redisListDatabases,
   saveConnectionGroup,
@@ -345,7 +346,7 @@ function applyLocaleAttr(locale: Locale) {
 }
 
 function createEmptyTableDraft(dbType?: string): TableDesignDraft {
-  if (dbType === "postgres" || dbType === "mssql") {
+  if (dbType === "postgres") {
     return {
       name: "new_table",
       engine: "PostgreSQL",
@@ -360,6 +361,52 @@ function createEmptyTableDraft(dbType?: string): TableDesignDraft {
           nullable: false,
           primary_key: true,
           auto_increment: true,
+          default_value: null,
+          comment: "",
+        },
+      ],
+      indexes: [],
+      foreign_keys: [],
+    };
+  }
+  if (dbType === "mssql") {
+    return {
+      name: "new_table",
+      engine: "SQL Server",
+      charset: "",
+      collation: "",
+      comment: "",
+      columns: [
+        {
+          original_name: null,
+          name: "id",
+          column_type: "INT",
+          nullable: false,
+          primary_key: true,
+          auto_increment: true,
+          default_value: null,
+          comment: "",
+        },
+      ],
+      indexes: [],
+      foreign_keys: [],
+    };
+  }
+  if (dbType === "clickhouse") {
+    return {
+      name: "new_table",
+      engine: "MergeTree()",
+      charset: "",
+      collation: "",
+      comment: "",
+      columns: [
+        {
+          original_name: null,
+          name: "id",
+          column_type: "UInt64",
+          nullable: false,
+          primary_key: true,
+          auto_increment: false,
           default_value: null,
           comment: "",
         },
@@ -484,6 +531,7 @@ interface WorkbenchState {
   hydrate: () => Promise<void>;
   loadUnlockedData: () => Promise<void>;
   refreshVaultStatus: () => Promise<void>;
+  lockVaultAction: () => Promise<void>;
   openSecurityModal: () => void;
   closeSecurityModal: () => void;
   openTaskProfilesModal: (draft?: { kind: "export_table" | "export_query" | "export_sql_dump" | "schema_diff" | "data_diff"; name?: string; config?: Record<string, unknown> } | null) => void;
@@ -913,6 +961,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       }
     } catch (err) {
       get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+    }
+  },
+
+  lockVaultAction: async () => {
+    try {
+      flushWorkspaceSession();
+      await lockVault();
+      await get().refreshVaultStatus();
+    } catch (err) {
+      get().pushToast("error", formatIpcError(err), 4500);
     }
   },
 

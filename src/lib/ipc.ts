@@ -2555,3 +2555,28 @@ export async function transferDataDirect(
   requireTauri();
   return invoke<DataTransferResult>("transfer_data_direct", { request });
 }
+
+export interface SshKnownHost {
+  endpoint: string;
+  fingerprint: string;
+}
+
+export async function lockVault(): Promise<void> {
+  requireTauri();
+  return invoke<void>("lock_vault");
+}
+
+export async function listSshKnownHosts(): Promise<SshKnownHost[]> {
+  requireTauri();
+  return invoke<SshKnownHost[]>("list_ssh_known_hosts");
+}
+
+export async function removeSshKnownHost(endpoint: string): Promise<boolean> {
+  requireTauri();
+  return invoke<boolean>("remove_ssh_known_host", { endpoint });
+}
+
+export async function clearSshKnownHosts(): Promise<number> {
+  requireTauri();
+  return invoke<number>("clear_ssh_known_hosts");
+}

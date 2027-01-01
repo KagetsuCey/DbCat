@@ -3587,6 +3587,440 @@ pub async fn get_table_design(
     })
 }
 
+fn has_ddl_injection_chars(s: &str) -> bool {
+    s.contains('\0')
+        || s.contains(';')
+        || s.contains("--")
+        || s.contains("/*")
+        || s.contains("*/")
+        || s.contains('\r')
+        || s.contains('\n')
+}
+
+fn validate_mssql_column_type(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || has_ddl_injection_chars(trimmed) {
+        return Err(AppError::InvalidInput(format!(
+            "Invalid SQL Server column type: {raw}"
+        )));
+    }
+    let mut depth = 0i32;
+    for ch in trimmed.chars() {
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth < 0 {
+                return Err(AppError::InvalidInput(format!(
+                    "Unbalanced parentheses in SQL Server column type: {raw}"
+                )));
+            }
+        } else if !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | ' ' | ',' | '.' | '-')) {
+            return Err(AppError::InvalidInput(format!(
+                "Disallowed character in SQL Server column type: {raw}"
+            )));
+        }
+    }
+    if depth != 0 {
+        return Err(AppError::InvalidInput(format!(
+            "Unbalanced parentheses in SQL Server column type: {raw}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn format_mssql_default_expr(raw: &str) -> Result<String, AppError> {
+    let mut s = raw.trim();
+    // Strip matching outer parentheses returned by SQL Server sys.default_constraints.
+    while s.starts_with('(') && s.ends_with(')') && s.len() >= 2 {
+        let inner = &s[1..s.len() - 1];
+        let mut depth = 0i32;
+        let mut wraps = true;
+        for ch in inner.chars() {
+            if ch == '(' {
+                depth += 1;
+            } else if ch == ')' {
+                depth -= 1;
+                if depth < 0 {
+                    wraps = false;
+                    break;
+                }
+            }
+        }
+        if wraps && depth == 0 {
+            s = inner.trim();
+        } else {
+            break;
+        }
+    }
+    if s.is_empty() || has_ddl_injection_chars(s) {
+        return Err(AppError::InvalidInput(format!(
+            "Invalid SQL Server DEFAULT expression: {raw}"
+        )));
+    }
+    let upper = s.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "GETDATE()"
+            | "GETUTCDATE()"
+            | "SYSDATETIME()"
+            | "SYSUTCDATETIME()"
+            | "CURRENT_TIMESTAMP"
+            | "NEWID()"
+            | "NEWSEQUENTIALID()"
+            | "NULL"
+    ) {
+        return Ok(s.to_string());
+    }
+    if s.parse::<i128>().is_ok() || s.parse::<f64>().is_ok_and(|f| f.is_finite()) {
+        return Ok(s.to_string());
+    }
+    let inner = s
+        .strip_prefix("N'")
+        .or_else(|| s.strip_prefix("n'"))
+        .or_else(|| s.strip_prefix('\''))
+        .and_then(|v| v.strip_suffix('\''));
+    if let Some(lit) = inner {
+        return Ok(format!("N'{}'", lit.replace("''", "'").replace('\'', "''")));
+    }
+    Ok(quote_mssql_string(s))
+}
+
+fn validate_mssql_fk_rule(rule: &str) -> &'static str {
+    match rule.trim().to_ascii_uppercase().as_str() {
+        "CASCADE" => "CASCADE",
+        "SET NULL" => "SET NULL",
+        "SET DEFAULT" => "SET DEFAULT",
+        _ => "NO ACTION",
+    }
+}
+
+fn format_mssql_col_def(col: &ColumnDesign, include_default: bool, allow_identity: bool) -> Result<String, AppError> {
+    let col_q = quote_mssql_ident(col.name.trim())?;
+    let ty = validate_mssql_column_type(&col.column_type)?;
+    let mut parts = vec![col_q, ty];
+    if allow_identity && col.auto_increment {
+        parts.push("IDENTITY(1,1)".into());
+    }
+    parts.push(if col.nullable && !col.primary_key {
+        "NULL".into()
+    } else {
+        "NOT NULL".into()
+    });
+    if include_default {
+        if let Some(def) = col.default_value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(format!("DEFAULT {}", format_mssql_default_expr(def)?));
+        }
+    }
+    Ok(parts.join(" "))
+}
+
+fn ensure_mssql_unique_columns(draft: &TableDesignDraft) -> Result<(), AppError> {
+    if draft.name.trim().is_empty() {
+        return Err(AppError::InvalidInput("Table name cannot be empty".into()));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for col in &draft.columns {
+        let name = col.name.trim();
+        if name.is_empty() {
+            return Err(AppError::InvalidInput("Column name cannot be empty".into()));
+        }
+        if !seen.insert(name.to_ascii_lowercase()) {
+            return Err(AppError::InvalidInput(format!(
+                "Duplicate SQL Server column name: {name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn generate_create_table_sql(
+    schema: Option<&str>,
+    draft: &TableDesignDraft,
+) -> Result<Vec<String>, AppError> {
+    if draft.columns.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Table must have at least one column".into(),
+        ));
+    }
+    ensure_mssql_unique_columns(draft)?;
+    let sch = normalize_schema(schema);
+    let sch_q = quote_mssql_ident(sch)?;
+    let tbl_name = draft.name.trim();
+    let tbl_q = quote_mssql_ident(tbl_name)?;
+    let qualified = format!("{sch_q}.{tbl_q}");
+
+    let mut items = Vec::new();
+    let mut pk_cols = Vec::new();
+    for col in &draft.columns {
+        items.push(format_mssql_col_def(col, true, true)?);
+        if col.primary_key {
+            pk_cols.push(quote_mssql_ident(col.name.trim())?);
+        }
+    }
+    if !pk_cols.is_empty() {
+        let pk_name = quote_mssql_ident(&format!("PK_{tbl_name}"))?;
+        items.push(format!("CONSTRAINT {pk_name} PRIMARY KEY ({})", pk_cols.join(", ")));
+    }
+    for fk in &draft.foreign_keys {
+        if fk.columns.is_empty() || fk.ref_columns.is_empty() {
+            continue;
+        }
+        let fk_q = quote_mssql_ident(fk.name.trim())?;
+        let cols_q = fk
+            .columns
+            .iter()
+            .map(|c| quote_mssql_ident(c.trim()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ref_tbl_q = format!("{sch_q}.{}", quote_mssql_ident(fk.ref_table.trim())?);
+        let ref_cols_q = fk
+            .ref_columns
+            .iter()
+            .map(|c| quote_mssql_ident(c.trim()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let on_del = validate_mssql_fk_rule(&fk.on_delete);
+        let on_upd = validate_mssql_fk_rule(&fk.on_update);
+        items.push(format!(
+            "CONSTRAINT {fk_q} FOREIGN KEY ({}) REFERENCES {ref_tbl_q} ({}) ON DELETE {on_del} ON UPDATE {on_upd}",
+            cols_q.join(", "),
+            ref_cols_q.join(", ")
+        ));
+    }
+
+    let mut stmts = vec![format!("CREATE TABLE {qualified} ({});", items.join(", "))];
+    for idx in &draft.indexes {
+        if idx.columns.is_empty() || idx.name.trim().eq_ignore_ascii_case("PRIMARY") {
+            continue;
+        }
+        let idx_q = quote_mssql_ident(idx.name.trim())?;
+        let unique_kw = if idx.unique { "UNIQUE " } else { "" };
+        let cols_q = idx
+            .columns
+            .iter()
+            .map(|c| quote_mssql_ident(c.trim()))
+            .collect::<Result<Vec<_>, _>>()?;
+        stmts.push(format!(
+            "CREATE {unique_kw}INDEX {idx_q} ON {qualified} ({});",
+            cols_q.join(", ")
+        ));
+    }
+    Ok(stmts)
+}
+
+pub fn generate_alter_table_sql(
+    schema: Option<&str>,
+    original: &TableDesignDraft,
+    draft: &TableDesignDraft,
+) -> Result<Vec<String>, AppError> {
+    ensure_mssql_unique_columns(draft)?;
+    let sch = normalize_schema(schema);
+    let sch_q = quote_mssql_ident(sch)?;
+    let old_name = original.name.trim();
+    let new_name = draft.name.trim();
+    let mut cur_name = old_name;
+    let mut stmts = Vec::new();
+
+    if !old_name.eq_ignore_ascii_case(new_name) {
+        let old_ref = format!("{sch_q}.{}", quote_mssql_ident(old_name)?);
+        stmts.push(format!(
+            "EXEC sp_rename {}, {};",
+            quote_mssql_string(&old_ref),
+            quote_mssql_string(new_name)
+        ));
+        cur_name = new_name;
+    }
+    let qualified = format!("{sch_q}.{}", quote_mssql_ident(cur_name)?);
+
+    // 1. Drop removed/changed FKs before altering columns.
+    let kept_fks: std::collections::HashSet<&str> = draft
+        .foreign_keys
+        .iter()
+        .filter_map(|fk| {
+            let on = fk.original_name.as_deref()?;
+            let prev = original.foreign_keys.iter().find(|p| p.name.eq_ignore_ascii_case(on))?;
+            if prev.name.eq_ignore_ascii_case(&fk.name)
+                && prev.columns == fk.columns
+                && prev.ref_table.eq_ignore_ascii_case(&fk.ref_table)
+                && prev.ref_columns == fk.ref_columns
+                && prev.on_delete.eq_ignore_ascii_case(&fk.on_delete)
+                && prev.on_update.eq_ignore_ascii_case(&fk.on_update)
+            {
+                Some(prev.name.as_str())
+            } else {
+                None
+            }
+        })
+        .collect();
+    for old_fk in &original.foreign_keys {
+        if !kept_fks.contains(old_fk.name.as_str()) {
+            stmts.push(format!(
+                "ALTER TABLE {qualified} DROP CONSTRAINT {};",
+                quote_mssql_ident(old_fk.name.trim())?
+            ));
+        }
+    }
+
+    // 2. Drop removed/changed non-PK indexes.
+    let kept_idxs: std::collections::HashSet<&str> = draft
+        .indexes
+        .iter()
+        .filter_map(|idx| {
+            let on = idx.original_name.as_deref()?;
+            let prev = original.indexes.iter().find(|p| p.name.eq_ignore_ascii_case(on))?;
+            if prev.name.eq_ignore_ascii_case(&idx.name)
+                && prev.columns == idx.columns
+                && prev.unique == idx.unique
+            {
+                Some(prev.name.as_str())
+            } else {
+                None
+            }
+        })
+        .collect();
+    for old_idx in &original.indexes {
+        if old_idx.name.trim().eq_ignore_ascii_case("PRIMARY")
+            || old_idx.name.trim().to_ascii_uppercase().starts_with("PK_")
+        {
+            continue;
+        }
+        if !kept_idxs.contains(old_idx.name.as_str()) {
+            stmts.push(format!(
+                "DROP INDEX {} ON {qualified};",
+                quote_mssql_ident(old_idx.name.trim())?
+            ));
+        }
+    }
+
+    // 3. Column drops, renames, alters, adds.
+    let kept_orig_cols: std::collections::HashSet<&str> = draft
+        .columns
+        .iter()
+        .filter_map(|c| c.original_name.as_deref())
+        .collect();
+    for old_col in &original.columns {
+        if !kept_orig_cols.contains(old_col.name.as_str()) {
+            stmts.push(format!(
+                "ALTER TABLE {qualified} DROP COLUMN {};",
+                quote_mssql_ident(old_col.name.trim())?
+            ));
+        }
+    }
+
+    for col in &draft.columns {
+        if let Some(orig_name) = col.original_name.as_deref() {
+            let Some(prev) = original.columns.iter().find(|c| c.name == orig_name) else {
+                stmts.push(format!(
+                    "ALTER TABLE {qualified} ADD {};",
+                    format_mssql_col_def(col, true, true)?
+                ));
+                continue;
+            };
+            if !prev.name.eq_ignore_ascii_case(&col.name) {
+                let col_ref = format!("{qualified}.{}", quote_mssql_ident(prev.name.trim())?);
+                stmts.push(format!(
+                    "EXEC sp_rename {}, {}, N'COLUMN';",
+                    quote_mssql_string(&col_ref),
+                    quote_mssql_string(col.name.trim())
+                ));
+            }
+            if !prev.column_type.trim().eq_ignore_ascii_case(col.column_type.trim())
+                || prev.nullable != col.nullable
+            {
+                stmts.push(format!(
+                    "ALTER TABLE {qualified} ALTER COLUMN {};",
+                    format_mssql_col_def(col, false, false)?
+                ));
+            }
+        } else {
+            stmts.push(format!(
+                "ALTER TABLE {qualified} ADD {};",
+                format_mssql_col_def(col, true, true)?
+            ));
+        }
+    }
+
+    // 4. Add new/modified indexes & FKs.
+    for idx in &draft.indexes {
+        if idx.columns.is_empty()
+            || idx.name.trim().eq_ignore_ascii_case("PRIMARY")
+            || idx.name.trim().to_ascii_uppercase().starts_with("PK_")
+        {
+            continue;
+        }
+        if let Some(on) = idx.original_name.as_deref() {
+            if kept_idxs.contains(on) {
+                continue;
+            }
+        }
+        let unique_kw = if idx.unique { "UNIQUE " } else { "" };
+        let cols_q = idx
+            .columns
+            .iter()
+            .map(|c| quote_mssql_ident(c.trim()))
+            .collect::<Result<Vec<_>, _>>()?;
+        stmts.push(format!(
+            "CREATE {unique_kw}INDEX {} ON {qualified} ({});",
+            quote_mssql_ident(idx.name.trim())?,
+            cols_q.join(", ")
+        ));
+    }
+
+    for fk in &draft.foreign_keys {
+        if fk.columns.is_empty() || fk.ref_columns.is_empty() {
+            continue;
+        }
+        if let Some(on) = fk.original_name.as_deref() {
+            if kept_fks.contains(on) {
+                continue;
+            }
+        }
+        let cols_q = fk
+            .columns
+            .iter()
+            .map(|c| quote_mssql_ident(c.trim()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ref_tbl_q = format!("{sch_q}.{}", quote_mssql_ident(fk.ref_table.trim())?);
+        let ref_cols_q = fk
+            .ref_columns
+            .iter()
+            .map(|c| quote_mssql_ident(c.trim()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let on_del = validate_mssql_fk_rule(&fk.on_delete);
+        let on_upd = validate_mssql_fk_rule(&fk.on_update);
+        stmts.push(format!(
+            "ALTER TABLE {qualified} ADD CONSTRAINT {} FOREIGN KEY ({}) REFERENCES {ref_tbl_q} ({}) ON DELETE {on_del} ON UPDATE {on_upd};",
+            quote_mssql_ident(fk.name.trim())?,
+            cols_q.join(", "),
+            ref_cols_q.join(", ")
+        ));
+    }
+
+    Ok(stmts)
+}
+
+pub async fn apply_table_design(
+    handle: &MssqlHandle,
+    read_only: bool,
+    database: &str,
+    schema: Option<&str>,
+    original: Option<&TableDesignDraft>,
+    draft: &TableDesignDraft,
+) -> Result<Vec<String>, AppError> {
+    if read_only {
+        return Err(AppError::InvalidInput(
+            "Connection is read-only; table design DDL is blocked".into(),
+        ));
+    }
+    let stmts = match original {
+        Some(orig) => generate_alter_table_sql(schema, orig, draft)?,
+        None => generate_create_table_sql(schema, draft)?,
+    };
+    if !stmts.is_empty() {
+        execute_statements(handle, false, Some(database), &stmts, None, |_| {}).await?;
+    }
+    Ok(stmts)
+}
+
 pub async fn fetch_export_table_rows(
     handle: &MssqlHandle,
     database: &str,
@@ -4086,5 +4520,72 @@ mod tests {
         handle.disconnect_all().await;
         suite_res.expect("mssql live e2e suite failed");
         cleanup_res.expect("failed to drop temporary mssql e2e database");
+    }
+
+    #[test]
+    fn generates_and_validates_mssql_table_design_ddl() {
+        let draft = TableDesignDraft {
+            name: "orders".into(),
+            engine: "SQL Server".into(),
+            charset: String::new(),
+            collation: String::new(),
+            comment: String::new(),
+            columns: vec![
+                ColumnDesign {
+                    original_name: None,
+                    name: "id".into(),
+                    column_type: "INT".into(),
+                    nullable: false,
+                    primary_key: true,
+                    auto_increment: true,
+                    default_value: None,
+                    comment: String::new(),
+                },
+                ColumnDesign {
+                    original_name: None,
+                    name: "amount".into(),
+                    column_type: "DECIMAL(10,2)".into(),
+                    nullable: false,
+                    primary_key: false,
+                    auto_increment: false,
+                    default_value: Some("0".into()),
+                    comment: String::new(),
+                },
+            ],
+            indexes: vec![IndexDesign {
+                original_name: None,
+                name: "ix_orders_amount".into(),
+                columns: vec!["amount".into()],
+                unique: false,
+                index_type: "NONCLUSTERED".into(),
+            }],
+            foreign_keys: vec![],
+        };
+        let create_sql = generate_create_table_sql(Some("app"), &draft).unwrap();
+        assert!(create_sql[0].contains("CREATE TABLE [app].[orders]"));
+        assert!(create_sql[0].contains("IDENTITY(1,1)"));
+        assert!(create_sql[1].contains("CREATE INDEX [ix_orders_amount] ON [app].[orders] ([amount])"));
+
+        let mut modified = draft.clone();
+        modified.columns[0].original_name = Some("id".into());
+        modified.columns[1].original_name = Some("amount".into());
+        modified.columns[1].column_type = "DECIMAL(18,4)".into();
+        modified.indexes[0].original_name = Some("ix_orders_amount".into());
+        let mut orig = draft.clone();
+        orig.columns[0].original_name = Some("id".into());
+        orig.columns[1].original_name = Some("amount".into());
+        orig.indexes[0].original_name = Some("ix_orders_amount".into());
+        let alter_sql = generate_alter_table_sql(Some("app"), &orig, &modified).unwrap();
+        assert!(alter_sql.iter().any(|s| s.contains("ALTER COLUMN [amount] DECIMAL(18,4) NOT NULL")));
+
+        let mut evil = draft.clone();
+        evil.columns[1].column_type = "INT; DROP TABLE users--".into();
+        assert!(generate_create_table_sql(Some("app"), &evil).is_err());
+
+        let mut dup = draft;
+        let mut c2 = dup.columns[0].clone();
+        c2.name = "ID".into();
+        dup.columns.push(c2);
+        assert!(generate_create_table_sql(Some("app"), &dup).is_err());
     }
 }

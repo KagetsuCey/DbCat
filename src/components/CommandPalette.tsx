@@ -13,6 +13,7 @@ import {
   GitFork,
   Languages,
   ListChecks,
+  Lock,
   Moon,
   Plug,
   Plus,
@@ -67,6 +68,8 @@ export function CommandPalette() {
   const toggleAiSidebar = useWorkbenchStore((s) => s.toggleAiSidebar);
   const openAiSettingsModal = useWorkbenchStore((s) => s.openAiSettingsModal);
   const openSecurityModal = useWorkbenchStore((s) => s.openSecurityModal);
+  const lockVaultAction = useWorkbenchStore((s) => s.lockVaultAction);
+  const vaultMode = useWorkbenchStore((s) => s.vaultStatus?.mode);
   const toggleTheme = useWorkbenchStore((s) => s.toggleTheme);
   const toggleLocale = useWorkbenchStore((s) => s.toggleLocale);
   const connectAction = useWorkbenchStore((s) => s.connectAction);
@@ -264,6 +267,19 @@ export function CommandPalette() {
         icon: <Shield className="h-3.5 w-3.5" />,
         run: () => openSecurityModal(),
       },
+      ...(vaultMode === "master_password"
+        ? [
+            {
+              id: "act-lock-vault",
+              category: t("palette.catActions"),
+              label: t("palette.actionLockVault"),
+              icon: <Lock className="h-3.5 w-3.5" />,
+              run: () => {
+                void lockVaultAction();
+              },
+            },
+          ]
+        : []),
       {
         id: "act-theme",
         category: t("palette.catActions"),

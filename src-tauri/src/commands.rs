@@ -415,6 +415,36 @@ pub async fn disable_master_password(
     .map_err(|e| AppError::Crypto(format!("Vault update task failed: {e}")))?
 }
 
+#[tauri::command]
+pub async fn lock_vault(state: State<'_, AppState>) -> Result<(), AppError> {
+    state.vault.lock()?;
+    state.connections.disconnect_all().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_ssh_known_hosts(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::driver::tunnel::SshKnownHost>, AppError> {
+    ensure_unlocked(&state)?;
+    crate::driver::tunnel::list_known_hosts()
+}
+
+#[tauri::command]
+pub fn remove_ssh_known_host(
+    state: State<'_, AppState>,
+    endpoint: String,
+) -> Result<bool, AppError> {
+    ensure_unlocked(&state)?;
+    crate::driver::tunnel::remove_known_host(&endpoint)
+}
+
+#[tauri::command]
+pub fn clear_ssh_known_hosts(state: State<'_, AppState>) -> Result<usize, AppError> {
+    ensure_unlocked(&state)?;
+    crate::driver::tunnel::clear_known_hosts()
+}
+
 const PRE_UNLOCK_ALLOWED_SETTINGS: &[&str] = &["theme", "accent", "locale"];
 
 #[tauri::command]
@@ -1148,10 +1178,13 @@ pub async fn get_table_design(
             postgres::get_table_design(handle, &database, schema.as_deref(), &table).await
         }
         DriverBackend::Sqlite(handle) => sqlite::get_table_design(handle, &database, &table).await,
-        DriverBackend::Redis(_)
-        | DriverBackend::ClickHouse(_)
-        | DriverBackend::Mssql(_)
-        | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
+        DriverBackend::Mssql(handle) => {
+            mssql::get_table_design(handle, &database, schema.as_deref(), &table).await
+        }
+        DriverBackend::ClickHouse(handle) => {
+            clickhouse::get_table_design(handle, &database, &table).await
+        }
+        DriverBackend::Redis(_) | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
             "Visual table designer is not supported for this connection type".into(),
         )),
     }
@@ -1182,7 +1215,15 @@ pub fn preview_table_design_ddl(
             Some(orig) => sqlite::generate_alter_table_sql(&database, orig, &draft),
             None => sqlite::generate_create_table_sql(&database, &draft),
         },
-        DbType::Redis | DbType::Clickhouse | DbType::Mssql | DbType::Mongo => Err(AppError::InvalidInput(
+        DbType::Mssql => match original.as_ref() {
+            Some(orig) => mssql::generate_alter_table_sql(schema.as_deref(), orig, &draft),
+            None => mssql::generate_create_table_sql(schema.as_deref(), &draft),
+        },
+        DbType::Clickhouse => match original.as_ref() {
+            Some(orig) => clickhouse::generate_alter_table_sql(&database, orig, &draft),
+            None => clickhouse::generate_create_table_sql(&database, &draft),
+        },
+        DbType::Redis | DbType::Mongo => Err(AppError::InvalidInput(
             "Table DDL preview is not supported for this connection type".into(),
         )),
     }
@@ -1218,10 +1259,28 @@ pub async fn apply_table_design(
             sqlite::apply_table_design(handle, active.read_only, &database, original.as_ref(), &draft)
                 .await
         }
-        DriverBackend::Redis(_)
-        | DriverBackend::ClickHouse(_)
-        | DriverBackend::Mssql(_)
-        | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
+        DriverBackend::Mssql(handle) => {
+            mssql::apply_table_design(
+                handle,
+                active.read_only,
+                &database,
+                schema.as_deref(),
+                original.as_ref(),
+                &draft,
+            )
+            .await
+        }
+        DriverBackend::ClickHouse(handle) => {
+            clickhouse::apply_table_design(
+                handle,
+                active.read_only,
+                &database,
+                original.as_ref(),
+                &draft,
+            )
+            .await
+        }
+        DriverBackend::Redis(_) | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
             "Visual table design DDL is not supported for this connection type".into(),
         )),
     }

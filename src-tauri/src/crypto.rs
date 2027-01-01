@@ -394,6 +394,24 @@ impl LocalVault {
         Ok(())
     }
 
+    /// Manually locks the vault when in `master_password` mode, zeroizing the in-memory DEK.
+    pub fn lock(&self) -> Result<(), AppError> {
+        let mut guard = self
+            .inner
+            .write()
+            .map_err(|_| AppError::Crypto("Vault lock poisoned".into()))?;
+        if guard.mode != VAULT_MODE_MASTER {
+            return Err(AppError::InvalidInput(
+                "Manual lock requires Master Password mode".into(),
+            ));
+        }
+        if let Some(ref mut kb) = guard.key_bytes {
+            kb.zeroize();
+        }
+        guard.key_bytes = None;
+        Ok(())
+    }
+
     pub fn disable_master_password(&self, current_password: &str) -> Result<(), AppError> {
         let existing = {
             let guard = self
@@ -573,6 +591,26 @@ mod tests {
         assert_eq!(portable.status().mode, VAULT_MODE_PORTABLE);
         assert!(!portable.status().is_locked);
         assert_eq!(portable.decrypt_secret(&secret).unwrap(), "db-pass-123");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_lock_requires_master_mode_and_zeroizes_dek() {
+        let (dir, key_path) = temp_key_path();
+        let vault = LocalVault::load_or_create(&key_path).unwrap();
+        assert!(vault.lock().is_err());
+
+        let secret = vault.encrypt_secret("top-secret").unwrap();
+        vault.enable_master_password("strong-pass-1").unwrap();
+        vault.lock().unwrap();
+        assert!(vault.status().is_locked);
+        assert!(vault.encrypt_secret("another").is_err());
+        assert!(vault.decrypt_secret(&secret).is_err());
+
+        vault.unlock("strong-pass-1").unwrap();
+        assert!(!vault.status().is_locked);
+        assert_eq!(vault.decrypt_secret(&secret).unwrap(), "top-secret");
 
         let _ = fs::remove_dir_all(&dir);
     }

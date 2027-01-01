@@ -50,14 +50,7 @@ export function SchemaDiffTab({ tab }: { tab: SchemaDiffTabState }) {
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
 
   const sqlConnections = useMemo(
-    () =>
-      connections.filter(
-        (c) =>
-          c.db_type !== "redis" &&
-          c.db_type !== "clickhouse" &&
-          c.db_type !== "mssql" &&
-          c.db_type !== "mongodb",
-      ),
+    () => connections.filter((c) => c.db_type !== "redis" && c.db_type !== "mongodb"),
     [connections],
   );
 

@@ -19,10 +19,10 @@ use crate::driver::sql_split::{
     is_read_only_statement_with_opts, quote_mysql_ident, SqlLexOptions,
 };
 use crate::driver::{
-    CellValue, ClickHousePartStat, ClickHouseTableStats, ColumnInfo, ColumnMeta, ConnectionConfig,
-    DatabaseObjects, DbType, ExplainPlanResponse, FilterOp, IndexInfo, PingResult, ProcessInfo,
-    QueryResultSet, RoutineInfo, SortDirection, TableFilter, TableInfo, TableMaintenanceAction,
-    TablePageResponse, TableSort, TlsMode,
+    CellValue, ClickHousePartStat, ClickHouseTableStats, ColumnDesign, ColumnInfo, ColumnMeta,
+    ConnectionConfig, DatabaseObjects, DbType, ExplainPlanResponse, FilterOp, IndexInfo,
+    PingResult, ProcessInfo, QueryResultSet, RoutineInfo, SortDirection, TableDesignDraft,
+    TableFilter, TableInfo, TableMaintenanceAction, TablePageResponse, TableSort, TlsMode,
 };
 use crate::error::AppError;
 
@@ -1096,6 +1096,390 @@ pub async fn get_object_definition(
     }
 }
 
+fn ch_has_injection_chars(s: &str) -> bool {
+    s.contains('\0')
+        || s.contains(';')
+        || s.contains("--")
+        || s.contains("/*")
+        || s.contains("*/")
+        || s.contains('\r')
+        || s.contains('\n')
+}
+
+fn validate_ch_column_type(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || ch_has_injection_chars(trimmed) {
+        return Err(AppError::InvalidInput(format!(
+            "Invalid ClickHouse column type: {raw}"
+        )));
+    }
+    let mut depth = 0i32;
+    let mut in_quote = false;
+    for ch in trimmed.chars() {
+        if in_quote {
+            if ch == '\'' {
+                in_quote = false;
+            }
+            continue;
+        }
+        if ch == '\'' {
+            if depth == 0 {
+                return Err(AppError::InvalidInput(format!(
+                    "Top-level quote disallowed in ClickHouse column type: {raw}"
+                )));
+            }
+            in_quote = true;
+        } else if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth < 0 {
+                return Err(AppError::InvalidInput(format!(
+                    "Unbalanced parentheses in ClickHouse column type: {raw}"
+                )));
+            }
+        } else if !(ch.is_ascii_alphanumeric()
+            || matches!(ch, '_' | ' ' | ',' | '.' | '-' | '+'))
+        {
+            return Err(AppError::InvalidInput(format!(
+                "Disallowed character in ClickHouse column type: {raw}"
+            )));
+        }
+    }
+    if in_quote || depth != 0 {
+        return Err(AppError::InvalidInput(format!(
+            "Unbalanced quotes or parentheses in ClickHouse column type: {raw}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_ch_engine(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    let engine = if trimmed.is_empty() {
+        "MergeTree()"
+    } else {
+        trimmed
+    };
+    if ch_has_injection_chars(engine) {
+        return Err(AppError::InvalidInput(format!(
+            "Invalid ClickHouse engine expression: {raw}"
+        )));
+    }
+    let mut depth = 0i32;
+    let mut in_quote = false;
+    for ch in engine.chars() {
+        if in_quote {
+            if ch == '\'' {
+                in_quote = false;
+            }
+            continue;
+        }
+        if ch == '\'' {
+            if depth == 0 {
+                return Err(AppError::InvalidInput(format!(
+                    "Top-level quote disallowed in ClickHouse engine: {raw}"
+                )));
+            }
+            in_quote = true;
+        } else if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth -= 1;
+            if depth < 0 {
+                return Err(AppError::InvalidInput(format!(
+                    "Unbalanced parentheses in ClickHouse engine: {raw}"
+                )));
+            }
+        } else if !(ch.is_ascii_alphanumeric() || matches!(ch, '_' | ' ' | ',' | '.')) {
+            return Err(AppError::InvalidInput(format!(
+                "Disallowed character in ClickHouse engine: {raw}"
+            )));
+        }
+    }
+    if in_quote || depth != 0 {
+        return Err(AppError::InvalidInput(format!(
+            "Unbalanced quotes or parentheses in ClickHouse engine: {raw}"
+        )));
+    }
+    Ok(engine.to_string())
+}
+
+fn ensure_ch_unique_columns(draft: &TableDesignDraft) -> Result<(), AppError> {
+    if draft.name.trim().is_empty() {
+        return Err(AppError::InvalidInput("Table name cannot be empty".into()));
+    }
+    let mut seen = std::collections::HashSet::new();
+    for col in &draft.columns {
+        let name = col.name.trim();
+        if name.is_empty() {
+            return Err(AppError::InvalidInput("Column name cannot be empty".into()));
+        }
+        if !seen.insert(name.to_string()) {
+            return Err(AppError::InvalidInput(format!(
+                "Duplicate ClickHouse column name: {name}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn format_ch_default_expr(raw: &str) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || ch_has_injection_chars(trimmed) {
+        return Err(AppError::InvalidInput(format!(
+            "Invalid ClickHouse DEFAULT expression: {raw}"
+        )));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "now()" | "now64()" | "today()" | "generateuuidv4()" | "null" | "true" | "false"
+    ) {
+        return Ok(trimmed.to_string());
+    }
+    if trimmed.parse::<i128>().is_ok() || trimmed.parse::<f64>().is_ok_and(|f| f.is_finite()) {
+        return Ok(trimmed.to_string());
+    }
+    if let Some(inner) = trimmed.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        return Ok(format!("'{}'", escape_ch_string_literal(inner)));
+    }
+    Ok(format!("'{}'", escape_ch_string_literal(trimmed)))
+}
+
+fn effective_ch_type(col_type: &str, nullable: bool, primary_key: bool) -> Result<String, AppError> {
+    let ty = validate_ch_column_type(col_type)?;
+    if nullable
+        && !primary_key
+        && !ty.starts_with("Nullable(")
+        && !ty.starts_with("Array(")
+        && !ty.starts_with("Map(")
+        && !ty.starts_with("Tuple(")
+        && !ty.starts_with("Nested(")
+        && !ty.starts_with("LowCardinality(Nullable(")
+    {
+        return Ok(format!("Nullable({ty})"));
+    }
+    Ok(ty)
+}
+
+fn format_ch_col_def(col: &ColumnDesign) -> Result<String, AppError> {
+    let col_q = quote_mysql_ident(col.name.trim())?;
+    let ty = effective_ch_type(&col.column_type, col.nullable, col.primary_key)?;
+    let mut parts = vec![col_q, ty];
+    if let Some(def) = col.default_value.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        parts.push(format!("DEFAULT {}", format_ch_default_expr(def)?));
+    }
+    if !col.comment.trim().is_empty() {
+        parts.push(format!("COMMENT '{}'", escape_ch_string_literal(col.comment.trim())));
+    }
+    Ok(parts.join(" "))
+}
+
+pub async fn get_table_design(
+    handle: &ClickHouseHandle,
+    database: &str,
+    table: &str,
+) -> Result<TableDesignDraft, AppError> {
+    let db_esc = escape_ch_string_literal(database.trim());
+    let tbl_esc = escape_ch_string_literal(table.trim());
+    let (_, tbl_rows, _) = handle
+        .query_json_compact(
+            &format!(
+                "SELECT engine, comment FROM system.tables \
+                 WHERE database = '{db_esc}' AND name = '{tbl_esc}' LIMIT 1"
+            ),
+            None,
+            None,
+            true,
+        )
+        .await?;
+    let (engine, comment) = match tbl_rows.first() {
+        Some(r) => (cell_to_string(r.first()), cell_to_string(r.get(1))),
+        None => ("MergeTree()".to_string(), String::new()),
+    };
+
+    let cols = list_table_columns(handle, database, table).await?;
+    Ok(TableDesignDraft {
+        name: table.to_string(),
+        engine: if engine.trim().is_empty() {
+            "MergeTree()".into()
+        } else {
+            engine
+        },
+        charset: String::new(),
+        collation: String::new(),
+        comment,
+        columns: cols
+            .into_iter()
+            .map(|c| ColumnDesign {
+                original_name: Some(c.name.clone()),
+                name: c.name,
+                column_type: c.column_type,
+                nullable: c.nullable,
+                primary_key: c.column_key == "PRI",
+                auto_increment: false,
+                default_value: c.default_value,
+                comment: c.comment,
+            })
+            .collect(),
+        indexes: Vec::new(),
+        foreign_keys: Vec::new(),
+    })
+}
+
+pub fn generate_create_table_sql(
+    database: &str,
+    draft: &TableDesignDraft,
+) -> Result<Vec<String>, AppError> {
+    if draft.columns.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Table must have at least one column".into(),
+        ));
+    }
+    ensure_ch_unique_columns(draft)?;
+    let qualified = format!(
+        "{}.{}",
+        quote_mysql_ident(database.trim())?,
+        quote_mysql_ident(draft.name.trim())?
+    );
+    let mut defs = Vec::with_capacity(draft.columns.len());
+    let mut pk_cols = Vec::new();
+    for col in &draft.columns {
+        defs.push(format_ch_col_def(col)?);
+        if col.primary_key {
+            pk_cols.push(quote_mysql_ident(col.name.trim())?);
+        }
+    }
+    let engine = validate_ch_engine(&draft.engine)?;
+    let order_by = if pk_cols.is_empty() {
+        "tuple()".to_string()
+    } else {
+        format!("({})", pk_cols.join(", "))
+    };
+    let comment_clause = if draft.comment.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" COMMENT '{}'", escape_ch_string_literal(draft.comment.trim()))
+    };
+    let sql = if engine.to_ascii_uppercase().contains("MERGETREE") {
+        format!(
+            "CREATE TABLE {qualified} ({}) ENGINE = {engine} ORDER BY {order_by}{comment_clause};",
+            defs.join(", ")
+        )
+    } else {
+        format!(
+            "CREATE TABLE {qualified} ({}) ENGINE = {engine}{comment_clause};",
+            defs.join(", ")
+        )
+    };
+    Ok(vec![sql])
+}
+
+pub fn generate_alter_table_sql(
+    database: &str,
+    original: &TableDesignDraft,
+    draft: &TableDesignDraft,
+) -> Result<Vec<String>, AppError> {
+    ensure_ch_unique_columns(draft)?;
+    let db_q = quote_mysql_ident(database.trim())?;
+    let old_name = original.name.trim();
+    let new_name = draft.name.trim();
+    let mut cur_name = old_name;
+    let mut stmts = Vec::new();
+
+    if old_name != new_name {
+        stmts.push(format!(
+            "RENAME TABLE {db_q}.{} TO {db_q}.{};",
+            quote_mysql_ident(old_name)?,
+            quote_mysql_ident(new_name)?
+        ));
+        cur_name = new_name;
+    }
+    let qualified = format!("{db_q}.{}", quote_mysql_ident(cur_name)?);
+
+    let kept_orig_cols: std::collections::HashSet<&str> = draft
+        .columns
+        .iter()
+        .filter_map(|c| c.original_name.as_deref())
+        .collect();
+    for old_col in &original.columns {
+        if !kept_orig_cols.contains(old_col.name.as_str()) {
+            stmts.push(format!(
+                "ALTER TABLE {qualified} DROP COLUMN {};",
+                quote_mysql_ident(old_col.name.trim())?
+            ));
+        }
+    }
+
+    for col in &draft.columns {
+        if let Some(orig_name) = col.original_name.as_deref() {
+            let Some(prev) = original.columns.iter().find(|c| c.name == orig_name) else {
+                stmts.push(format!(
+                    "ALTER TABLE {qualified} ADD COLUMN {};",
+                    format_ch_col_def(col)?
+                ));
+                continue;
+            };
+            if prev.name != col.name {
+                stmts.push(format!(
+                    "ALTER TABLE {qualified} RENAME COLUMN {} TO {};",
+                    quote_mysql_ident(prev.name.trim())?,
+                    quote_mysql_ident(col.name.trim())?
+                ));
+            }
+            let prev_ty = effective_ch_type(&prev.column_type, prev.nullable, prev.primary_key)
+                .unwrap_or_else(|_| prev.column_type.clone());
+            let next_ty = effective_ch_type(&col.column_type, col.nullable, col.primary_key)?;
+            if prev_ty != next_ty
+                || prev.default_value != col.default_value
+                || prev.comment != col.comment
+            {
+                stmts.push(format!(
+                    "ALTER TABLE {qualified} MODIFY COLUMN {};",
+                    format_ch_col_def(col)?
+                ));
+            }
+        } else {
+            stmts.push(format!(
+                "ALTER TABLE {qualified} ADD COLUMN {};",
+                format_ch_col_def(col)?
+            ));
+        }
+    }
+
+    if original.comment.trim() != draft.comment.trim() {
+        stmts.push(format!(
+            "ALTER TABLE {qualified} MODIFY COMMENT '{}';",
+            escape_ch_string_literal(draft.comment.trim())
+        ));
+    }
+
+    Ok(stmts)
+}
+
+pub async fn apply_table_design(
+    handle: &ClickHouseHandle,
+    read_only: bool,
+    database: &str,
+    original: Option<&TableDesignDraft>,
+    draft: &TableDesignDraft,
+) -> Result<Vec<String>, AppError> {
+    if read_only {
+        return Err(AppError::InvalidInput(
+            "Connection is read-only; table design DDL is blocked".into(),
+        ));
+    }
+    let stmts = match original {
+        Some(orig) => generate_alter_table_sql(database, orig, draft)?,
+        None => generate_create_table_sql(database, draft)?,
+    };
+    if !stmts.is_empty() {
+        execute_statements(handle, false, Some(database), &stmts, None, "ch-ddl").await?;
+    }
+    Ok(stmts)
+}
+
 pub fn build_filter_clause(filters: &[TableFilter]) -> Result<String, AppError> {
     if filters.is_empty() {
         return Ok(String::new());
@@ -1852,5 +2236,54 @@ mod tests {
         let cleanup_res = drop_database(&handle, &temp_db).await;
         suite_res.expect("clickhouse live e2e suite failed");
         cleanup_res.expect("failed to drop temporary clickhouse e2e database");
+    }
+
+    #[test]
+    fn generates_and_validates_clickhouse_table_design_ddl() {
+        let draft = TableDesignDraft {
+            name: "events".into(),
+            engine: "MergeTree()".into(),
+            charset: String::new(),
+            collation: String::new(),
+            comment: "app events".into(),
+            columns: vec![
+                ColumnDesign {
+                    original_name: None,
+                    name: "id".into(),
+                    column_type: "UInt64".into(),
+                    nullable: false,
+                    primary_key: true,
+                    auto_increment: false,
+                    default_value: None,
+                    comment: String::new(),
+                },
+                ColumnDesign {
+                    original_name: None,
+                    name: "payload".into(),
+                    column_type: "String".into(),
+                    nullable: true,
+                    primary_key: false,
+                    auto_increment: false,
+                    default_value: None,
+                    comment: "raw".into(),
+                },
+            ],
+            indexes: vec![],
+            foreign_keys: vec![],
+        };
+        let create_sql = generate_create_table_sql("analytics", &draft).unwrap();
+        assert!(create_sql[0].contains("CREATE TABLE `analytics`.`events`"));
+        assert!(create_sql[0].contains("`payload` Nullable(String) COMMENT 'raw'"));
+        assert!(create_sql[0].contains("ENGINE = MergeTree() ORDER BY (`id`) COMMENT 'app events'"));
+
+        let mut evil = draft.clone();
+        evil.engine = "MergeTree(); DROP TABLE x--".into();
+        assert!(generate_create_table_sql("analytics", &evil).is_err());
+
+        assert!(validate_ch_column_type("String' OR 1=1").is_err());
+        assert!(validate_ch_column_type("Enum8('a'=1, 'b'=2").is_err());
+        let mut dup = draft;
+        dup.columns.push(dup.columns[0].clone());
+        assert!(generate_create_table_sql("analytics", &dup).is_err());
     }
 }

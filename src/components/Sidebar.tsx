@@ -765,7 +765,7 @@ export function Sidebar() {
               },
             ]
           : [
-              ...(isOltp
+              ...(isOltp || dbType === "mssql" || dbType === "clickhouse"
                 ? [
                     {
                       label: t("sidebar.ctxNewTable"),
@@ -824,6 +824,20 @@ export function Sidebar() {
                       icon: <Repeat2 className="h-3.5 w-3.5" />,
                       onClick: () =>
                         openDataDiffTab({
+                          connectionId: connId,
+                          database: db,
+                          schema,
+                        }),
+                    },
+                  ]
+                : []),
+              ...(dbType === "mssql" || dbType === "clickhouse"
+                ? [
+                    {
+                      label: t("sidebar.ctxCompareSchema"),
+                      icon: <GitCompareArrows className="h-3.5 w-3.5" />,
+                      onClick: () =>
+                        openSchemaDiffTab({
                           connectionId: connId,
                           database: db,
                           schema,
@@ -946,7 +960,7 @@ export function Sidebar() {
           void openTableTab(connId, db, table, schema);
         },
       },
-      ...(!isView && isOltp
+      ...(!isView && (isOltp || dbType === "mssql" || dbType === "clickhouse")
         ? [
             {
               label: t("sidebar.ctxDesignTable"),

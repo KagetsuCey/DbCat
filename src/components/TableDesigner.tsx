@@ -45,6 +45,34 @@ const PG_TYPE_PRESETS = [
 
 const SQLITE_TYPE_PRESETS = ["INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC"];
 
+const MSSQL_TYPE_PRESETS = [
+  "INT",
+  "BIGINT",
+  "BIT",
+  "NVARCHAR(255)",
+  "NVARCHAR(MAX)",
+  "DECIMAL(10,2)",
+  "FLOAT",
+  "DATETIME2",
+  "DATE",
+  "UNIQUEIDENTIFIER",
+  "VARBINARY(MAX)",
+];
+
+const CLICKHOUSE_TYPE_PRESETS = [
+  "UInt64",
+  "Int64",
+  "Int32",
+  "String",
+  "Float64",
+  "Decimal(18,4)",
+  "Bool",
+  "DateTime64(3)",
+  "Date",
+  "UUID",
+  "LowCardinality(String)",
+];
+
 const FK_RULES = ["RESTRICT", "CASCADE", "SET NULL", "NO ACTION"];
 
 export function TableDesigner({ tab }: { tab: DesignerTab }) {
@@ -57,11 +85,17 @@ export function TableDesigner({ tab }: { tab: DesignerTab }) {
   const dbType = conn?.db_type;
   const isPostgres = dbType === "postgres";
   const isSqlite = dbType === "sqlite";
+  const isMssql = dbType === "mssql";
+  const isClickhouse = dbType === "clickhouse";
   const typePresets = isPostgres
     ? PG_TYPE_PRESETS
     : isSqlite
       ? SQLITE_TYPE_PRESETS
-      : MYSQL_TYPE_PRESETS;
+      : isMssql
+        ? MSSQL_TYPE_PRESETS
+        : isClickhouse
+          ? CLICKHOUSE_TYPE_PRESETS
+          : MYSQL_TYPE_PRESETS;
 
   const [section, setSection] = useState<DesignerSection>("columns");
   const [previewSql, setPreviewSql] = useState<string[]>([]);
@@ -107,7 +141,15 @@ export function TableDesigner({ tab }: { tab: DesignerTab }) {
         {
           original_name: null,
           name: `col_${draft.columns.length + 1}`,
-          column_type: isPostgres ? "text" : isSqlite ? "TEXT" : "VARCHAR(255)",
+          column_type: isPostgres
+            ? "text"
+            : isSqlite
+              ? "TEXT"
+              : isMssql
+                ? "NVARCHAR(255)"
+                : isClickhouse
+                  ? "String"
+                  : "VARCHAR(255)",
           nullable: true,
           primary_key: false,
           auto_increment: false,
@@ -231,8 +273,8 @@ export function TableDesigner({ tab }: { tab: DesignerTab }) {
           />
         </label>
 
-        {!isPostgres && !isSqlite && (
-          <label className="w-28">
+        {!isPostgres && !isSqlite && !isMssql && (
+          <label className="w-36">
             <span className="mb-1 block" style={{ color: "var(--text-secondary)" }}>
               {t("designer.engine")}
             </span>
@@ -242,14 +284,30 @@ export function TableDesigner({ tab }: { tab: DesignerTab }) {
               className="w-full rounded border px-2 py-1 font-mono outline-none"
               style={inputStyle}
             >
-              <option value="InnoDB">InnoDB</option>
-              <option value="MyISAM">MyISAM</option>
-              <option value="MEMORY">MEMORY</option>
+              {isClickhouse ? (
+                <>
+                  {!["MergeTree()", "ReplacingMergeTree()", "SummingMergeTree()", "Log", "Memory"].includes(
+                    draft.engine,
+                  ) &&
+                    draft.engine && <option value={draft.engine}>{draft.engine}</option>}
+                  <option value="MergeTree()">MergeTree()</option>
+                  <option value="ReplacingMergeTree()">ReplacingMergeTree()</option>
+                  <option value="SummingMergeTree()">SummingMergeTree()</option>
+                  <option value="Log">Log</option>
+                  <option value="Memory">Memory</option>
+                </>
+              ) : (
+                <>
+                  <option value="InnoDB">InnoDB</option>
+                  <option value="MyISAM">MyISAM</option>
+                  <option value="MEMORY">MEMORY</option>
+                </>
+              )}
             </select>
           </label>
         )}
 
-        {!isSqlite && (
+        {!isSqlite && !isMssql && (
           <label className="min-w-48 flex-1">
             <span className="mb-1 block" style={{ color: "var(--text-secondary)" }}>
               {t("designer.comment")}
@@ -323,8 +381,12 @@ export function TableDesigner({ tab }: { tab: DesignerTab }) {
         {(
           [
             ["columns", `${t("designer.columnsTab")} (${draft.columns.length})`],
-            ["indexes", `${t("designer.indexesTab")} (${draft.indexes.length})`],
-            ["foreign_keys", `${t("designer.foreignKeysTab")} (${draft.foreign_keys.length})`],
+            ...(!isClickhouse
+              ? ([
+                  ["indexes", `${t("designer.indexesTab")} (${draft.indexes.length})`],
+                  ["foreign_keys", `${t("designer.foreignKeysTab")} (${draft.foreign_keys.length})`],
+                ] as [DesignerSection, string][])
+              : []),
             ["sql", t("designer.sqlPreviewTab")],
           ] as [DesignerSection, string][]
         ).map(([key, label]) => (

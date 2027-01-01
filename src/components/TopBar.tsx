@@ -12,6 +12,7 @@ import {
   Repeat2,
   Languages,
   ListChecks,
+  Lock,
   Moon,
   Palette,
   PanelBottom,
@@ -63,6 +64,7 @@ export function TopBar() {
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
   const openNewConnectionModal = useWorkbenchStore((s) => s.openNewConnectionModal);
   const openSecurityModal = useWorkbenchStore((s) => s.openSecurityModal);
+  const lockVaultAction = useWorkbenchStore((s) => s.lockVaultAction);
   const openMcpModal = useWorkbenchStore((s) => s.openMcpModal);
   const mcpRunning = useWorkbenchStore((s) => s.mcpRunning);
   const aiSidebarOpen = useWorkbenchStore((s) => s.aiSidebarOpen);
@@ -234,11 +236,7 @@ export function TopBar() {
           onClick={() => openSchemaDiffTab()}
           disabled={
             !connections.some(
-              (c) =>
-                c.db_type !== "redis" &&
-                c.db_type !== "clickhouse" &&
-                c.db_type !== "mssql" &&
-                c.db_type !== "mongodb",
+              (c) => c.db_type !== "redis" && c.db_type !== "mongodb",
             )
           }
           title={t("topBar.schemaDiff")}
@@ -395,6 +393,21 @@ export function TopBar() {
         >
           <Shield className="h-4 w-4" />
         </button>
+
+        {isMasterVault && (
+          <button
+            type="button"
+            onClick={() => void lockVaultAction()}
+            title={t("topBar.lockVault")}
+            className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md"
+            style={{
+              color: "var(--warning)",
+              backgroundColor: "rgba(245,158,11,0.10)",
+            }}
+          >
+            <Lock className="h-4 w-4" />
+          </button>
+        )}
 
         <div ref={accentMenuRef} className="relative">
           <button

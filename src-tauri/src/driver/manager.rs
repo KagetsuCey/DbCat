@@ -256,6 +256,21 @@ impl ConnectionManager {
         guard.get(connection_id).cloned()
     }
 
+    /// Closes all active connections and clears running query handles (used on manual vault lock).
+    pub async fn disconnect_all(&self) {
+        let conns: Vec<ActiveConnection> = {
+            let mut guard = self.connections.write().await;
+            guard.drain().map(|(_, v)| v).collect()
+        };
+        {
+            let mut rq = self.running_queries.write().await;
+            rq.clear();
+        }
+        for active in conns {
+            active.close().await;
+        }
+    }
+
     pub async fn register_running_query(&self, query_id: String, handle: CancelHandle) {
         let mut guard = self.running_queries.write().await;
         guard.insert(query_id, handle);

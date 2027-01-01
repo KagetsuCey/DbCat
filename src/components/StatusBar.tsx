@@ -40,6 +40,7 @@ export function StatusBar() {
   const openMcpModal = useWorkbenchStore((s) => s.openMcpModal);
   const vaultMode = useWorkbenchStore((s) => s.vaultStatus?.mode);
   const openSecurityModal = useWorkbenchStore((s) => s.openSecurityModal);
+  const lockVaultAction = useWorkbenchStore((s) => s.lockVaultAction);
   const isMasterVault = vaultMode === "master_password";
 
   return (
@@ -133,6 +134,18 @@ export function StatusBar() {
           )}
           <span>{isMasterVault ? t("statusBar.vaultMaster") : t("statusBar.vaultPortable")}</span>
         </button>
+
+        {isMasterVault && (
+          <button
+            type="button"
+            onClick={() => void lockVaultAction()}
+            title={t("topBar.lockVault")}
+            className="dbcat-icon-btn inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px]"
+            style={{ color: "var(--warning)" }}
+          >
+            <Lock className="h-3 w-3" />
+          </button>
+        )}
 
         <span className="font-mono text-[11px]" style={{ color: "var(--text-muted)" }}>
           v{runtimeInfo?.app_version ?? "0.1.0"}

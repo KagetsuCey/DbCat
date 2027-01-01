@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use russh::client::{self, Handle, Handler};
 use russh::keys::{load_secret_key, HashAlg, PrivateKeyWithHashAlg};
+use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Mutex, Semaphore};
 use tokio::task::{JoinHandle, JoinSet};
@@ -71,6 +72,67 @@ fn verify_or_record_host_key(
         persist_known_hosts(p, &map);
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SshKnownHost {
+    pub endpoint: String,
+    pub fingerprint: String,
+}
+
+pub fn list_known_hosts() -> Result<Vec<SshKnownHost>, AppError> {
+    let map = known_hosts_store()
+        .lock()
+        .map_err(|_| AppError::Storage("SSH known_hosts lock poisoned".into()))?;
+    Ok(map
+        .iter()
+        .map(|(endpoint, fingerprint)| SshKnownHost {
+            endpoint: endpoint.clone(),
+            fingerprint: fingerprint.clone(),
+        })
+        .collect())
+}
+
+fn remove_known_host_with_path(
+    endpoint: &str,
+    path_override: Option<&Path>,
+) -> Result<bool, AppError> {
+    let key = endpoint.trim().to_ascii_lowercase();
+    if key.is_empty() {
+        return Err(AppError::InvalidInput(
+            "SSH host endpoint cannot be empty".into(),
+        ));
+    }
+    let mut map = known_hosts_store()
+        .lock()
+        .map_err(|_| AppError::Storage("SSH known_hosts lock poisoned".into()))?;
+    let removed = map.remove(&key).is_some() || map.remove(endpoint.trim()).is_some();
+    if removed {
+        if let Some(p) = path_override.or_else(|| KNOWN_HOSTS_PATH.get().map(PathBuf::as_path)) {
+            persist_known_hosts(p, &map);
+        }
+    }
+    Ok(removed)
+}
+
+pub fn remove_known_host(endpoint: &str) -> Result<bool, AppError> {
+    remove_known_host_with_path(endpoint, None)
+}
+
+fn clear_known_hosts_with_path(path_override: Option<&Path>) -> Result<usize, AppError> {
+    let mut map = known_hosts_store()
+        .lock()
+        .map_err(|_| AppError::Storage("SSH known_hosts lock poisoned".into()))?;
+    let count = map.len();
+    map.clear();
+    if let Some(p) = path_override.or_else(|| KNOWN_HOSTS_PATH.get().map(PathBuf::as_path)) {
+        persist_known_hosts(p, &map);
+    }
+    Ok(count)
+}
+
+pub fn clear_known_hosts() -> Result<usize, AppError> {
+    clear_known_hosts_with_path(None)
 }
 
 struct ClientHandler {
@@ -417,6 +479,10 @@ mod tests {
         let err = verify_or_record_host_key(&ep, "SHA256:MITM", Some(&file)).unwrap_err();
         assert!(err.contains("mismatch"));
         assert!(file.exists());
+        let listed = list_known_hosts().unwrap();
+        assert!(listed.iter().any(|h| h.endpoint == ep && h.fingerprint == "SHA256:abc"));
+        assert!(remove_known_host_with_path(&ep, Some(&file)).unwrap());
+        assert!(!remove_known_host_with_path(&ep, Some(&file)).unwrap());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -159,9 +159,9 @@
 - [x] **Direct Cross-Engine Data Transfer Wizard**: `transfer_data_direct` (`driver/data_transfer.rs`) streaming table or custom single read-only SQL rows directly between any two SQL connections with auto `CREATE TABLE`, optional `TRUNCATE`/`DELETE`, batched inserts, and cooperative progress/cancellation (`DataTransferModal`).
 - [x] **Query Result Pinning & Result Set Diff**: Pin up to 8 live result sets per query tab (`Pin #N`), compare any 2 live or pinned result sets by row index or key column (`src/lib/resultDiff.ts`), and inspect highlighted cell-level diffs (`ResultDiffView`).
 
-### Milestone P7B — Engine Parity & Security Visibility (Planned)
-- [ ] **MSSQL & ClickHouse Parity**: Complete remaining visual Table Designer (`CREATE`/`ALTER`) and cross-engine diff/ER parity edges for SQL Server and ClickHouse.
-- [ ] **Security & Vault Controls**: SSH `known_hosts` management UI (list/inspect/remove TOFU host keys) and manual Vault Lock button in `TopBar`/`StatusBar`.
+### Milestone P7B — Engine Parity & Security Visibility (Completed)
+- [x] **MSSQL & ClickHouse Parity**: Complete visual Table Designer (`CREATE`/`ALTER` DDL generation, strict validation, engine-specific presets & `TableDesigner` UI) and Schema Diff parity (tables & views) for SQL Server and ClickHouse.
+- [x] **Security & Vault Controls**: SSH `known_hosts` management UI in `SecurityModal` (`list/remove/clear_ssh_known_hosts`) and manual Vault Lock (`lock_vault` disconnecting active connections and zeroizing DEK) surfaced in `SecurityModal`, `TopBar`, `StatusBar`, and `CommandPalette`.
 
 ### Milestone P7C — Real-Time Server Diagnostics (Planned)
 - [ ] **Live Server Monitor**: Lightweight zero-dependency SVG real-time dashboards (QPS, connections, memory, replication/cache hit ratio) for MySQL/MariaDB, PostgreSQL, Redis, ClickHouse, MSSQL, and MongoDB.
