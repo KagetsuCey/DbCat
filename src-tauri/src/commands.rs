@@ -327,7 +327,10 @@ pub async fn disable_master_password(
 
 #[tauri::command]
 pub fn get_settings(state: State<'_, AppState>) -> Result<HashMap<String, String>, AppError> {
-    state.storage.get_all_settings()
+    let mut map = state.storage.get_all_settings()?;
+    map.remove(crate::mcp::SETTING_MCP_TOKEN_ENC);
+    map.remove(crate::mcp::SETTING_MCP_OAUTH_GRANTS_ENC);
+    Ok(map)
 }
 
 #[tauri::command]
@@ -2090,4 +2093,90 @@ pub async fn generate_mock_data(
         );
     }
     res
+}
+
+// ---------- Milestone 5A: Local MCP Server ----------
+
+#[tauri::command]
+pub async fn get_mcp_status(
+    state: State<'_, AppState>,
+) -> Result<crate::mcp::McpStatus, AppError> {
+    ensure_unlocked(&state)?;
+    Ok(state.mcp.status().await)
+}
+
+#[tauri::command]
+pub fn get_mcp_token(state: State<'_, AppState>) -> Result<String, AppError> {
+    ensure_unlocked(&state)?;
+    state.mcp.ensure_token()
+}
+
+#[tauri::command]
+pub async fn update_mcp_config(
+    state: State<'_, AppState>,
+    config: crate::mcp::McpConfig,
+) -> Result<crate::mcp::McpStatus, AppError> {
+    ensure_unlocked(&state)?;
+    state.mcp.update_config(config).await
+}
+
+#[tauri::command]
+pub async fn start_mcp_server(
+    state: State<'_, AppState>,
+) -> Result<crate::mcp::McpStatus, AppError> {
+    ensure_unlocked(&state)?;
+    state.mcp.start().await
+}
+
+#[tauri::command]
+pub async fn stop_mcp_server(
+    state: State<'_, AppState>,
+) -> Result<crate::mcp::McpStatus, AppError> {
+    ensure_unlocked(&state)?;
+    state.mcp.stop().await;
+    Ok(state.mcp.status().await)
+}
+
+#[tauri::command]
+pub async fn rotate_mcp_token(state: State<'_, AppState>) -> Result<String, AppError> {
+    ensure_unlocked(&state)?;
+    state.mcp.rotate_token()
+}
+
+#[tauri::command]
+pub async fn list_mcp_audit_logs(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::mcp::McpAuditEntry>, AppError> {
+    ensure_unlocked(&state)?;
+    Ok(state.mcp.list_audit_logs().await)
+}
+
+#[tauri::command]
+pub async fn clear_mcp_audit_logs(state: State<'_, AppState>) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
+    state.mcp.clear_audit_logs().await;
+    Ok(())
+}
+
+#[tauri::command]
+pub fn list_mcp_oauth_grants(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::mcp::McpOAuthGrantSummary>, AppError> {
+    ensure_unlocked(&state)?;
+    state.mcp.list_oauth_grants()
+}
+
+#[tauri::command]
+pub fn revoke_mcp_oauth_grant(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<bool, AppError> {
+    ensure_unlocked(&state)?;
+    state.mcp.revoke_oauth_grant(&id)
+}
+
+#[tauri::command]
+pub fn revoke_all_mcp_oauth_grants(state: State<'_, AppState>) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
+    state.mcp.revoke_all_oauth_grants()
 }

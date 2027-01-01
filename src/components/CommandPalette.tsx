@@ -10,6 +10,7 @@ import {
   GitFork,
   Languages,
   Moon,
+  Plug,
   Plus,
   Search,
   Server,
@@ -45,6 +46,7 @@ export function CommandPalette() {
   const openSchemaDiffTab = useWorkbenchStore((s) => s.openSchemaDiffTab);
   const openErDiagramTab = useWorkbenchStore((s) => s.openErDiagramTab);
   const openNcxModal = useWorkbenchStore((s) => s.openNcxModal);
+  const openMcpModal = useWorkbenchStore((s) => s.openMcpModal);
   const openSecurityModal = useWorkbenchStore((s) => s.openSecurityModal);
   const toggleTheme = useWorkbenchStore((s) => s.toggleTheme);
   const toggleLocale = useWorkbenchStore((s) => s.toggleLocale);
@@ -128,6 +130,13 @@ export function CommandPalette() {
         label: t("palette.actionImportNcx"),
         icon: <FolderInput className="h-3.5 w-3.5" />,
         run: () => openNcxModal(),
+      },
+      {
+        id: "act-mcp",
+        category: t("palette.catActions"),
+        label: t("palette.actionMcpServer"),
+        icon: <Plug className="h-3.5 w-3.5" />,
+        run: () => openMcpModal(),
       },
       {
         id: "act-security",
@@ -253,6 +262,7 @@ export function CommandPalette() {
     openSchemaDiffTab,
     openErDiagramTab,
     openNcxModal,
+    openMcpModal,
     openSecurityModal,
     toggleTheme,
     toggleLocale,

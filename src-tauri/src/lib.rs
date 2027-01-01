@@ -2,6 +2,7 @@ mod commands;
 mod crypto;
 mod driver;
 mod error;
+mod mcp;
 mod navicat;
 mod portable;
 mod storage;
@@ -15,15 +16,17 @@ use tracing_subscriber::EnvFilter;
 use crate::crypto::LocalVault;
 use crate::driver::manager::ConnectionManager;
 use crate::driver::transfer::TransferManager;
+use crate::mcp::McpServerManager;
 use crate::portable::PortablePaths;
 use crate::storage::LocalStorage;
 
 pub struct AppState {
     pub paths: PortablePaths,
     pub vault: Arc<LocalVault>,
-    pub storage: LocalStorage,
+    pub storage: Arc<LocalStorage>,
     pub connections: ConnectionManager,
     pub transfers: TransferManager,
+    pub mcp: McpServerManager,
     _log_guard: WorkerGuard,
 }
 
@@ -59,10 +62,14 @@ pub fn run() {
     let vault = Arc::new(
         LocalVault::load_or_create(&paths.key_path).expect("Failed to initialize local vault"),
     );
-    let storage =
-        LocalStorage::open(&paths.db_path).expect("Failed to initialize local SQLite storage");
+    let storage = Arc::new(
+        LocalStorage::open(&paths.db_path).expect("Failed to initialize local SQLite storage"),
+    );
     let connections = ConnectionManager::new();
     let transfers = TransferManager::new();
+    let mcp = McpServerManager::new(vault.clone(), storage.clone(), connections.clone());
+    let mcp_for_setup = mcp.clone();
+    let vault_for_setup = vault.clone();
 
     let webview_dir = paths.webview_dir.clone();
     let app_state = AppState {
@@ -71,6 +78,7 @@ pub fn run() {
         storage,
         connections,
         transfers,
+        mcp,
         _log_guard: log_guard,
     };
 
@@ -144,6 +152,17 @@ pub fn run() {
             commands::infer_mock_rules,
             commands::preview_mock_data,
             commands::generate_mock_data,
+            commands::get_mcp_status,
+            commands::get_mcp_token,
+            commands::update_mcp_config,
+            commands::start_mcp_server,
+            commands::stop_mcp_server,
+            commands::rotate_mcp_token,
+            commands::list_mcp_audit_logs,
+            commands::clear_mcp_audit_logs,
+            commands::list_mcp_oauth_grants,
+            commands::revoke_mcp_oauth_grant,
+            commands::revoke_all_mcp_oauth_grants,
         ])
         .setup(move |app| {
             // Programmatically create the main window so WebView2 user data is strictly
@@ -154,6 +173,15 @@ pub fn run() {
                 .min_inner_size(960.0, 620.0)
                 .data_directory(webview_dir.clone())
                 .build()?;
+
+            if !vault_for_setup.status().is_locked && mcp_for_setup.get_saved_config().auto_start {
+                let m = mcp_for_setup.clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(err) = m.start().await {
+                        tracing::warn!(error = %err, "Failed to auto-start MCP server");
+                    }
+                });
+            }
             Ok(())
         })
         .run(tauri::generate_context!())

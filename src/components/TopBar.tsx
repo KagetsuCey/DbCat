@@ -9,6 +9,7 @@ import {
   Moon,
   PanelBottom,
   PanelLeft,
+  Plug,
   Plus,
   Search,
   Shield,
@@ -29,6 +30,8 @@ export function TopBar() {
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
   const openNewConnectionModal = useWorkbenchStore((s) => s.openNewConnectionModal);
   const openSecurityModal = useWorkbenchStore((s) => s.openSecurityModal);
+  const openMcpModal = useWorkbenchStore((s) => s.openMcpModal);
+  const mcpRunning = useWorkbenchStore((s) => s.mcpRunning);
   const openCommandPalette = useWorkbenchStore((s) => s.openCommandPalette);
   const openSnippetsModal = useWorkbenchStore((s) => s.openSnippetsModal);
   const openProcesslistModal = useWorkbenchStore((s) => s.openProcesslistModal);
@@ -202,6 +205,25 @@ export function TopBar() {
           }}
         >
           <PanelBottom className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={openMcpModal}
+          title={t("topBar.mcpServer")}
+          className="relative flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors"
+          style={{
+            color: mcpRunning ? "var(--success)" : "var(--text-secondary)",
+            backgroundColor: mcpRunning ? "rgba(34,197,94,0.12)" : "transparent",
+          }}
+        >
+          <Plug className="h-4 w-4" />
+          {mcpRunning && (
+            <span
+              className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full"
+              style={{ backgroundColor: "var(--success)" }}
+            />
+          )}
         </button>
 
         <button

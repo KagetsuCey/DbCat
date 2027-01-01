@@ -78,7 +78,16 @@
 - ClickHouse, MongoDB, SQL Server.
 - Data sync between heterogeneous tables/databases.
 
-## Phase 5 — AI-Native Capabilities
-- Schema-aware Text-to-SQL generation.
-- Query diagnostics & index recommendations based on `EXPLAIN`.
-- One-click error explanation and SQL fix diffs.
+## Phase 5 — AI-Native Capabilities & MCP
+
+### Milestone 5A — Local MCP Server (Completed)
+- [x] Zero-extra-crate pure-Rust loopback Streamable HTTP (`2025-03-26`) JSON-RPC 2.0 MCP Server (`mcp.rs`) bound strictly to `127.0.0.1:<port>`.
+- [x] Dual authentication: **OAuth 2.1 + PKCE (`S256`) + Dynamic Client Registration** (browser consent page with CSRF & `Origin` protection, RFC 9728 / RFC 8414 discovery, loopback & desktop IDE redirect URI allowlist, encrypted grant persistence & instant revocation) and static `Bearer` token.
+- [x] Security hardening: `Origin` CSRF rejection on `/mcp`, `Host` DNS-rebinding validation on all endpoints, constant-time token comparison, `LocalVault` lock check, connection allowlist, forced read-only toggle (default ON), and unconditional destructive SQL blocking.
+- [x] 10 exposed MCP tools: `list_connections`, `list_databases`, `list_schemas`, `list_objects`, `get_table_schema`, `execute_sql`, `explain_sql`, `compare_schemas`, `get_er_diagram`, `redis_inspect`.
+- [x] Lazy-loaded `McpModal` UI with Start/Stop, config persistence, auto-start on launch, token reveal/copy/rotate, **OAuth 2.1 URL-only / Claude Code / Bearer** client snippets, authorized OAuth client revocation, and live call audit logs.
+
+### Upcoming Milestones
+- **Milestone 5B — AI Provider Foundation**: Multi-provider pure-Rust HTTP/SSE client (OpenAI-compatible / DeepSeek / Ollama / Anthropic / Gemini) with `LocalVault`-encrypted API keys and proxy reuse.
+- **Milestone 5C — Schema-Aware Text-to-SQL & Inline Editor Assistant**: Dialect-aware SQL & Redis command generation, explain/rewrite with Diff preview.
+- **Milestone 5D — Error Diagnostics & `EXPLAIN` Optimization**: One-click SQL error fix diffs and index/query recommendations.

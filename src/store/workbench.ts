@@ -30,6 +30,7 @@ import {
   explainSql,
   formatIpcError,
   getRuntimeInfo,
+  getMcpStatus,
   getSettings,
   getTableDdl,
   getTableDesign,
@@ -342,6 +343,8 @@ interface WorkbenchState {
   exportModal: ExportModalTarget | null;
   importModal: ImportModalTarget | null;
   mockDataModal: MockDataModalTarget | null;
+  mcpModalOpen: boolean;
+  mcpRunning: boolean;
   ncxModalOpen: boolean;
   snippets: SqlSnippet[];
   snippetsModalOpen: boolean;
@@ -379,6 +382,10 @@ interface WorkbenchState {
   closeImportModal: () => void;
   openMockDataModal: (target: MockDataModalTarget) => void;
   closeMockDataModal: () => void;
+  openMcpModal: () => void;
+  closeMcpModal: () => void;
+  setMcpRunning: (running: boolean) => void;
+  refreshMcpStatus: () => Promise<void>;
   openNcxModal: () => void;
   closeNcxModal: () => void;
   refreshSnippets: () => Promise<void>;
@@ -493,6 +500,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   exportModal: null,
   importModal: null,
   mockDataModal: null,
+  mcpModalOpen: false,
+  mcpRunning: false,
   ncxModalOpen: false,
   snippets: [],
   snippetsModalOpen: false,
@@ -561,6 +570,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           },
         ],
       }));
+      if (!vaultStatus.is_locked) {
+        void get().refreshMcpStatus();
+      }
     } catch (err) {
       get().addLogKey("error", "logs.hydrateFailed", { error: formatIpcError(err) });
     } finally {
@@ -576,6 +588,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         listSnippets(),
       ]);
       set({ connections, queryHistory: history, snippets });
+      void get().refreshMcpStatus();
     } catch (err) {
       get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
     }
@@ -646,6 +659,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   closeImportModal: () => set({ importModal: null }),
   openMockDataModal: (target) => set({ mockDataModal: target }),
   closeMockDataModal: () => set({ mockDataModal: null }),
+  openMcpModal: () => set({ mcpModalOpen: true }),
+  closeMcpModal: () => set({ mcpModalOpen: false }),
+  setMcpRunning: (running) => set({ mcpRunning: running }),
+  refreshMcpStatus: async () => {
+    try {
+      const st = await getMcpStatus();
+      set({ mcpRunning: st.running });
+    } catch {
+      set({ mcpRunning: false });
+    }
+  },
   openNcxModal: () => set({ ncxModalOpen: true }),
   closeNcxModal: () => set({ ncxModalOpen: false }),
 

@@ -1528,3 +1528,99 @@ export async function generateMockData(params: {
     taskId: params.taskId,
   });
 }
+
+// ---------- Milestone 5A: Local MCP Server ----------
+
+export interface McpConfig {
+  port: number;
+  auto_start: boolean;
+  read_only: boolean;
+  max_rows: number;
+  allowed_connection_ids: string[];
+}
+
+export interface McpStatus {
+  running: boolean;
+  endpoint_url: string;
+  config: McpConfig;
+  has_token: boolean;
+  token_preview: string;
+  request_count: number;
+  last_error: string | null;
+}
+
+export interface McpAuditEntry {
+  id: number;
+  timestamp: string;
+  method: string;
+  tool: string | null;
+  connection_id: string | null;
+  summary: string;
+  ok: boolean;
+  duration_ms: number;
+  error: string | null;
+}
+
+export async function getMcpStatus(): Promise<McpStatus> {
+  requireTauri();
+  return invoke<McpStatus>("get_mcp_status");
+}
+
+export async function getMcpToken(): Promise<string> {
+  requireTauri();
+  return invoke<string>("get_mcp_token");
+}
+
+export async function updateMcpConfig(config: McpConfig): Promise<McpStatus> {
+  requireTauri();
+  return invoke<McpStatus>("update_mcp_config", { config });
+}
+
+export async function startMcpServer(): Promise<McpStatus> {
+  requireTauri();
+  return invoke<McpStatus>("start_mcp_server");
+}
+
+export async function stopMcpServer(): Promise<McpStatus> {
+  requireTauri();
+  return invoke<McpStatus>("stop_mcp_server");
+}
+
+export async function rotateMcpToken(): Promise<string> {
+  requireTauri();
+  return invoke<string>("rotate_mcp_token");
+}
+
+export async function listMcpAuditLogs(): Promise<McpAuditEntry[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<McpAuditEntry[]>("list_mcp_audit_logs");
+}
+
+export async function clearMcpAuditLogs(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke<void>("clear_mcp_audit_logs");
+}
+
+export interface McpOAuthGrantSummary {
+  id: string;
+  client_id: string;
+  client_name: string;
+  read_only: boolean;
+  created_at: string;
+  last_used_at: string | null;
+}
+
+export async function listMcpOAuthGrants(): Promise<McpOAuthGrantSummary[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<McpOAuthGrantSummary[]>("list_mcp_oauth_grants");
+}
+
+export async function revokeMcpOAuthGrant(id: string): Promise<boolean> {
+  requireTauri();
+  return invoke<boolean>("revoke_mcp_oauth_grant", { id });
+}
+
+export async function revokeAllMcpOAuthGrants(): Promise<void> {
+  requireTauri();
+  await invoke<void>("revoke_all_mcp_oauth_grants");
+}
