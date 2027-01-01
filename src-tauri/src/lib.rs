@@ -6,6 +6,7 @@ mod error;
 mod mcp;
 mod navicat;
 mod portable;
+mod scheduler;
 mod storage;
 mod workspace_bundle;
 
@@ -20,6 +21,7 @@ use crate::driver::manager::ConnectionManager;
 use crate::driver::transfer::TransferManager;
 use crate::mcp::McpServerManager;
 use crate::portable::PortablePaths;
+use crate::scheduler::TaskScheduler;
 use crate::storage::LocalStorage;
 
 pub struct AppState {
@@ -29,6 +31,7 @@ pub struct AppState {
     pub connections: ConnectionManager,
     pub transfers: TransferManager,
     pub mcp: McpServerManager,
+    pub scheduler: TaskScheduler,
     _log_guard: WorkerGuard,
 }
 
@@ -71,6 +74,13 @@ pub fn run() {
     let connections = ConnectionManager::new();
     let transfers = TransferManager::new();
     let mcp = McpServerManager::new(vault.clone(), storage.clone(), connections.clone());
+    let scheduler_enabled = storage
+        .get_setting(crate::scheduler::SETTING_SCHEDULER_ENABLED)
+        .ok()
+        .flatten()
+        .map(|v| v != "false" && v != "0")
+        .unwrap_or(true);
+    let scheduler = TaskScheduler::new(scheduler_enabled);
     let mcp_for_setup = mcp.clone();
     let vault_for_setup = vault.clone();
 
@@ -82,6 +92,7 @@ pub fn run() {
         connections,
         transfers,
         mcp,
+        scheduler,
         _log_guard: log_guard,
     };
 
@@ -207,6 +218,13 @@ pub fn run() {
             commands::list_task_runs,
             commands::clear_task_runs,
             commands::run_task_profile,
+            commands::list_task_schedules,
+            commands::save_task_schedule,
+            commands::delete_task_schedule,
+            commands::preview_cron_schedule,
+            commands::get_scheduler_status,
+            commands::set_scheduler_enabled,
+            commands::apply_task_retention,
             commands::list_db_users,
             commands::list_db_user_grants,
             commands::preview_user_management_sql,
@@ -243,6 +261,7 @@ pub fn run() {
                     }
                 });
             }
+            crate::scheduler::TaskScheduler::spawn_loop(app.handle().clone());
             Ok(())
         })
         .run(tauri::generate_context!())

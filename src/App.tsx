@@ -1,4 +1,5 @@
 import { Suspense, lazy, useEffect } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { BottomPanel } from "@/components/BottomPanel";
 import { ConnectionModal } from "@/components/ConnectionModal";
 import { DestructiveConfirmModal } from "@/components/DestructiveConfirmModal";
@@ -12,6 +13,7 @@ import { ToastContainer } from "@/components/ToastContainer";
 import { TopBar } from "@/components/TopBar";
 import { VaultUnlockScreen } from "@/components/VaultUnlockScreen";
 import { isModPressed } from "@/lib/platform";
+import type { TaskRunEvent } from "@/lib/ipc";
 import { openSqlFileDialog, saveActiveQueryTab } from "@/lib/sqlFileActions";
 import { flushWorkspaceSession, useWorkbenchStore } from "@/store/workbench";
 
@@ -94,6 +96,33 @@ export function App() {
     const onBeforeUnload = () => flushWorkspaceSession();
     window.addEventListener("beforeunload", onBeforeUnload);
     return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<TaskRunEvent>("task-run-event", (ev) => {
+      if (disposed) return;
+      const st = useWorkbenchStore.getState();
+      if (st.vaultStatus?.is_locked) return;
+      const p = ev.payload;
+      if (!p.scheduled) return;
+      if (p.status === "error" && p.notify_on_failure) {
+        const msg = `${p.profile_name}: ${p.error_message || "error"}`;
+        st.pushToast("error", msg, 6000);
+        st.addLogKey("error", "logs.actionFailed", { error: msg });
+      } else if (p.status === "success") {
+        const msg = `${p.profile_name}: ${p.summary || `${p.duration_ms}ms`}`;
+        st.pushToast("info", msg, 3500);
+      }
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   useEffect(() => {

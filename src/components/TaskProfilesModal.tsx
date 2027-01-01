@@ -1,11 +1,18 @@
 import { useEffect, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
+  ArrowDown,
+  ArrowUp,
+  Bell,
+  CalendarClock,
   CheckCircle2,
   Clock,
   FolderOpen,
+  GitBranch,
   ListChecks,
   Loader2,
+  Pause,
   Play,
   Plus,
   Save,
@@ -15,16 +22,26 @@ import {
 } from "lucide-react";
 import { useI18n } from "@/i18n";
 import {
+  type SchedulerStatus,
   type TaskProfile,
   type TaskProfileKind,
   type TaskRun,
+  type TaskRunEvent,
+  type TaskSchedule,
+  applyTaskRetention,
   clearTaskRuns,
   deleteTaskProfile,
+  deleteTaskSchedule,
   formatIpcError,
+  getSchedulerStatus,
   listTaskProfiles,
   listTaskRuns,
+  listTaskSchedules,
+  previewCronSchedule,
   runTaskProfile,
   saveTaskProfile,
+  saveTaskSchedule,
+  setSchedulerEnabled,
 } from "@/lib/ipc";
 import { useWorkbenchStore } from "@/store/workbench";
 
@@ -34,7 +51,19 @@ const TASK_KINDS: TaskProfileKind[] = [
   "export_sql_dump",
   "schema_diff",
   "data_diff",
+  "pipeline",
 ];
+
+const INTERVAL_PRESETS = [
+  { label: "1m", secs: 60 },
+  { label: "5m", secs: 300 },
+  { label: "15m", secs: 900 },
+  { label: "1h", secs: 3600 },
+  { label: "6h", secs: 21600 },
+  { label: "24h", secs: 86400 },
+];
+
+const CRON_PRESETS = ["*/5 * * * *", "0 * * * *", "0 2 * * *", "0 3 * * 1"];
 
 function defaultConfigForKind(kind: TaskProfileKind, connectionId?: string): Record<string, unknown> {
   const cid = connectionId ?? "";
@@ -49,6 +78,8 @@ function defaultConfigForKind(kind: TaskProfileKind, connectionId?: string): Rec
       return { source_connection_id: cid, source_database: "", source_schema: "", target_connection_id: cid, target_database: "", target_schema: "" };
     case "data_diff":
       return { source_connection_id: cid, source_database: "", source_schema: "", source_table: "", target_connection_id: cid, target_database: "", target_schema: "", target_table: "" };
+    case "pipeline":
+      return { step_profile_ids: [], stop_on_error: true };
   }
 }
 
@@ -61,6 +92,8 @@ export function TaskProfilesModal() {
   const pushToast = useWorkbenchStore((s) => s.pushToast);
 
   const [profiles, setProfiles] = useState<TaskProfile[]>([]);
+  const [schedulesByProfile, setSchedulesByProfile] = useState<Record<string, TaskSchedule>>({});
+  const [schedulerStatus, setSchedulerStatus] = useState<SchedulerStatus | null>(null);
   const [runs, setRuns] = useState<TaskRun[]>([]);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [checkedIds, setCheckedIds] = useState<string[]>([]);
@@ -75,15 +108,61 @@ export function TaskProfilesModal() {
   const [kind, setKind] = useState<TaskProfileKind>("export_table");
   const [description, setDescription] = useState("");
   const [cfg, setCfg] = useState<Record<string, unknown>>(defaultConfigForKind("export_table"));
+  const [stepToAdd, setStepToAdd] = useState("");
 
-  const reload = async (focusProfileId?: string | null) => {
+  // Schedule & Retention state
+  const [schedEnabled, setSchedEnabled] = useState(false);
+  const [schedKind, setSchedKind] = useState<"interval" | "cron">("interval");
+  const [intervalSecs, setIntervalSecs] = useState(3600);
+  const [cronExpr, setCronExpr] = useState("0 2 * * *");
+  const [cronPreview, setCronPreview] = useState<string[]>([]);
+  const [cronPreviewErr, setCronPreviewErr] = useState<string | null>(null);
+  const [retentionMaxRuns, setRetentionMaxRuns] = useState(50);
+  const [retentionMaxDays, setRetentionMaxDays] = useState(30);
+  const [notifyOnFailure, setNotifyOnFailure] = useState(true);
+  const [schedBusy, setSchedBusy] = useState(false);
+
+  const syncScheduleForm = (sched: TaskSchedule | undefined) => {
+    if (!sched) {
+      setSchedEnabled(false);
+      setSchedKind("interval");
+      setIntervalSecs(3600);
+      setCronExpr("0 2 * * *");
+      setRetentionMaxRuns(50);
+      setRetentionMaxDays(30);
+      setNotifyOnFailure(true);
+      setCronPreview([]);
+      setCronPreviewErr(null);
+      return;
+    }
+    setSchedEnabled(sched.enabled);
+    setSchedKind(sched.schedule_kind);
+    setIntervalSecs(sched.interval_secs ?? 3600);
+    setCronExpr(sched.cron_expr ?? "0 2 * * *");
+    setRetentionMaxRuns(sched.retention_max_runs);
+    setRetentionMaxDays(sched.retention_max_days);
+    setNotifyOnFailure(sched.notify_on_failure);
+    setCronPreview([]);
+    setCronPreviewErr(null);
+  };
+
+  const reload = async (focusProfileId?: string | null, syncSchedule = true) => {
     setLoading(true);
     try {
-      const list = await listTaskProfiles();
+      const [list, schedList, status] = await Promise.all([
+        listTaskProfiles(),
+        listTaskSchedules(),
+        getSchedulerStatus(),
+      ]);
       setProfiles(list);
+      const map: Record<string, TaskSchedule> = {};
+      for (const s of schedList) map[s.profile_id] = s;
+      setSchedulesByProfile(map);
+      setSchedulerStatus(status);
       const pid = focusProfileId ?? selectedId;
       const runList = await listTaskRuns(pid ?? null, 40);
       setRuns(runList);
+      if (pid && syncSchedule) syncScheduleForm(map[pid]);
     } catch (err) {
       setError(formatIpcError(err));
     } finally {
@@ -110,9 +189,54 @@ export function TaskProfilesModal() {
       setDescription("");
       setCfg(defaultConfigForKind("export_table", connections[0]?.id));
     }
+    syncScheduleForm(undefined);
     void reload(null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, draft]);
+
+  useEffect(() => {
+    if (!open) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<TaskRunEvent>("task-run-event", () => {
+      if (disposed) return;
+      void reload(selectedId, false);
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, selectedId]);
+
+  useEffect(() => {
+    if (!open || schedKind !== "cron" || !editingId) {
+      setCronPreview([]);
+      setCronPreviewErr(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      const expr = cronExpr.trim();
+      if (!expr) {
+        setCronPreview([]);
+        setCronPreviewErr(null);
+        return;
+      }
+      void previewCronSchedule(expr)
+        .then((nexts) => {
+          setCronPreview(nexts);
+          setCronPreviewErr(null);
+        })
+        .catch((err) => {
+          setCronPreview([]);
+          setCronPreviewErr(formatIpcError(err));
+        });
+    }, 250);
+    return () => window.clearTimeout(timer);
+  }, [open, schedKind, cronExpr, editingId]);
 
   useEffect(() => {
     if (!open) return;
@@ -132,12 +256,14 @@ export function TaskProfilesModal() {
     setKind(p.kind);
     setDescription(p.description);
     setError(null);
+    setStepToAdd("");
     try {
       const parsed = JSON.parse(p.config_json) as Record<string, unknown>;
       setCfg(parsed && typeof parsed === "object" ? parsed : {});
     } catch {
       setCfg({});
     }
+    syncScheduleForm(schedulesByProfile[p.id]);
     void listTaskRuns(p.id, 40).then(setRuns).catch(() => {});
   };
 
@@ -149,6 +275,8 @@ export function TaskProfilesModal() {
     setDescription("");
     setCfg(defaultConfigForKind("export_table", connections[0]?.id));
     setError(null);
+    setStepToAdd("");
+    syncScheduleForm(undefined);
     void listTaskRuns(null, 40).then(setRuns).catch(() => {});
   };
 
@@ -160,6 +288,11 @@ export function TaskProfilesModal() {
     const v = cfg[key];
     return typeof v === "string" ? v : "";
   };
+
+  const pipelineStepIds: string[] = Array.isArray(cfg.step_profile_ids)
+    ? (cfg.step_profile_ids as string[])
+    : [];
+  const stopOnError = cfg.stop_on_error !== false;
 
   const pickOutputFile = async () => {
     const ext = kind === "export_sql_dump" ? "sql" : strField("format") || "csv";
@@ -241,12 +374,82 @@ export function TaskProfilesModal() {
         fail += 1;
       }
     }
-    pushToast(
-      fail > 0 ? "warn" : "success",
-      t("tasks.batchSummary", { ok, fail }),
-    );
+    pushToast(fail > 0 ? "warn" : "success", t("tasks.batchSummary", { ok, fail }));
     await reload(selectedId);
     setRunning(false);
+  };
+
+  const handleToggleGlobalScheduler = async () => {
+    if (!schedulerStatus) return;
+    try {
+      const next = await setSchedulerEnabled(!schedulerStatus.enabled);
+      setSchedulerStatus(next);
+    } catch (err) {
+      setError(formatIpcError(err));
+    }
+  };
+
+  const handleSaveSchedule = async () => {
+    if (!editingId) return;
+    setSchedBusy(true);
+    setError(null);
+    try {
+      const saved = await saveTaskSchedule({
+        profile_id: editingId,
+        enabled: schedEnabled,
+        schedule_kind: schedKind,
+        interval_secs: schedKind === "interval" ? Math.max(30, intervalSecs) : null,
+        cron_expr: schedKind === "cron" ? cronExpr.trim() : null,
+        retention_max_runs: Math.max(1, Math.min(500, retentionMaxRuns || 50)),
+        retention_max_days: Math.max(0, Math.min(3650, retentionMaxDays || 0)),
+        notify_on_failure: notifyOnFailure,
+      });
+      setSchedulesByProfile((prev) => ({ ...prev, [editingId]: saved }));
+      const status = await getSchedulerStatus();
+      setSchedulerStatus(status);
+      pushToast("success", t("tasks.scheduleSavedToast"));
+    } catch (err) {
+      setError(formatIpcError(err));
+    } finally {
+      setSchedBusy(false);
+    }
+  };
+
+  const handleDeleteSchedule = async () => {
+    if (!editingId) return;
+    setSchedBusy(true);
+    setError(null);
+    try {
+      await deleteTaskSchedule(editingId);
+      setSchedulesByProfile((prev) => {
+        const copy = { ...prev };
+        delete copy[editingId];
+        return copy;
+      });
+      syncScheduleForm(undefined);
+      const status = await getSchedulerStatus();
+      setSchedulerStatus(status);
+      pushToast("info", t("tasks.scheduleRemovedToast"));
+    } catch (err) {
+      setError(formatIpcError(err));
+    } finally {
+      setSchedBusy(false);
+    }
+  };
+
+  const handlePruneNow = async () => {
+    if (!editingId) return;
+    try {
+      const deleted = await applyTaskRetention(
+        editingId,
+        Math.max(1, Math.min(500, retentionMaxRuns || 50)),
+        Math.max(0, Math.min(3650, retentionMaxDays || 0)),
+      );
+      pushToast("info", t("tasks.retentionPrunedToast", { count: deleted }));
+      await reload(editingId);
+    } catch (err) {
+      setError(formatIpcError(err));
+    }
   };
 
   const inputStyle = {
@@ -256,6 +459,9 @@ export function TaskProfilesModal() {
   };
 
   const isDiff = kind === "schema_diff" || kind === "data_diff";
+  const isPipeline = kind === "pipeline";
+  const activeSchedule = editingId ? schedulesByProfile[editingId] : undefined;
+  const availableSteps = profiles.filter((p) => p.id !== editingId);
 
   return (
     <div
@@ -265,7 +471,7 @@ export function TaskProfilesModal() {
       }}
     >
       <div
-        className="dbcat-modal flex h-[82vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border"
+        className="dbcat-modal flex h-[86vh] w-full max-w-5xl flex-col overflow-hidden rounded-xl border"
         style={{ backgroundColor: "var(--bg-surface)", borderColor: "var(--border-strong)" }}
       >
         {/* Header */}
@@ -273,9 +479,36 @@ export function TaskProfilesModal() {
           className="flex shrink-0 items-center justify-between border-b px-5 py-3"
           style={{ borderColor: "var(--border-subtle)" }}
         >
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-3">
             <ListChecks className="h-4 w-4" style={{ color: "var(--accent)" }} />
             <h2 className="text-[15px] font-semibold">{t("tasks.title")}</h2>
+            {schedulerStatus && (
+              <button
+                type="button"
+                onClick={() => void handleToggleGlobalScheduler()}
+                className="flex cursor-pointer items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium"
+                style={{
+                  borderColor: schedulerStatus.enabled
+                    ? "rgba(34,197,94,0.45)"
+                    : "var(--border-subtle)",
+                  backgroundColor: schedulerStatus.enabled
+                    ? "rgba(34,197,94,0.12)"
+                    : "var(--bg-elevated)",
+                  color: schedulerStatus.enabled ? "var(--success)" : "var(--text-muted)",
+                }}
+              >
+                {schedulerStatus.enabled ? (
+                  <Play className="h-3 w-3" />
+                ) : (
+                  <Pause className="h-3 w-3" />
+                )}
+                <span>
+                  {schedulerStatus.enabled
+                    ? t("tasks.schedulerRunning", { count: schedulerStatus.active_schedules })
+                    : t("tasks.schedulerPaused")}
+                </span>
+              </button>
+            )}
           </div>
           <div className="flex items-center gap-2">
             {checkedIds.length > 0 && (
@@ -335,6 +568,7 @@ export function TaskProfilesModal() {
                 profiles.map((p) => {
                   const active = selectedId === p.id;
                   const checked = checkedIds.includes(p.id);
+                  const hasSched = schedulesByProfile[p.id]?.enabled;
                   return (
                     <div
                       key={p.id}
@@ -361,9 +595,15 @@ export function TaskProfilesModal() {
                           {p.name}
                         </div>
                         <div className="mt-0.5 flex items-center gap-1.5 text-[10px]" style={{ color: "var(--text-muted)" }}>
-                          <span className="rounded px-1 py-0.2 font-mono" style={{ backgroundColor: "var(--bg-canvas)" }}>
+                          <span className="inline-flex items-center gap-1 rounded px-1 font-mono" style={{ backgroundColor: "var(--bg-canvas)" }}>
+                            {p.kind === "pipeline" && <GitBranch className="h-2.5 w-2.5" />}
                             {p.kind}
                           </span>
+                          {hasSched && (
+                            <span title={t("tasks.scheduleActive")}>
+                              <CalendarClock className="h-3 w-3" style={{ color: "var(--accent)" }} />
+                            </span>
+                          )}
                           {p.last_status === "success" && <CheckCircle2 className="h-3 w-3" style={{ color: "var(--success)" }} />}
                           {p.last_status === "error" && <XCircle className="h-3 w-3" style={{ color: "var(--danger)" }} />}
                         </div>
@@ -375,7 +615,7 @@ export function TaskProfilesModal() {
             </div>
           </aside>
 
-          {/* Right editor + history */}
+          {/* Right editor + schedule + history */}
           <div className="flex min-h-0 flex-1 flex-col overflow-auto p-4 space-y-4 text-xs">
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <label className="block">
@@ -427,7 +667,123 @@ export function TaskProfilesModal() {
             </label>
 
             {/* Kind-specific config fields */}
-            {!isDiff ? (
+            {isPipeline ? (
+              <div
+                className="space-y-3 rounded-lg border p-3"
+                style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-elevated)" }}
+              >
+                <div className="flex items-center justify-between">
+                  <span className="flex items-center gap-1.5 font-semibold" style={{ color: "var(--text-primary)" }}>
+                    <GitBranch className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                    {t("tasks.pipelineSteps")}
+                  </span>
+                  <label className="flex cursor-pointer items-center gap-1.5 text-[11px]" style={{ color: "var(--text-secondary)" }}>
+                    <input
+                      type="checkbox"
+                      checked={stopOnError}
+                      onChange={(e) => setField("stop_on_error", e.target.checked)}
+                    />
+                    <span>{t("tasks.stopOnError")}</span>
+                  </label>
+                </div>
+
+                <div className="flex items-center gap-2">
+                  <select
+                    value={stepToAdd}
+                    onChange={(e) => setStepToAdd(e.target.value)}
+                    className="flex-1 rounded border px-2 py-1.5 outline-none"
+                    style={inputStyle}
+                  >
+                    <option value="">{t("tasks.selectStepPlaceholder")}</option>
+                    {availableSteps.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.kind})
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    disabled={!stepToAdd}
+                    onClick={() => {
+                      if (!stepToAdd) return;
+                      setField("step_profile_ids", [...pipelineStepIds, stepToAdd]);
+                      setStepToAdd("");
+                    }}
+                    className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1.5 font-medium disabled:opacity-40"
+                    style={{ borderColor: "var(--accent)", color: "var(--accent)" }}
+                  >
+                    <Plus className="h-3.5 w-3.5" />
+                    {t("tasks.addStep")}
+                  </button>
+                </div>
+
+                {pipelineStepIds.length === 0 ? (
+                  <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    {t("tasks.pipelineEmpty")}
+                  </p>
+                ) : (
+                  <div className="space-y-1">
+                    {pipelineStepIds.map((sid, idx) => {
+                      const sp = profiles.find((p) => p.id === sid);
+                      return (
+                        <div
+                          key={`${sid}-${idx}`}
+                          className="flex items-center justify-between gap-2 rounded border px-2.5 py-1.5"
+                          style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-canvas)" }}
+                        >
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                              #{idx + 1}
+                            </span>
+                            <span className="truncate font-medium" style={{ color: "var(--text-primary)" }}>
+                              {sp ? `${sp.name} (${sp.kind})` : sid}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={idx === 0}
+                              onClick={() => {
+                                const next = [...pipelineStepIds];
+                                [next[idx - 1], next[idx]] = [next[idx], next[idx - 1]];
+                                setField("step_profile_ids", next);
+                              }}
+                              className="dbcat-icon-btn rounded p-1 disabled:opacity-30"
+                            >
+                              <ArrowUp className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={idx === pipelineStepIds.length - 1}
+                              onClick={() => {
+                                const next = [...pipelineStepIds];
+                                [next[idx + 1], next[idx]] = [next[idx], next[idx + 1]];
+                                setField("step_profile_ids", next);
+                              }}
+                              className="dbcat-icon-btn rounded p-1 disabled:opacity-30"
+                            >
+                              <ArrowDown className="h-3 w-3" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setField(
+                                  "step_profile_ids",
+                                  pipelineStepIds.filter((_, i) => i !== idx),
+                                );
+                              }}
+                              className="dbcat-icon-btn rounded p-1 text-rose-400"
+                            >
+                              <Trash2 className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : !isDiff ? (
               <div className="space-y-3 rounded-lg border p-3" style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-elevated)" }}>
                 <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
                   <label className="block">
@@ -604,6 +960,209 @@ export function TaskProfilesModal() {
                 </>
               )}
             </div>
+
+            {/* Schedule & Retention */}
+            {editingId && (
+              <div
+                className="space-y-3 rounded-lg border p-3"
+                style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-elevated)" }}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="flex items-center gap-1.5 font-semibold" style={{ color: "var(--text-primary)" }}>
+                    <CalendarClock className="h-3.5 w-3.5" style={{ color: "var(--accent)" }} />
+                    {t("tasks.scheduleTitle")}
+                  </span>
+                  <div className="flex items-center gap-3 text-[11px]">
+                    <label className="flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={schedEnabled}
+                        onChange={(e) => setSchedEnabled(e.target.checked)}
+                      />
+                      <span>{t("tasks.scheduleEnabled")}</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        checked={notifyOnFailure}
+                        onChange={(e) => setNotifyOnFailure(e.target.checked)}
+                      />
+                      <Bell className="h-3 w-3" />
+                      <span>{t("tasks.notifyOnFailure")}</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div className="flex items-center gap-2 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setSchedKind("interval")}
+                    className="cursor-pointer rounded px-2.5 py-1 font-medium"
+                    style={{
+                      backgroundColor: schedKind === "interval" ? "var(--accent)" : "var(--bg-canvas)",
+                      color: schedKind === "interval" ? "var(--accent-fg)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {t("tasks.modeInterval")}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSchedKind("cron")}
+                    className="cursor-pointer rounded px-2.5 py-1 font-medium"
+                    style={{
+                      backgroundColor: schedKind === "cron" ? "var(--accent)" : "var(--bg-canvas)",
+                      color: schedKind === "cron" ? "var(--accent-fg)" : "var(--text-secondary)",
+                    }}
+                  >
+                    {t("tasks.modeCron")}
+                  </button>
+                </div>
+
+                {schedKind === "interval" ? (
+                  <div className="flex flex-wrap items-center gap-2">
+                    {INTERVAL_PRESETS.map((pr) => (
+                      <button
+                        key={pr.secs}
+                        type="button"
+                        onClick={() => setIntervalSecs(pr.secs)}
+                        className="cursor-pointer rounded border px-2 py-0.5 font-mono text-[11px]"
+                        style={{
+                          borderColor: intervalSecs === pr.secs ? "var(--accent)" : "var(--border-subtle)",
+                          color: intervalSecs === pr.secs ? "var(--accent)" : "var(--text-secondary)",
+                        }}
+                      >
+                        {pr.label}
+                      </button>
+                    ))}
+                    <label className="ml-auto flex items-center gap-1.5 text-[11px]">
+                      <span style={{ color: "var(--text-muted)" }}>{t("tasks.intervalSecs")}</span>
+                      <input
+                        type="number"
+                        min={30}
+                        max={2592000}
+                        value={intervalSecs}
+                        onChange={(e) => setIntervalSecs(Number(e.target.value))}
+                        className="w-24 rounded border px-2 py-0.5 font-mono outline-none"
+                        style={inputStyle}
+                      />
+                    </label>
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <input
+                        type="text"
+                        value={cronExpr}
+                        onChange={(e) => setCronExpr(e.target.value)}
+                        placeholder="0 2 * * *"
+                        className="w-48 rounded border px-2.5 py-1 font-mono outline-none"
+                        style={inputStyle}
+                      />
+                      {CRON_PRESETS.map((expr) => (
+                        <button
+                          key={expr}
+                          type="button"
+                          onClick={() => setCronExpr(expr)}
+                          className="cursor-pointer rounded border px-2 py-0.5 font-mono text-[10px]"
+                          style={{
+                            borderColor: cronExpr === expr ? "var(--accent)" : "var(--border-subtle)",
+                            color: cronExpr === expr ? "var(--accent)" : "var(--text-secondary)",
+                          }}
+                        >
+                          {expr}
+                        </button>
+                      ))}
+                    </div>
+                    {cronPreviewErr && (
+                      <div className="text-[11px]" style={{ color: "var(--danger)" }}>
+                        {cronPreviewErr}
+                      </div>
+                    )}
+                    {cronPreview.length > 0 && (
+                      <div className="text-[10px] font-mono" style={{ color: "var(--text-muted)" }}>
+                        {t("tasks.cronNextLabel")}:{" "}
+                        {cronPreview.map((ts) => new Date(ts).toLocaleString()).join(" · ")}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-3 pt-1 text-[11px]">
+                  <label className="flex items-center gap-1.5">
+                    <span style={{ color: "var(--text-muted)" }}>{t("tasks.retentionMaxRuns")}</span>
+                    <input
+                      type="number"
+                      min={1}
+                      max={500}
+                      value={retentionMaxRuns}
+                      onChange={(e) => setRetentionMaxRuns(Number(e.target.value))}
+                      className="w-16 rounded border px-1.5 py-0.5 font-mono outline-none"
+                      style={inputStyle}
+                    />
+                  </label>
+                  <label className="flex items-center gap-1.5">
+                    <span style={{ color: "var(--text-muted)" }}>{t("tasks.retentionMaxDays")}</span>
+                    <input
+                      type="number"
+                      min={0}
+                      max={3650}
+                      value={retentionMaxDays}
+                      onChange={(e) => setRetentionMaxDays(Number(e.target.value))}
+                      className="w-16 rounded border px-1.5 py-0.5 font-mono outline-none"
+                      style={inputStyle}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => void handlePruneNow()}
+                    className="dbcat-icon-btn cursor-pointer rounded border px-2 py-0.5 text-[11px]"
+                    style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                  >
+                    {t("tasks.pruneNow")}
+                  </button>
+                  <div className="ml-auto flex items-center gap-2">
+                    {activeSchedule && (
+                      <button
+                        type="button"
+                        disabled={schedBusy}
+                        onClick={() => void handleDeleteSchedule()}
+                        className="cursor-pointer rounded border px-2 py-1 text-[11px] text-rose-400 disabled:opacity-40"
+                        style={{ borderColor: "rgba(244,63,94,0.4)" }}
+                      >
+                        {t("tasks.removeSchedule")}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={schedBusy}
+                      onClick={() => void handleSaveSchedule()}
+                      className="flex cursor-pointer items-center gap-1 rounded px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
+                      style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+                    >
+                      <Save className="h-3 w-3" />
+                      {t("tasks.saveSchedule")}
+                    </button>
+                  </div>
+                </div>
+
+                {activeSchedule && (
+                  <div className="flex flex-wrap gap-4 font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                    <span>
+                      {t("tasks.lastTriggered")}:{" "}
+                      {activeSchedule.last_triggered_at
+                        ? new Date(activeSchedule.last_triggered_at).toLocaleString()
+                        : "—"}
+                    </span>
+                    <span>
+                      {t("tasks.nextRun")}:{" "}
+                      {activeSchedule.next_run_at
+                        ? new Date(activeSchedule.next_run_at).toLocaleString()
+                        : "—"}
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
 
             {/* Run history */}
             <div className="space-y-2 border-t pt-3" style={{ borderColor: "var(--border-subtle)" }}>

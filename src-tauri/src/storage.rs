@@ -70,6 +70,37 @@ pub struct NewTaskRunRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TaskSchedule {
+    pub id: String,
+    pub profile_id: String,
+    pub enabled: bool,
+    pub schedule_kind: String,
+    pub interval_secs: Option<i64>,
+    pub cron_expr: Option<String>,
+    pub retention_max_runs: i64,
+    pub retention_max_days: i64,
+    pub notify_on_failure: bool,
+    pub last_triggered_at: Option<String>,
+    pub next_run_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct UpsertTaskScheduleRecord {
+    pub id: String,
+    pub profile_id: String,
+    pub enabled: bool,
+    pub schedule_kind: String,
+    pub interval_secs: Option<i64>,
+    pub cron_expr: Option<String>,
+    pub retention_max_runs: i64,
+    pub retention_max_days: i64,
+    pub notify_on_failure: bool,
+    pub next_run_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnectionGroup {
     pub id: String,
     pub name: String,
@@ -326,6 +357,24 @@ impl LocalStorage {
                  executed_at TEXT NOT NULL,
                  FOREIGN KEY(profile_id) REFERENCES task_profiles(id) ON DELETE CASCADE
              );
+             CREATE TABLE IF NOT EXISTS task_schedules (
+                 id TEXT PRIMARY KEY,
+                 profile_id TEXT NOT NULL UNIQUE,
+                 enabled INTEGER NOT NULL DEFAULT 0,
+                 schedule_kind TEXT NOT NULL DEFAULT 'interval',
+                 interval_secs INTEGER,
+                 cron_expr TEXT,
+                 retention_max_runs INTEGER NOT NULL DEFAULT 50,
+                 retention_max_days INTEGER NOT NULL DEFAULT 30,
+                 notify_on_failure INTEGER NOT NULL DEFAULT 1,
+                 last_triggered_at TEXT,
+                 next_run_at TEXT,
+                 created_at TEXT NOT NULL,
+                 updated_at TEXT NOT NULL,
+                 FOREIGN KEY(profile_id) REFERENCES task_profiles(id) ON DELETE CASCADE
+             );
+             CREATE UNIQUE INDEX IF NOT EXISTS idx_task_schedules_profile
+                 ON task_schedules(profile_id);
              CREATE INDEX IF NOT EXISTS idx_query_history_conn_time
                  ON query_history(connection_id, executed_at DESC);
              CREATE INDEX IF NOT EXISTS idx_query_history_time
@@ -986,7 +1035,12 @@ impl LocalStorage {
         let kind = rec.kind.trim();
         if !matches!(
             kind,
-            "export_table" | "export_query" | "export_sql_dump" | "schema_diff" | "data_diff"
+            "export_table"
+                | "export_query"
+                | "export_sql_dump"
+                | "schema_diff"
+                | "data_diff"
+                | "pipeline"
         ) {
             return Err(AppError::InvalidInput(format!(
                 "Unsupported task profile kind: {kind}"
@@ -1069,6 +1123,22 @@ impl LocalStorage {
             "UPDATE task_profiles SET last_run_at = ?1, last_status = ?2 WHERE id = ?3",
             params![now, rec.status, rec.profile_id],
         )?;
+        let (max_runs, max_days): (i64, i64) = tx
+            .query_row(
+                "SELECT retention_max_runs, retention_max_days FROM task_schedules WHERE profile_id = ?1",
+                params![rec.profile_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((MAX_TASK_RUNS_PER_PROFILE as i64, 0));
+        let keep_runs = max_runs.clamp(1, 500);
+        if max_days > 0 {
+            let cutoff = (Utc::now() - chrono::Duration::days(max_days.min(3650))).to_rfc3339();
+            tx.execute(
+                "DELETE FROM task_runs WHERE profile_id = ?1 AND executed_at < ?2",
+                params![rec.profile_id, cutoff],
+            )?;
+        }
         tx.execute(
             "DELETE FROM task_runs
              WHERE profile_id = ?1
@@ -1078,7 +1148,7 @@ impl LocalStorage {
                    ORDER BY executed_at DESC, rowid DESC
                    LIMIT ?2
                )",
-            params![rec.profile_id, MAX_TASK_RUNS_PER_PROFILE as i64],
+            params![rec.profile_id, keep_runs],
         )?;
         let saved = tx.query_row(
             "SELECT id, profile_id, status, summary, error_message, duration_ms, executed_at
@@ -1140,6 +1210,219 @@ impl LocalStorage {
         }
         Ok(())
     }
+
+    pub fn list_task_schedules(&self) -> Result<Vec<TaskSchedule>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, profile_id, enabled, schedule_kind, interval_secs, cron_expr,
+                    retention_max_runs, retention_max_days, notify_on_failure,
+                    last_triggered_at, next_run_at, created_at, updated_at
+             FROM task_schedules
+             ORDER BY updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], map_task_schedule)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_task_schedule_by_profile(
+        &self,
+        profile_id: &str,
+    ) -> Result<Option<TaskSchedule>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let item = conn
+            .query_row(
+                "SELECT id, profile_id, enabled, schedule_kind, interval_secs, cron_expr,
+                        retention_max_runs, retention_max_days, notify_on_failure,
+                        last_triggered_at, next_run_at, created_at, updated_at
+                 FROM task_schedules
+                 WHERE profile_id = ?1",
+                params![profile_id],
+                map_task_schedule,
+            )
+            .optional()?;
+        Ok(item)
+    }
+
+    pub fn save_task_schedule(
+        &self,
+        rec: &UpsertTaskScheduleRecord,
+    ) -> Result<TaskSchedule, AppError> {
+        let kind = rec.schedule_kind.trim().to_ascii_lowercase();
+        if !matches!(kind.as_str(), "interval" | "cron") {
+            return Err(AppError::InvalidInput(format!(
+                "Unsupported schedule kind: {kind}"
+            )));
+        }
+        if kind == "interval" {
+            let secs = rec.interval_secs.unwrap_or(0);
+            if !(30..=2_592_000).contains(&secs) {
+                return Err(AppError::InvalidInput(
+                    "Interval seconds must be between 30 and 2592000".into(),
+                ));
+            }
+        }
+        let max_runs = rec.retention_max_runs.clamp(1, 500);
+        let max_days = rec.retention_max_days.clamp(0, 3650);
+
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM task_profiles WHERE id = ?1",
+                params![rec.profile_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Err(AppError::NotFound(format!(
+                "Task profile not found: {}",
+                rec.profile_id
+            )));
+        }
+
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO task_schedules (
+                id, profile_id, enabled, schedule_kind, interval_secs, cron_expr,
+                retention_max_runs, retention_max_days, notify_on_failure,
+                next_run_at, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?11)
+             ON CONFLICT(profile_id) DO UPDATE SET
+                enabled = excluded.enabled,
+                schedule_kind = excluded.schedule_kind,
+                interval_secs = excluded.interval_secs,
+                cron_expr = excluded.cron_expr,
+                retention_max_runs = excluded.retention_max_runs,
+                retention_max_days = excluded.retention_max_days,
+                notify_on_failure = excluded.notify_on_failure,
+                next_run_at = excluded.next_run_at,
+                updated_at = excluded.updated_at",
+            params![
+                rec.id,
+                rec.profile_id,
+                if rec.enabled { 1 } else { 0 },
+                kind,
+                rec.interval_secs,
+                rec.cron_expr.as_deref().map(str::trim),
+                max_runs,
+                max_days,
+                if rec.notify_on_failure { 1 } else { 0 },
+                rec.next_run_at,
+                now
+            ],
+        )?;
+        let saved = conn.query_row(
+            "SELECT id, profile_id, enabled, schedule_kind, interval_secs, cron_expr,
+                    retention_max_runs, retention_max_days, notify_on_failure,
+                    last_triggered_at, next_run_at, created_at, updated_at
+             FROM task_schedules
+             WHERE profile_id = ?1",
+            params![rec.profile_id],
+            map_task_schedule,
+        )?;
+        Ok(saved)
+    }
+
+    pub fn delete_task_schedule(&self, profile_id: &str) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        conn.execute(
+            "DELETE FROM task_schedules WHERE profile_id = ?1",
+            params![profile_id],
+        )?;
+        Ok(())
+    }
+
+    pub fn update_task_schedule_times(
+        &self,
+        profile_id: &str,
+        last_triggered_at: Option<&str>,
+        next_run_at: Option<&str>,
+    ) -> Result<(), AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        if let Some(last) = last_triggered_at {
+            conn.execute(
+                "UPDATE task_schedules SET last_triggered_at = ?1, next_run_at = ?2, updated_at = ?3
+                 WHERE profile_id = ?4",
+                params![last, next_run_at, Utc::now().to_rfc3339(), profile_id],
+            )?;
+        } else {
+            conn.execute(
+                "UPDATE task_schedules SET next_run_at = ?1, updated_at = ?2
+                 WHERE profile_id = ?3",
+                params![next_run_at, Utc::now().to_rfc3339(), profile_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn prune_task_runs_with_policy(
+        &self,
+        profile_id: &str,
+        max_runs: usize,
+        max_days: u32,
+    ) -> Result<usize, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let mut deleted = 0usize;
+        if max_days > 0 {
+            let cutoff =
+                (Utc::now() - chrono::Duration::days(max_days.min(3650) as i64)).to_rfc3339();
+            deleted += conn.execute(
+                "DELETE FROM task_runs WHERE profile_id = ?1 AND executed_at < ?2",
+                params![profile_id, cutoff],
+            )?;
+        }
+        let keep = max_runs.clamp(1, 500) as i64;
+        deleted += conn.execute(
+            "DELETE FROM task_runs
+             WHERE profile_id = ?1
+               AND id NOT IN (
+                   SELECT id FROM task_runs
+                   WHERE profile_id = ?1
+                   ORDER BY executed_at DESC, rowid DESC
+                   LIMIT ?2
+               )",
+            params![profile_id, keep],
+        )?;
+        Ok(deleted)
+    }
+}
+
+fn map_task_schedule(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskSchedule> {
+    Ok(TaskSchedule {
+        id: row.get(0)?,
+        profile_id: row.get(1)?,
+        enabled: row.get::<_, i64>(2)? != 0,
+        schedule_kind: row.get(3)?,
+        interval_secs: row.get(4)?,
+        cron_expr: row.get(5)?,
+        retention_max_runs: row.get(6)?,
+        retention_max_days: row.get(7)?,
+        notify_on_failure: row.get::<_, i64>(8)? != 0,
+        last_triggered_at: row.get(9)?,
+        next_run_at: row.get(10)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
+    })
 }
 
 fn map_task_profile(row: &rusqlite::Row<'_>) -> rusqlite::Result<TaskProfile> {
@@ -1577,6 +1860,64 @@ mod tests {
         storage.delete_task_profile("p1").unwrap();
         assert!(storage.list_task_profiles().unwrap().is_empty());
         assert!(storage.list_task_runs(None, 100).unwrap().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_schedules_pipeline_and_retention_policy() {
+        let (dir, db_path) = temp_db_path();
+        let storage = LocalStorage::open(&db_path).unwrap();
+
+        storage
+            .save_task_profile(&UpsertTaskProfileRecord {
+                id: "pipe1".into(),
+                name: "Nightly Pipeline".into(),
+                kind: "pipeline".into(),
+                description: "Chained job".into(),
+                config_json: r#"{"step_profile_ids":[],"stop_on_error":true}"#.into(),
+            })
+            .unwrap();
+
+        let sched = storage
+            .save_task_schedule(&UpsertTaskScheduleRecord {
+                id: "s1".into(),
+                profile_id: "pipe1".into(),
+                enabled: true,
+                schedule_kind: "cron".into(),
+                interval_secs: None,
+                cron_expr: Some("0 2 * * *".into()),
+                retention_max_runs: 5,
+                retention_max_days: 7,
+                notify_on_failure: true,
+                next_run_at: Some("2027-01-03T02:00:00Z".into()),
+            })
+            .unwrap();
+        assert!(sched.enabled);
+        assert_eq!(sched.retention_max_runs, 5);
+        assert_eq!(storage.list_task_schedules().unwrap().len(), 1);
+
+        // Record 8 runs; schedule retention caps at 5
+        for i in 0..8 {
+            storage
+                .record_task_run(&NewTaskRunRecord {
+                    id: format!("pr{i}"),
+                    profile_id: "pipe1".into(),
+                    status: "success".into(),
+                    summary: format!("step {i}"),
+                    error_message: None,
+                    duration_ms: 10,
+                })
+                .unwrap();
+        }
+        assert_eq!(storage.list_task_runs(Some("pipe1"), 50).unwrap().len(), 5);
+        let pruned = storage.prune_task_runs_with_policy("pipe1", 2, 0).unwrap();
+        assert_eq!(pruned, 3);
+        assert_eq!(storage.list_task_runs(Some("pipe1"), 50).unwrap().len(), 2);
+
+        // Cascade delete removes schedule too
+        storage.delete_task_profile("pipe1").unwrap();
+        assert!(storage.get_task_schedule_by_profile("pipe1").unwrap().is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

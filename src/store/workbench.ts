@@ -498,7 +498,7 @@ interface WorkbenchState {
   vaultStatus: VaultStatus | null;
   securityModalOpen: boolean;
   taskProfilesModalOpen: boolean;
-  taskProfileDraft: { kind: "export_table" | "export_query" | "export_sql_dump" | "schema_diff" | "data_diff"; name?: string; config?: Record<string, unknown> } | null;
+  taskProfileDraft: { kind: "export_table" | "export_query" | "export_sql_dump" | "schema_diff" | "data_diff" | "pipeline"; name?: string; config?: Record<string, unknown> } | null;
   usersModalConnectionId: string | null;
   workspaceBundleModalOpen: boolean;
   pendingDestructive: PendingDestructiveState | null;
@@ -542,7 +542,7 @@ interface WorkbenchState {
   lockVaultAction: () => Promise<void>;
   openSecurityModal: () => void;
   closeSecurityModal: () => void;
-  openTaskProfilesModal: (draft?: { kind: "export_table" | "export_query" | "export_sql_dump" | "schema_diff" | "data_diff"; name?: string; config?: Record<string, unknown> } | null) => void;
+  openTaskProfilesModal: (draft?: { kind: "export_table" | "export_query" | "export_sql_dump" | "schema_diff" | "data_diff" | "pipeline"; name?: string; config?: Record<string, unknown> } | null) => void;
   closeTaskProfilesModal: () => void;
   openUsersModal: (connectionId: string) => void;
   closeUsersModal: () => void;

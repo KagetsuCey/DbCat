@@ -2237,7 +2237,8 @@ export type TaskProfileKind =
   | "export_query"
   | "export_sql_dump"
   | "schema_diff"
-  | "data_diff";
+  | "data_diff"
+  | "pipeline";
 
 export interface TaskProfile {
   id: string;
@@ -2306,6 +2307,102 @@ export async function runTaskProfile(profileId: string, taskId?: string | null):
   return invoke<TaskRun>("run_task_profile", {
     profileId,
     taskId: taskId ?? null,
+  });
+}
+
+export interface TaskSchedule {
+  id: string;
+  profile_id: string;
+  enabled: boolean;
+  schedule_kind: "interval" | "cron";
+  interval_secs?: number | null;
+  cron_expr?: string | null;
+  retention_max_runs: number;
+  retention_max_days: number;
+  notify_on_failure: boolean;
+  last_triggered_at?: string | null;
+  next_run_at?: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface TaskRunEvent {
+  profile_id: string;
+  profile_name: string;
+  status: string;
+  summary: string;
+  error_message?: string | null;
+  duration_ms: number;
+  scheduled: boolean;
+  notify_on_failure: boolean;
+}
+
+export interface SchedulerStatus {
+  enabled: boolean;
+  active_schedules: number;
+  running_profiles: string[];
+}
+
+export async function listTaskSchedules(): Promise<TaskSchedule[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<TaskSchedule[]>("list_task_schedules");
+}
+
+export async function saveTaskSchedule(input: {
+  profile_id: string;
+  enabled: boolean;
+  schedule_kind: "interval" | "cron";
+  interval_secs?: number | null;
+  cron_expr?: string | null;
+  retention_max_runs: number;
+  retention_max_days: number;
+  notify_on_failure: boolean;
+}): Promise<TaskSchedule> {
+  requireTauri();
+  return invoke<TaskSchedule>("save_task_schedule", {
+    profileId: input.profile_id,
+    enabled: input.enabled,
+    scheduleKind: input.schedule_kind,
+    intervalSecs: input.interval_secs ?? null,
+    cronExpr: input.cron_expr ?? null,
+    retentionMaxRuns: input.retention_max_runs,
+    retentionMaxDays: input.retention_max_days,
+    notifyOnFailure: input.notify_on_failure,
+  });
+}
+
+export async function deleteTaskSchedule(profileId: string): Promise<void> {
+  requireTauri();
+  await invoke<void>("delete_task_schedule", { profileId });
+}
+
+export async function previewCronSchedule(cronExpr: string): Promise<string[]> {
+  requireTauri();
+  return invoke<string[]>("preview_cron_schedule", { cronExpr });
+}
+
+export async function getSchedulerStatus(): Promise<SchedulerStatus> {
+  if (!isTauriRuntime()) {
+    return { enabled: true, active_schedules: 0, running_profiles: [] };
+  }
+  return invoke<SchedulerStatus>("get_scheduler_status");
+}
+
+export async function setSchedulerEnabled(enabled: boolean): Promise<SchedulerStatus> {
+  requireTauri();
+  return invoke<SchedulerStatus>("set_scheduler_enabled", { enabled });
+}
+
+export async function applyTaskRetention(
+  profileId: string,
+  maxRuns: number,
+  maxDays: number,
+): Promise<number> {
+  requireTauri();
+  return invoke<number>("apply_task_retention", {
+    profileId,
+    maxRuns,
+    maxDays,
   });
 }
 

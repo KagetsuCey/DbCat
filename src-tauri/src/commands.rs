@@ -485,6 +485,7 @@ pub fn set_setting(
             | crate::mcp::SETTING_MCP_CONFIG
             | crate::ai::SETTING_AI_SECRETS_ENC
             | crate::ai::SETTING_AI_PROFILES
+            | crate::scheduler::SETTING_SCHEDULER_ENABLED
     ) {
         return Err(AppError::InvalidInput(
             "Cannot overwrite internal or managed setting directly".into(),
@@ -3488,14 +3489,29 @@ fn default_export_options_from_json(cfg: &serde_json::Value) -> ExportOptions {
     }
 }
 
-#[tauri::command]
-pub async fn run_task_profile(
+async fn execute_task_profile_inner(
     app: AppHandle,
-    state: State<'_, AppState>,
     profile_id: String,
     task_id: Option<String>,
+    scheduled: bool,
+    notify_on_failure: bool,
+    mut visited: std::collections::HashSet<String>,
 ) -> Result<crate::storage::TaskRun, AppError> {
+    use tauri::Manager;
+    let state = app.state::<AppState>();
     ensure_unlocked(&state)?;
+
+    if visited.len() >= 4 {
+        return Err(AppError::InvalidInput(
+            "Pipeline nesting depth limit (4) exceeded".into(),
+        ));
+    }
+    if !visited.insert(profile_id.clone()) {
+        return Err(AppError::InvalidInput(format!(
+            "Pipeline cycle detected involving profile: {profile_id}"
+        )));
+    }
+
     let profile = state
         .storage
         .get_task_profile(&profile_id)?
@@ -3587,7 +3603,12 @@ pub async fn run_task_profile(
                 .and_then(|v| v.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|x| x.as_str().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned))
+                        .filter_map(|x| {
+                            x.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(ToOwned::to_owned)
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -3671,6 +3692,70 @@ pub async fn run_task_profile(
                 ),
             ))
         }
+        "pipeline" => {
+            let raw_steps: Vec<String> = cfg
+                .get("step_profile_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(ToOwned::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let stop_on_error = cfg
+                .get("stop_on_error")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let step_ids = crate::scheduler::validate_pipeline_steps(&profile_id, &raw_steps)?;
+            let mut ok_count = 0usize;
+            let mut fail_count = 0usize;
+            let mut stopped_err: Option<String> = None;
+
+            for (idx, step_id) in step_ids.iter().enumerate() {
+                let step_fut = Box::pin(execute_task_profile_inner(
+                    app.clone(),
+                    step_id.clone(),
+                    None,
+                    scheduled,
+                    false,
+                    visited.clone(),
+                ));
+                match step_fut.await {
+                    Ok(run) if run.status == "success" => {
+                        ok_count += 1;
+                    }
+                    Ok(run) => {
+                        fail_count += 1;
+                        if stop_on_error {
+                            stopped_err = Some(format!(
+                                "Step #{} failed ({}): {}",
+                                idx + 1,
+                                step_id,
+                                run.error_message.unwrap_or(run.status)
+                            ));
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        fail_count += 1;
+                        if stop_on_error {
+                            stopped_err = Some(format!("Step #{} error ({}): {err}", idx + 1, step_id));
+                            break;
+                        }
+                    }
+                }
+            }
+
+            if let Some(msg) = stopped_err {
+                Err(AppError::Driver(msg))
+            } else {
+                let st = if fail_count > 0 { "error" } else { "success" };
+                Ok((
+                    st.into(),
+                    format!("Pipeline: {ok_count}/{} succeeded ({fail_count} failed)", step_ids.len()),
+                ))
+            }
+        }
         other => Err(AppError::InvalidInput(format!(
             "Unsupported task profile kind: {other}"
         ))),
@@ -3681,14 +3766,248 @@ pub async fn run_task_profile(
         Ok((st, sum)) => (st, sum, None),
         Err(err) => ("error".into(), String::new(), Some(err.to_string())),
     };
-    state.storage.record_task_run(&crate::storage::NewTaskRunRecord {
+    let saved = state.storage.record_task_run(&crate::storage::NewTaskRunRecord {
         id: uuid::Uuid::new_v4().to_string(),
-        profile_id,
-        status,
-        summary,
-        error_message,
+        profile_id: profile_id.clone(),
+        status: status.clone(),
+        summary: summary.clone(),
+        error_message: error_message.clone(),
         duration_ms,
+    })?;
+
+    if visited.len() == 1 {
+        let _ = app.emit(
+            "task-run-event",
+            crate::scheduler::TaskRunEvent {
+                profile_id,
+                profile_name: profile.name,
+                status,
+                summary,
+                error_message,
+                duration_ms,
+                scheduled,
+                notify_on_failure,
+            },
+        );
+    }
+
+    Ok(saved)
+}
+
+pub(crate) async fn execute_scheduled_profile(
+    app: AppHandle,
+    profile_id: String,
+    max_runs: usize,
+    max_days: u32,
+    notify_on_failure: bool,
+) {
+    use tauri::Manager;
+    let res = execute_task_profile_inner(
+        app.clone(),
+        profile_id.clone(),
+        None,
+        true,
+        notify_on_failure,
+        std::collections::HashSet::new(),
+    )
+    .await;
+    let state = app.state::<AppState>();
+    if let Err(err) = &res {
+        if !state.vault.status().is_locked {
+            let _ = state.storage.record_task_run(&crate::storage::NewTaskRunRecord {
+                id: uuid::Uuid::new_v4().to_string(),
+                profile_id: profile_id.clone(),
+                status: "error".into(),
+                summary: String::new(),
+                error_message: Some(err.to_string()),
+                duration_ms: 0,
+            });
+            let pname = state
+                .storage
+                .get_task_profile(&profile_id)
+                .ok()
+                .flatten()
+                .map(|p| p.name)
+                .unwrap_or_else(|| profile_id.clone());
+            let _ = app.emit(
+                "task-run-event",
+                crate::scheduler::TaskRunEvent {
+                    profile_id: profile_id.clone(),
+                    profile_name: pname,
+                    status: "error".into(),
+                    summary: String::new(),
+                    error_message: Some(err.to_string()),
+                    duration_ms: 0,
+                    scheduled: true,
+                    notify_on_failure,
+                },
+            );
+        }
+    }
+    let _ = state
+        .storage
+        .prune_task_runs_with_policy(&profile_id, max_runs, max_days);
+    state.scheduler.release(&profile_id).await;
+}
+
+#[tauri::command]
+pub async fn run_task_profile(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    profile_id: String,
+    task_id: Option<String>,
+) -> Result<crate::storage::TaskRun, AppError> {
+    ensure_unlocked(&state)?;
+    let notify = state
+        .storage
+        .get_task_schedule_by_profile(&profile_id)?
+        .map(|s| s.notify_on_failure)
+        .unwrap_or(true);
+    execute_task_profile_inner(
+        app,
+        profile_id,
+        task_id,
+        false,
+        notify,
+        std::collections::HashSet::new(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub fn list_task_schedules(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::storage::TaskSchedule>, AppError> {
+    ensure_unlocked(&state)?;
+    state.storage.list_task_schedules()
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub fn save_task_schedule(
+    state: State<'_, AppState>,
+    profile_id: String,
+    enabled: bool,
+    schedule_kind: String,
+    interval_secs: Option<i64>,
+    cron_expr: Option<String>,
+    retention_max_runs: i64,
+    retention_max_days: i64,
+    notify_on_failure: bool,
+) -> Result<crate::storage::TaskSchedule, AppError> {
+    ensure_unlocked(&state)?;
+    let trimmed_kind = schedule_kind.trim().to_ascii_lowercase();
+    let trimmed_cron = cron_expr
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let next_run_at = if trimmed_kind == "cron" {
+        if let Some(ref expr) = trimmed_cron {
+            let computed = crate::scheduler::compute_next_run_rfc3339(
+                "cron",
+                None,
+                Some(expr),
+                chrono::Utc::now(),
+            )?;
+            if enabled {
+                Some(computed)
+            } else {
+                None
+            }
+        } else if enabled {
+            return Err(AppError::InvalidInput("Cron expression is required".into()));
+        } else {
+            None
+        }
+    } else if enabled {
+        Some(crate::scheduler::compute_next_run_rfc3339(
+            "interval",
+            interval_secs,
+            None,
+            chrono::Utc::now(),
+        )?)
+    } else {
+        None
+    };
+
+    let existing_id = state
+        .storage
+        .get_task_schedule_by_profile(&profile_id)?
+        .map(|s| s.id)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+
+    state
+        .storage
+        .save_task_schedule(&crate::storage::UpsertTaskScheduleRecord {
+            id: existing_id,
+            profile_id,
+            enabled,
+            schedule_kind: trimmed_kind,
+            interval_secs,
+            cron_expr: trimmed_cron,
+            retention_max_runs,
+            retention_max_days,
+            notify_on_failure,
+            next_run_at,
+        })
+}
+
+#[tauri::command]
+pub fn delete_task_schedule(state: State<'_, AppState>, profile_id: String) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
+    state.storage.delete_task_schedule(&profile_id)
+}
+
+#[tauri::command]
+pub fn preview_cron_schedule(cron_expr: String) -> Result<Vec<String>, AppError> {
+    crate::scheduler::preview_cron_triggers(&cron_expr, 3)
+}
+
+#[tauri::command]
+pub async fn get_scheduler_status(
+    state: State<'_, AppState>,
+) -> Result<crate::scheduler::SchedulerStatus, AppError> {
+    ensure_unlocked(&state)?;
+    let active_schedules = state
+        .storage
+        .list_task_schedules()?
+        .into_iter()
+        .filter(|s| s.enabled)
+        .count();
+    let running_profiles = state.scheduler.running_profiles().await;
+    Ok(crate::scheduler::SchedulerStatus {
+        enabled: state.scheduler.is_enabled(),
+        active_schedules,
+        running_profiles,
     })
+}
+
+#[tauri::command]
+pub async fn set_scheduler_enabled(
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<crate::scheduler::SchedulerStatus, AppError> {
+    ensure_unlocked(&state)?;
+    state.scheduler.set_enabled(enabled);
+    state.storage.set_setting(
+        crate::scheduler::SETTING_SCHEDULER_ENABLED,
+        if enabled { "true" } else { "false" },
+    )?;
+    get_scheduler_status(state).await
+}
+
+#[tauri::command]
+pub fn apply_task_retention(
+    state: State<'_, AppState>,
+    profile_id: String,
+    max_runs: usize,
+    max_days: u32,
+) -> Result<usize, AppError> {
+    ensure_unlocked(&state)?;
+    state
+        .storage
+        .prune_task_runs_with_policy(&profile_id, max_runs, max_days)
 }
 
 #[tauri::command]

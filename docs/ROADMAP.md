@@ -167,8 +167,8 @@
 - [x] **Live Server Monitor**: Lightweight zero-dependency SVG real-time dashboards (`driver/monitor.rs` + lazy `ServerMonitorTab`: QPS/Ops/s, active/total/max connections, memory, cache hit ratio, network KB/s, uptime) for MySQL/MariaDB, PostgreSQL, Redis, ClickHouse, MSSQL, and MongoDB.
 - [x] **Slow Query & Lock Analyzers**: Dedicated lock-wait / blocking session viewer (with 2-click read-only-guarded **Kill Blocker**) and slow-query digest inspector (with filter, **Open in Query**, and **AI Optimize**).
 
-### Milestone P7D — Task Automation 2.0 (Planned)
-- [ ] **Scheduled Pipelines**: Local cron/interval task scheduling, multi-step chained job pipelines, failure notifications, and log retention policies building on `task_profiles`.
+### Milestone P7D — Task Automation 2.0 (Completed)
+- [x] **Scheduled Pipelines**: Pure-Rust 5-field cron & interval scheduler (`scheduler.rs`), additive `task_schedules` table, chained `"pipeline"` job profiles (depth/cycle guards + `stop_on_error`), configurable retention policies (`max_runs`/`max_days` + manual prune), global scheduler pause/resume toggle, and real-time `"task-run-event"` failure notifications.
 
 ### Milestone P7E — Additional Database Engines (Planned)
 - [ ] **Next-Wave Engines**: Pure-Rust / embedded support roadmap for DuckDB, LibSQL, Oracle, and Elasticsearch.
