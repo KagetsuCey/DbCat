@@ -24,6 +24,7 @@ const NAVICAT_11_KEY_SEED: &[u8] = b"3DC5CA39";
 pub struct NcxConnectionPreview {
     pub index: usize,
     pub name: String,
+    pub group_name: Option<String>,
     pub db_type: Option<String>,
     pub original_type: String,
     pub supported: bool,
@@ -180,13 +181,16 @@ pub fn parse_ncx_str(xml: &str) -> Result<Vec<ParsedNcxConnection>, AppError> {
     reader.config_mut().trim_text(true);
 
     let mut prefer_v12 = true;
+    let mut group_stack: Vec<String> = Vec::new();
     let mut out = Vec::new();
 
     let parse_elem = |e: &quick_xml::events::BytesStart<'_>,
                       prefer_v12: bool,
-                      index: usize|
+                      index: usize,
+                      ancestor_group: Option<&str>|
      -> Result<ParsedNcxConnection, AppError> {
         let mut name = String::new();
+        let mut attr_group: Option<String> = None;
         let mut orig_type = String::from("MYSQL");
         let mut host = String::new();
         let mut db_file_name = String::new();
@@ -212,6 +216,11 @@ pub fn parse_ncx_str(xml: &str) -> Result<Vec<ParsedNcxConnection>, AppError> {
             let v = val.trim();
             match key {
                 "ConnectionName" | "Name" => name = v.to_string(),
+                "GroupName" | "Group" | "FolderName" => {
+                    if !v.is_empty() {
+                        attr_group = Some(v.to_string());
+                    }
+                }
                 "ConnType" => orig_type = v.to_string(),
                 "Host" => host = v.to_string(),
                 "DatabaseFileName" => db_file_name = v.to_string(),
@@ -289,6 +298,11 @@ pub fn parse_ncx_str(xml: &str) -> Result<Vec<ParsedNcxConnection>, AppError> {
         };
         ssh_raw_secret.zeroize();
 
+        let group_name = attr_group
+            .or_else(|| ancestor_group.map(str::to_string))
+            .map(|g| g.trim().to_string())
+            .filter(|g| !g.is_empty());
+
         Ok(ParsedNcxConnection {
             preview: NcxConnectionPreview {
                 index,
@@ -297,6 +311,7 @@ pub fn parse_ncx_str(xml: &str) -> Result<Vec<ParsedNcxConnection>, AppError> {
                 } else {
                     name
                 },
+                group_name,
                 db_type,
                 original_type: orig_type,
                 supported,
@@ -321,7 +336,7 @@ pub fn parse_ncx_str(xml: &str) -> Result<Vec<ParsedNcxConnection>, AppError> {
 
     loop {
         match reader.read_event() {
-            Ok(Event::Start(ref e)) | Ok(Event::Empty(ref e)) => {
+            Ok(Event::Start(ref e)) => {
                 let tag = e.name().as_ref().to_string();
                 if tag.eq_ignore_ascii_case("Connections") {
                     for attr in e.attributes().flatten() {
@@ -334,9 +349,53 @@ pub fn parse_ncx_str(xml: &str) -> Result<Vec<ParsedNcxConnection>, AppError> {
                             }
                         }
                     }
+                } else if tag.eq_ignore_ascii_case("Group") || tag.eq_ignore_ascii_case("Folder") {
+                    let mut gname = String::new();
+                    for attr in e.attributes().flatten() {
+                        let k = attr.key.as_ref();
+                        if k.eq_ignore_ascii_case("Name") || k.eq_ignore_ascii_case("GroupName") {
+                            if let Ok(v) = attr.normalized_value(XmlVersion::Implicit1_0) {
+                                gname = v.trim().to_string();
+                            }
+                        }
+                    }
+                    group_stack.push(gname);
                 } else if tag.eq_ignore_ascii_case("Connection") {
-                    let parsed = parse_elem(e, prefer_v12, out.len())?;
+                    let joined: Vec<&str> = group_stack
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let ancestor = if joined.is_empty() {
+                        None
+                    } else {
+                        Some(joined.join(" / "))
+                    };
+                    let parsed = parse_elem(e, prefer_v12, out.len(), ancestor.as_deref())?;
                     out.push(parsed);
+                }
+            }
+            Ok(Event::Empty(ref e)) => {
+                let tag = e.name().as_ref().to_string();
+                if tag.eq_ignore_ascii_case("Connection") {
+                    let joined: Vec<&str> = group_stack
+                        .iter()
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let ancestor = if joined.is_empty() {
+                        None
+                    } else {
+                        Some(joined.join(" / "))
+                    };
+                    let parsed = parse_elem(e, prefer_v12, out.len(), ancestor.as_deref())?;
+                    out.push(parsed);
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let tag = e.name().as_ref().to_string();
+                if tag.eq_ignore_ascii_case("Group") || tag.eq_ignore_ascii_case("Folder") {
+                    group_stack.pop();
                 }
             }
             Ok(Event::Eof) => break,
@@ -463,5 +522,29 @@ mod tests {
         assert!(parsed[5].preview.supported);
         assert_eq!(parsed[5].preview.db_type.as_deref(), Some("redis"));
         assert_eq!(parsed[5].preview.port, 6379);
+    }
+
+    #[test]
+    fn preserves_group_from_attributes_and_nested_elements() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<Connections Ver="1.2">
+  <Connection ConnectionName="Flat Grouped" GroupName="Analytics" ConnType="MYSQL" Host="10.0.0.1" Port="3306" UserName="u" />
+  <Group Name="Production">
+    <Connection ConnectionName="Nested Primary" ConnType="PGSQL" Host="10.0.0.2" Port="5432" UserName="pg" />
+    <Folder Name="Cache">
+      <Connection ConnectionName="Nested Redis" ConnType="REDIS" Host="10.0.0.3" Port="6379" />
+    </Folder>
+    <Connection ConnectionName="Override Group" GroupName="Special" ConnType="MARIADB" Host="10.0.0.4" Port="3306" UserName="m" />
+  </Group>
+  <Connection ConnectionName="Ungrouped" ConnType="SQLITE" DatabaseFileName="test.db" />
+</Connections>"#;
+
+        let parsed = parse_ncx_str(xml).unwrap();
+        assert_eq!(parsed.len(), 5);
+        assert_eq!(parsed[0].preview.group_name.as_deref(), Some("Analytics"));
+        assert_eq!(parsed[1].preview.group_name.as_deref(), Some("Production"));
+        assert_eq!(parsed[2].preview.group_name.as_deref(), Some("Production / Cache"));
+        assert_eq!(parsed[3].preview.group_name.as_deref(), Some("Special"));
+        assert!(parsed[4].preview.group_name.is_none());
     }
 }

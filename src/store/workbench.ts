@@ -4,6 +4,7 @@ import {
   type AiProfileSummary,
   type AiTaskKind,
   type ColumnInfo,
+  type ConnectionGroup,
   type ConnectionSummary,
   type DatabaseObjects,
   type DestructiveWarning,
@@ -29,12 +30,14 @@ import {
   createDatabase,
   createSchema,
   deleteConnection,
+  deleteConnectionGroup,
   disconnectConnection,
   dropDatabase,
   dropSchema,
   executeSql,
   explainSql,
   formatIpcError,
+  getObjectDefinition,
   getRuntimeInfo,
   getMcpStatus,
   getSettings,
@@ -42,6 +45,7 @@ import {
   getTableDdl,
   getTableDesign,
   getVaultStatus,
+  listConnectionGroups,
   listConnections,
   listDatabaseObjects,
   listDatabases,
@@ -50,10 +54,19 @@ import {
   listSnippets,
   listTableColumns,
   listTableIndexes,
+  moveConnectionToGroup,
   redisListDatabases,
+  saveConnectionGroup,
   setSetting,
   tableMaintenance,
 } from "@/lib/ipc";
+import {
+  type PersistedObjectMeta,
+  SESSION_SETTING_KEY,
+  sanitizeSession,
+  serializeSession,
+} from "@/lib/session";
+import type { SqlParamValue } from "@/lib/sqlParams";
 
 export type ThemeMode = "dark" | "light";
 export type AccentPreset = "sky" | "indigo" | "emerald" | "amber" | "rose";
@@ -105,6 +118,8 @@ export interface QueryTab {
   explainPlan?: ExplainPlanResponse;
   error?: string;
   activeResultIndex: number;
+  objectMeta?: PersistedObjectMeta;
+  paramValues?: Record<string, SqlParamValue>;
 }
 
 export interface TableTab {
@@ -206,6 +221,7 @@ export interface LogEntry {
 interface ConnectionModalState {
   open: boolean;
   editing: ConnectionSummary | null;
+  defaultGroupId?: string | null;
 }
 
 export type ExportModalTarget =
@@ -384,7 +400,10 @@ interface WorkbenchState {
   vaultStatus: VaultStatus | null;
   securityModalOpen: boolean;
   pendingDestructive: PendingDestructiveState | null;
+  connectionGroups: ConnectionGroup[];
+  collapsedGroupIds: string[];
   connections: ConnectionSummary[];
+  sessionRestored: boolean;
   connectedIds: Record<string, { serverVersion: string }>;
   databasesByConn: Record<string, string[]>;
   redisDbsByConn: Record<string, RedisDbInfo[]>;
@@ -432,9 +451,17 @@ interface WorkbenchState {
   toggleBottomPanel: () => void;
   setBottomPanelTab: (tab: BottomPanelTab) => void;
 
-  openNewConnectionModal: () => void;
+  openNewConnectionModal: (defaultGroupId?: string | null) => void;
   openEditConnectionModal: (conn: ConnectionSummary) => void;
   closeConnectionModal: () => void;
+  refreshConnectionGroups: () => Promise<void>;
+  saveConnectionGroupAction: (input: {
+    id?: string | null;
+    name: string;
+  }) => Promise<ConnectionGroup | null>;
+  deleteConnectionGroupAction: (id: string) => Promise<void>;
+  moveConnectionToGroupAction: (connectionId: string, groupId: string | null) => Promise<void>;
+  toggleGroupCollapsed: (groupId: string) => void;
   openExportModal: (target: ExportModalTarget) => void;
   closeExportModal: () => void;
   openImportModal: (target: ImportModalTarget) => void;
@@ -502,7 +529,16 @@ interface WorkbenchState {
     schema?: string;
     initialSql?: string;
     titleOverride?: string;
+    objectMeta?: PersistedObjectMeta;
   }) => void;
+  openObjectDefinitionTab: (
+    connectionId: string,
+    database: string,
+    objectType: "view" | "procedure" | "function" | "trigger" | "table",
+    name: string,
+    schema?: string,
+  ) => Promise<void>;
+  setQueryTabParamValues: (tabId: string, values: Record<string, SqlParamValue>) => void;
   openTableTab: (connectionId: string, database: string, table: string, schema?: string) => Promise<void>;
   loadTablePage: (
     tabId: string,
@@ -573,7 +609,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   vaultStatus: null,
   securityModalOpen: false,
   pendingDestructive: null,
+  connectionGroups: [],
+  collapsedGroupIds: [],
   connections: [],
+  sessionRestored: false,
   connectedIds: {},
   databasesByConn: {},
   redisDbsByConn: {},
@@ -581,7 +620,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   objectsByDb: {},
   columnsByTable: {},
   indexesByTable: {},
-  connectionModal: { open: false, editing: null },
+  connectionModal: { open: false, editing: null, defaultGroupId: null },
   exportModal: null,
   importModal: null,
   mockDataModal: null,
@@ -632,20 +671,48 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       applyAccentAttr(nextAccent);
       applyLocaleAttr(nextLocale);
 
-      const [connections, history, snippets] = vaultStatus.is_locked
-        ? [[], [], []]
-        : await Promise.all([listConnections(), listQueryHistory(null, 100), listSnippets()]);
+      const [connections, connectionGroups, history, snippets] = vaultStatus.is_locked
+        ? [[], [], [], []]
+        : await Promise.all([
+            listConnections(),
+            listConnectionGroups(),
+            listQueryHistory(null, 100),
+            listSnippets(),
+          ]);
+
+      const restored = vaultStatus.is_locked
+        ? null
+        : sanitizeSession(
+            settings[SESSION_SETTING_KEY],
+            new Set(connections.map((c) => c.id)),
+            new Set(connectionGroups.map((g) => g.id)),
+          );
 
       set((state) => ({
         runtimeInfo: info,
         vaultStatus,
         connections,
+        connectionGroups,
         queryHistory: history,
         snippets,
         theme: nextTheme,
         accent: nextAccent,
         locale: nextLocale,
         hydrated: true,
+        sessionRestored: !vaultStatus.is_locked,
+        ...(restored
+          ? {
+              tabs: restored.tabs,
+              activeTabId: restored.activeTabId,
+              queryCounter: restored.queryCounter,
+              sidebarCollapsed: restored.sidebarCollapsed,
+              sidebarWidth: restored.sidebarWidth,
+              bottomPanelOpen: restored.bottomPanelOpen,
+              bottomPanelHeight: restored.bottomPanelHeight,
+              bottomPanelTab: restored.bottomPanelTab,
+              collapsedGroupIds: restored.collapsedGroupIds,
+            }
+          : {}),
         logs: [
           ...state.logs,
           {
@@ -665,6 +732,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         ],
       }));
       if (!vaultStatus.is_locked) {
+        lastPersistedSnapshotKey = makeSessionSignature(get());
         void get().refreshMcpStatus();
         void get().refreshAiProfiles();
       }
@@ -677,12 +745,39 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   loadUnlockedData: async () => {
     try {
-      const [connections, history, snippets] = await Promise.all([
+      const [settings, connections, connectionGroups, history, snippets] = await Promise.all([
+        getSettings(),
         listConnections(),
+        listConnectionGroups(),
         listQueryHistory(null, 100),
         listSnippets(),
       ]);
-      set({ connections, queryHistory: history, snippets });
+      const restored = sanitizeSession(
+        settings[SESSION_SETTING_KEY],
+        new Set(connections.map((c) => c.id)),
+        new Set(connectionGroups.map((g) => g.id)),
+      );
+      set({
+        connections,
+        connectionGroups,
+        queryHistory: history,
+        snippets,
+        sessionRestored: true,
+        ...(restored
+          ? {
+              tabs: restored.tabs,
+              activeTabId: restored.activeTabId,
+              queryCounter: restored.queryCounter,
+              sidebarCollapsed: restored.sidebarCollapsed,
+              sidebarWidth: restored.sidebarWidth,
+              bottomPanelOpen: restored.bottomPanelOpen,
+              bottomPanelHeight: restored.bottomPanelHeight,
+              bottomPanelTab: restored.bottomPanelTab,
+              collapsedGroupIds: restored.collapsedGroupIds,
+            }
+          : {}),
+      });
+      lastPersistedSnapshotKey = makeSessionSignature(get());
       void get().refreshMcpStatus();
       void get().refreshAiProfiles();
     } catch (err) {
@@ -695,7 +790,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const [vaultStatus, runtimeInfo] = await Promise.all([getVaultStatus(), getRuntimeInfo()]);
       if (vaultStatus.is_locked) {
         clearAllToastTimers();
-        set({ vaultStatus, runtimeInfo, toasts: [] });
+        cancelSessionPersistTimer();
+        set({ vaultStatus, runtimeInfo, toasts: [], sessionRestored: false });
       } else {
         set({ vaultStatus, runtimeInfo });
       }
@@ -795,9 +891,102 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     if (tab === "history") void get().refreshQueryHistory();
   },
 
-  openNewConnectionModal: () => set({ connectionModal: { open: true, editing: null } }),
-  openEditConnectionModal: (conn) => set({ connectionModal: { open: true, editing: conn } }),
-  closeConnectionModal: () => set({ connectionModal: { open: false, editing: null } }),
+  openNewConnectionModal: (defaultGroupId = null) =>
+    set({ connectionModal: { open: true, editing: null, defaultGroupId } }),
+  openEditConnectionModal: (conn) =>
+    set({ connectionModal: { open: true, editing: conn, defaultGroupId: conn.group_id } }),
+  closeConnectionModal: () =>
+    set({ connectionModal: { open: false, editing: null, defaultGroupId: null } }),
+
+  refreshConnectionGroups: async () => {
+    try {
+      const connectionGroups = await listConnectionGroups();
+      set({ connectionGroups });
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+    }
+  },
+
+  saveConnectionGroupAction: async (input) => {
+    const trimmed = input.name.trim();
+    if (!trimmed) return null;
+    try {
+      const saved = await saveConnectionGroup({ id: input.id ?? null, name: trimmed });
+      await get().refreshConnectionGroups();
+      get().pushToast(
+        "success",
+        translate(
+          get().locale,
+          input.id ? "toast.groupRenamed" : "toast.groupCreated",
+          { name: saved.name },
+        ),
+      );
+      return saved;
+    } catch (err) {
+      const msg = formatIpcError(err);
+      get().addLogKey("error", "logs.actionFailed", { error: msg });
+      get().pushToast("error", msg, 4200);
+      return null;
+    }
+  },
+
+  deleteConnectionGroupAction: async (id) => {
+    const grp = get().connectionGroups.find((g) => g.id === id);
+    try {
+      await deleteConnectionGroup(id);
+      set((state) => ({
+        connectionGroups: state.connectionGroups.filter((g) => g.id !== id),
+        collapsedGroupIds: state.collapsedGroupIds.filter((gid) => gid !== id),
+        connections: state.connections.map((c) =>
+          c.group_id === id ? { ...c, group_id: null } : c,
+        ),
+      }));
+      get().pushToast(
+        "info",
+        translate(get().locale, "toast.groupDeleted", { name: grp?.name ?? id }),
+      );
+    } catch (err) {
+      const msg = formatIpcError(err);
+      get().addLogKey("error", "logs.actionFailed", { error: msg });
+      get().pushToast("error", msg, 4200);
+    }
+  },
+
+  moveConnectionToGroupAction: async (connectionId, groupId) => {
+    try {
+      const updated = await moveConnectionToGroup(connectionId, groupId);
+      set((state) => ({
+        connections: state.connections.map((c) => (c.id === connectionId ? updated : c)),
+      }));
+      const targetGroup = groupId
+        ? get().connectionGroups.find((g) => g.id === groupId)?.name
+        : undefined;
+      get().pushToast(
+        "success",
+        targetGroup
+          ? translate(get().locale, "toast.connMovedToGroup", {
+              name: updated.name,
+              group: targetGroup,
+            })
+          : translate(get().locale, "toast.connRemovedFromGroup", { name: updated.name }),
+      );
+    } catch (err) {
+      const msg = formatIpcError(err);
+      get().addLogKey("error", "logs.actionFailed", { error: msg });
+      get().pushToast("error", msg, 4200);
+    }
+  },
+
+  toggleGroupCollapsed: (groupId) => {
+    set((state) => {
+      const exists = state.collapsedGroupIds.includes(groupId);
+      return {
+        collapsedGroupIds: exists
+          ? state.collapsedGroupIds.filter((id) => id !== groupId)
+          : [...state.collapsedGroupIds, groupId],
+      };
+    });
+  },
   openExportModal: (target) => set({ exportModal: target }),
   closeExportModal: () => set({ exportModal: null }),
   openImportModal: (target) => set({ importModal: target }),
@@ -870,8 +1059,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   refreshConnections: async () => {
     try {
-      const connections = await listConnections();
-      set({ connections });
+      const [connections, connectionGroups] = await Promise.all([
+        listConnections(),
+        listConnectionGroups(),
+      ]);
+      set({ connections, connectionGroups });
     } catch (err) {
       get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
     }
@@ -900,6 +1092,36 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         const nextIdxs = Object.fromEntries(
           Object.entries(state.indexesByTable).filter(([k]) => !k.startsWith(`${id}::`)),
         );
+        const prunedTabs: WorkbenchTab[] = state.tabs
+          .filter((t) => {
+            if (
+              t.type === "table" ||
+              t.type === "designer" ||
+              t.type === "redis" ||
+              t.type === "er_diagram"
+            ) {
+              return t.connectionId !== id;
+            }
+            return true;
+          })
+          .map((t) => {
+            if (t.type === "query" && t.connectionId === id) {
+              return {
+                ...t,
+                connectionId: undefined,
+                database: undefined,
+                schema: undefined,
+                objectMeta: undefined,
+              };
+            }
+            if (t.type === "schema_diff" && t.initialSource?.connectionId === id) {
+              return { ...t, initialSource: undefined };
+            }
+            return t;
+          });
+        const finalTabs: WorkbenchTab[] =
+          prunedTabs.length > 0 ? prunedTabs : [{ id: "welcome", type: "welcome" }];
+        const activeOk = finalTabs.some((t) => t.id === state.activeTabId);
         return {
           connections: state.connections.filter((c) => c.id !== id),
           connectedIds: nextConnected,
@@ -909,6 +1131,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           objectsByDb: nextObjs,
           columnsByTable: nextCols,
           indexesByTable: nextIdxs,
+          tabs: finalTabs,
+          activeTabId: activeOk ? state.activeTabId : finalTabs[0].id,
         };
       });
       get().addLogKey("info", "logs.connectionDeleted", { name: conn?.name ?? id });
@@ -1152,11 +1376,45 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       maxRows: 1000,
       isRunning: false,
       activeResultIndex: 0,
+      objectMeta: opts?.objectMeta,
     };
     set((state) => ({
       tabs: [...state.tabs, newTab],
       activeTabId: id,
       queryCounter: n + 1,
+    }));
+  },
+
+  openObjectDefinitionTab: async (connectionId, database, objectType, name, schema) => {
+    try {
+      const def = await getObjectDefinition(
+        connectionId,
+        database,
+        objectType,
+        name,
+        schema ?? null,
+      );
+      get().openQueryTab({
+        connectionId,
+        database,
+        schema,
+        initialSql: `${def.ddl}\n`,
+        titleOverride: `${name}.sql`,
+        objectMeta: { objectType, name },
+      });
+    } catch (err) {
+      const msg = formatIpcError(err);
+      get().addLogKey("error", "logs.actionFailed", { error: msg });
+      get().pushToast("error", msg, 4500);
+      set({ bottomPanelOpen: true, bottomPanelTab: "logs" });
+    }
+  },
+
+  setQueryTabParamValues: (tabId, values) => {
+    set((state) => ({
+      tabs: state.tabs.map((t) =>
+        t.id === tabId && t.type === "query" ? { ...t, paramValues: values } : t,
+      ),
     }));
   },
 
@@ -1882,3 +2140,98 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
 
   clearLogs: () => set({ logs: [] }),
 }));
+
+// ---------- Debounced Workspace Session Persistence (Zero Sensitive Data) ----------
+
+let sessionPersistTimer: ReturnType<typeof setTimeout> | null = null;
+let lastPersistedSnapshotKey = "";
+
+function cancelSessionPersistTimer() {
+  if (sessionPersistTimer) {
+    clearTimeout(sessionPersistTimer);
+    sessionPersistTimer = null;
+  }
+}
+
+function makeSessionSignature(state: WorkbenchState): string {
+  return JSON.stringify({
+    activeTabId: state.activeTabId,
+    queryCounter: state.queryCounter,
+    sidebarCollapsed: state.sidebarCollapsed,
+    sidebarWidth: state.sidebarWidth,
+    bottomPanelOpen: state.bottomPanelOpen,
+    bottomPanelHeight: state.bottomPanelHeight,
+    bottomPanelTab: state.bottomPanelTab,
+    collapsedGroupIds: state.collapsedGroupIds,
+    tabs: state.tabs.map((t) => {
+      if (t.type === "query") {
+        return {
+          id: t.id,
+          type: t.type,
+          q: t.queryIndex,
+          to: t.titleOverride,
+          c: t.connectionId,
+          d: t.database,
+          s: t.schema,
+          sql: t.sql,
+          m: t.maxRows,
+          om: t.objectMeta,
+        };
+      }
+      if (t.type === "table") {
+        return {
+          id: t.id,
+          type: t.type,
+          c: t.connectionId,
+          d: t.database,
+          s: t.schema,
+          t: t.table,
+          p: t.page,
+          ps: t.pageSize,
+          f: t.filters,
+          so: t.sort,
+        };
+      }
+      if (t.type === "redis") {
+        return { id: t.id, type: t.type, c: t.connectionId, db: t.dbIndex, v: t.initialView };
+      }
+      if (t.type === "schema_diff") {
+        return { id: t.id, type: t.type, src: t.initialSource };
+      }
+      if (t.type === "er_diagram") {
+        return { id: t.id, type: t.type, c: t.connectionId, d: t.database, s: t.schema };
+      }
+      return { id: t.id, type: t.type };
+    }),
+  });
+}
+
+export function flushWorkspaceSession(): void {
+  cancelSessionPersistTimer();
+  const state = useWorkbenchStore.getState();
+  if (!state.sessionRestored || state.vaultStatus?.is_locked) return;
+  const payload = serializeSession({
+    tabs: state.tabs,
+    activeTabId: state.activeTabId,
+    queryCounter: state.queryCounter,
+    sidebarCollapsed: state.sidebarCollapsed,
+    sidebarWidth: state.sidebarWidth,
+    bottomPanelOpen: state.bottomPanelOpen,
+    bottomPanelHeight: state.bottomPanelHeight,
+    bottomPanelTab: state.bottomPanelTab,
+    collapsedGroupIds: state.collapsedGroupIds,
+  });
+  void setSetting(SESSION_SETTING_KEY, payload).catch(() => {});
+}
+
+useWorkbenchStore.subscribe((state) => {
+  if (!state.sessionRestored || state.vaultStatus?.is_locked) return;
+  const sig = makeSessionSignature(state);
+  if (sig === lastPersistedSnapshotKey) return;
+  lastPersistedSnapshotKey = sig;
+  cancelSessionPersistTimer();
+  sessionPersistTimer = setTimeout(() => {
+    sessionPersistTimer = null;
+    flushWorkspaceSession();
+  }, 450);
+});

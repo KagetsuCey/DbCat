@@ -118,7 +118,7 @@ export function TopBar() {
 
         <button
           type="button"
-          onClick={openNewConnectionModal}
+          onClick={() => openNewConnectionModal()}
           className="flex cursor-pointer items-center gap-1.5 rounded-md px-3 py-1.5 text-[13px] font-medium transition-all hover:opacity-90 active:scale-[0.98]"
           style={{
             backgroundColor: "var(--accent)",

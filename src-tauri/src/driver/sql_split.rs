@@ -24,7 +24,8 @@ fn match_dollar_quote(chars: &[char], pos: usize) -> Option<String> {
 }
 
 /// Splits a SQL script into individual statements on `;` while ignoring
-/// semicolons inside quotes, backtick identifiers, dollar-quoted strings, and comments.
+/// semicolons inside quotes, backtick identifiers, dollar-quoted strings, comments,
+/// and `CREATE ... PROCEDURE/FUNCTION/TRIGGER ... BEGIN ... END` compound blocks.
 /// Treats `#` as a line comment when `hash_comments` is `true` (MySQL/MariaDB).
 pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Vec<String> {
     let mut statements = Vec::new();
@@ -40,6 +41,12 @@ pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Ve
     let mut in_line_comment = false;
     let mut in_block_comment = false;
     let mut dollar_tag: Option<Vec<char>> = None;
+
+    // Compound DDL tracking for MySQL/MariaDB procedures/functions/triggers and SQLite triggers.
+    let mut first_word: Option<String> = None;
+    let mut saw_non_compound_target = false;
+    let mut is_compound_ddl = false;
+    let mut compound_depth: usize = 0;
 
     while i < chars.len() {
         let ch = chars[i];
@@ -194,6 +201,11 @@ pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Ve
         }
 
         if ch == ';' {
+            if compound_depth > 0 {
+                current.push(ch);
+                i += 1;
+                continue;
+            }
             if has_code {
                 let trimmed = current.trim().to_string();
                 if !trimmed.is_empty() {
@@ -202,7 +214,45 @@ pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Ve
             }
             current.clear();
             has_code = false;
+            first_word = None;
+            saw_non_compound_target = false;
+            is_compound_ddl = false;
+            compound_depth = 0;
             i += 1;
+            continue;
+        }
+
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let mut word = String::new();
+            while i < chars.len() && (chars[i].is_ascii_alphanumeric() || chars[i] == '_') {
+                current.push(chars[i]);
+                word.push(chars[i].to_ascii_uppercase());
+                i += 1;
+            }
+            has_code = true;
+            if first_word.is_none() {
+                first_word = Some(word);
+            } else if first_word.as_deref() == Some("CREATE") {
+                if !is_compound_ddl && !saw_non_compound_target {
+                    if matches!(word.as_str(), "TABLE" | "VIEW" | "INDEX" | "DATABASE" | "SCHEMA") {
+                        saw_non_compound_target = true;
+                    } else if matches!(word.as_str(), "PROCEDURE" | "FUNCTION" | "TRIGGER") {
+                        is_compound_ddl = true;
+                    }
+                } else if is_compound_ddl {
+                    if word == "BEGIN" || (word == "CASE" && compound_depth > 0) {
+                        compound_depth += 1;
+                    } else if word == "END" && compound_depth > 0 {
+                        let next_kw = peek_next_keyword(&chars, i, hash_comments);
+                        if !matches!(
+                            next_kw.as_deref(),
+                            Some("IF") | Some("LOOP") | Some("WHILE") | Some("REPEAT")
+                        ) {
+                            compound_depth = compound_depth.saturating_sub(1);
+                        }
+                    }
+                }
+            }
             continue;
         }
 
@@ -221,6 +271,50 @@ pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Ve
     }
 
     statements
+}
+
+/// Peeks the next unquoted ASCII keyword starting at `pos`, skipping whitespace and comments.
+fn peek_next_keyword(chars: &[char], mut pos: usize, hash_comments: bool) -> Option<String> {
+    while pos < chars.len() {
+        let ch = chars[pos];
+        let next = chars.get(pos + 1).copied();
+        if ch.is_whitespace() {
+            pos += 1;
+            continue;
+        }
+        if ch == '-' && next == Some('-') {
+            pos += 2;
+            while pos < chars.len() && chars[pos] != '\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        if hash_comments && ch == '#' {
+            pos += 1;
+            while pos < chars.len() && chars[pos] != '\n' {
+                pos += 1;
+            }
+            continue;
+        }
+        if ch == '/' && next == Some('*') {
+            pos += 2;
+            while pos + 1 < chars.len() && !(chars[pos] == '*' && chars[pos + 1] == '/') {
+                pos += 1;
+            }
+            pos += 2;
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == '_' {
+            let mut kw = String::new();
+            while pos < chars.len() && (chars[pos].is_ascii_alphanumeric() || chars[pos] == '_') {
+                kw.push(chars[pos].to_ascii_uppercase());
+                pos += 1;
+            }
+            return Some(kw);
+        }
+        return None;
+    }
+    None
 }
 
 /// Splits a SQL script using MySQL-compatible comment rules (`#` as line comment).
@@ -718,5 +812,41 @@ mod tests {
                 "alter_drop"
             ]
         );
+    }
+
+    #[test]
+    fn keeps_compound_procedure_and_trigger_bodies_intact() {
+        let mysql_script = r#"
+DROP PROCEDURE IF EXISTS `demo`;
+CREATE PROCEDURE `demo`(IN x INT)
+BEGIN
+  IF x > 0 THEN
+    SELECT 1;
+  END IF;
+  SELECT 2;
+END;
+SELECT 3;
+"#;
+        let stmts = split_sql_statements_with_options(mysql_script, true);
+        assert_eq!(stmts.len(), 3);
+        assert!(stmts[0].starts_with("DROP PROCEDURE IF EXISTS"));
+        assert!(stmts[1].contains("SELECT 1;") && stmts[1].contains("SELECT 2;"));
+        assert_eq!(stmts[2], "SELECT 3");
+
+        let sqlite_trigger = r#"
+DROP TRIGGER IF EXISTS "tr_log";
+CREATE TRIGGER "tr_log" AFTER INSERT ON "users"
+BEGIN
+  UPDATE "users" SET "flag" = CASE WHEN NEW."id" > 0 THEN 1 ELSE 0 END WHERE "id" = NEW."id";
+  INSERT INTO "audit"("msg") VALUES ('ok');
+END;
+"#;
+        let stmts2 = split_sql_statements_with_options(sqlite_trigger, false);
+        assert_eq!(stmts2.len(), 2);
+        assert!(stmts2[1].contains("UPDATE \"users\"") && stmts2[1].contains("INSERT INTO \"audit\""));
+
+        // Plain transaction BEGIN; must still split normally
+        let tx_script = "BEGIN; SELECT 1; COMMIT;";
+        assert_eq!(split_sql_statements_with_options(tx_script, false).len(), 3);
     }
 }

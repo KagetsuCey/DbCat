@@ -743,6 +743,48 @@ export const enUS = {
   "logs.dbDropped": "Dropped database: {name}",
   "logs.schemaCreated": "Created schema: {name}",
   "logs.schemaDropped": "Dropped schema: {name}",
+
+  "sidebar.ctxNewGroup": "New Group...",
+  "sidebar.ctxRenameGroup": "Rename Group",
+  "sidebar.ctxDeleteGroup": "Delete Group",
+  "sidebar.ctxMoveToGroup": "Move to Group...",
+  "sidebar.emptyGroup": "No connections in this group",
+  "sidebar.ctxEditDefinition": "View / Edit Definition",
+
+  "dialog.createGroupTitle": "New Connection Group",
+  "dialog.renameGroupTitle": "Rename Connection Group",
+  "dialog.groupNameLabel": "Group Name",
+  "dialog.deleteGroupTitle": "Delete Connection Group",
+  "dialog.deleteGroupDesc": "Delete group \"{name}\"? Connections inside it will NOT be deleted and will move to ungrouped.",
+  "dialog.moveGroupTitle": "Move Connection to Group",
+  "dialog.moveGroupDesc": "Choose a target group for \"{name}\":",
+
+  "connModal.groupLabel": "Group",
+  "connModal.ungrouped": "Ungrouped",
+
+  "ncx.colGroup": "Group",
+
+  "query.readOnlyObjectBadge": "Read-only connection (apply blocked)",
+
+  "table.restoredHint": "This table tab was restored from your last session.",
+  "table.loadData": "Load Data",
+
+  "params.title": "SQL Query Parameters",
+  "params.desc": "Provide values for the detected placeholders. Values are escaped for the target dialect and remembered for this tab.",
+  "params.typeLabel": "Parameter Type",
+  "params.typeString": "String",
+  "params.typeNumber": "Number",
+  "params.typeBoolean": "Boolean",
+  "params.valuePlaceholder": "Enter value...",
+  "params.escapeHint": "Dialect escaping: {dialect} · Original SQL in the editor stays unchanged.",
+  "params.runBtn": "Substitute & Run",
+  "params.explainBtn": "Substitute & Explain",
+
+  "toast.groupCreated": "Group created: {name}",
+  "toast.groupRenamed": "Group renamed: {name}",
+  "toast.groupDeleted": "Group deleted: {name} (connections preserved)",
+  "toast.connMovedToGroup": "Moved \"{name}\" to {group}",
+  "toast.connRemovedFromGroup": "Moved \"{name}\" to ungrouped",
 } as const;
 
 export type MessageKey = keyof typeof enUS;

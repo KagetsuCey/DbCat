@@ -253,6 +253,15 @@ pub struct DatabaseObjects {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObjectDefinitionResponse {
+    pub object_type: String,
+    pub name: String,
+    pub ddl: String,
+    pub editable: bool,
+    pub read_only: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ColumnInfo {
     pub name: String,
     pub data_type: String,

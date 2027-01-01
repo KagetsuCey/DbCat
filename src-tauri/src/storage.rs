@@ -11,11 +11,23 @@ use crate::error::AppError;
 const SCHEMA_VERSION: i64 = 2;
 const MAX_SETTING_KEY_LEN: usize = 128;
 const MAX_SETTING_VALUE_LEN: usize = 65_536;
+const MAX_SESSION_VALUE_LEN: usize = 524_288;
+const MAX_GROUP_NAME_LEN: usize = 128;
 const MAX_HISTORY_LIMIT: usize = 500;
 const MAX_SNIPPET_TITLE_LEN: usize = 200;
 const MAX_SNIPPET_DESC_LEN: usize = 1_000;
 const MAX_SNIPPET_TAGS_LEN: usize = 500;
 const MAX_SNIPPET_SQL_LEN: usize = 200_000;
+
+pub const SETTING_WORKSPACE_SESSION: &str = "workspace.session";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConnectionGroup {
+    pub id: String,
+    pub name: String,
+    pub sort_order: i64,
+    pub created_at: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SqlSnippet {
@@ -264,9 +276,14 @@ impl LocalStorage {
                 "Setting key exceeds maximum length ({MAX_SETTING_KEY_LEN} bytes)"
             )));
         }
-        if value.len() > MAX_SETTING_VALUE_LEN {
+        let max_value_len = if key == SETTING_WORKSPACE_SESSION {
+            MAX_SESSION_VALUE_LEN
+        } else {
+            MAX_SETTING_VALUE_LEN
+        };
+        if value.len() > max_value_len {
             return Err(AppError::InvalidInput(format!(
-                "Setting value exceeds maximum length ({MAX_SETTING_VALUE_LEN} bytes)"
+                "Setting value exceeds maximum length ({max_value_len} bytes)"
             )));
         }
         let conn = self
@@ -281,6 +298,187 @@ impl LocalStorage {
             params![key, value, now],
         )?;
         Ok(())
+    }
+
+    pub fn list_connection_groups(&self) -> Result<Vec<ConnectionGroup>, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let mut stmt = conn.prepare(
+            "SELECT id, name, sort_order, created_at
+             FROM connection_groups
+             ORDER BY sort_order ASC, name ASC",
+        )?;
+        let rows = stmt.query_map([], map_connection_group)?;
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row?);
+        }
+        Ok(list)
+    }
+
+    pub fn save_connection_group(
+        &self,
+        id: &str,
+        name: &str,
+        sort_order: Option<i64>,
+    ) -> Result<ConnectionGroup, AppError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput("Group name cannot be empty".into()));
+        }
+        if trimmed.len() > MAX_GROUP_NAME_LEN {
+            return Err(AppError::InvalidInput(format!(
+                "Group name exceeds maximum length ({MAX_GROUP_NAME_LEN} bytes)"
+            )));
+        }
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let now = Utc::now().to_rfc3339();
+
+        let existing_order: Option<i64> = conn
+            .query_row(
+                "SELECT sort_order FROM connection_groups WHERE id = ?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?;
+
+        let resolved_order = match (sort_order, existing_order) {
+            (Some(o), _) => o,
+            (None, Some(existing)) => existing,
+            (None, None) => conn
+                .query_row(
+                    "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM connection_groups",
+                    [],
+                    |row| row.get(0),
+                )?,
+        };
+
+        conn.execute(
+            "INSERT INTO connection_groups (id, name, sort_order, created_at)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                sort_order = excluded.sort_order",
+            params![id, trimmed, resolved_order, now],
+        )?;
+
+        let saved = conn.query_row(
+            "SELECT id, name, sort_order, created_at
+             FROM connection_groups
+             WHERE id = ?1",
+            params![id],
+            map_connection_group,
+        )?;
+        Ok(saved)
+    }
+
+    pub fn find_or_create_group_by_name(&self, name: &str) -> Result<ConnectionGroup, AppError> {
+        let trimmed = name.trim();
+        if trimmed.is_empty() {
+            return Err(AppError::InvalidInput("Group name cannot be empty".into()));
+        }
+        let capped: String = if trimmed.len() > MAX_GROUP_NAME_LEN {
+            let mut bytes = 0usize;
+            trimmed
+                .chars()
+                .take_while(|c| {
+                    bytes += c.len_utf8();
+                    bytes <= MAX_GROUP_NAME_LEN
+                })
+                .collect()
+        } else {
+            trimmed.to_string()
+        };
+        let existing = {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+            conn.query_row(
+                "SELECT id, name, sort_order, created_at
+                 FROM connection_groups
+                 WHERE LOWER(name) = LOWER(?1)
+                 ORDER BY sort_order ASC
+                 LIMIT 1",
+                params![capped],
+                map_connection_group,
+            )
+            .optional()?
+        };
+        if let Some(group) = existing {
+            return Ok(group);
+        }
+        let new_id = uuid::Uuid::new_v4().to_string();
+        self.save_connection_group(&new_id, &capped, None)
+    }
+
+    pub fn delete_connection_group(&self, id: &str) -> Result<(), AppError> {
+        let mut conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let tx = conn.transaction()?;
+        // Explicitly clear group_id before delete (belt-and-suspenders alongside ON DELETE SET NULL)
+        // so connections are strictly preserved.
+        tx.execute(
+            "UPDATE connections SET group_id = NULL WHERE group_id = ?1",
+            params![id],
+        )?;
+        tx.execute("DELETE FROM connection_groups WHERE id = ?1", params![id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn move_connection_to_group(
+        &self,
+        connection_id: &str,
+        group_id: Option<&str>,
+    ) -> Result<ConnectionSummary, AppError> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
+        let normalized_group = group_id.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(gid) = normalized_group {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM connection_groups WHERE id = ?1)",
+                params![gid],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(AppError::NotFound(format!(
+                    "Connection group not found: {gid}"
+                )));
+            }
+        }
+        let now = Utc::now().to_rfc3339();
+        let affected = conn.execute(
+            "UPDATE connections SET group_id = ?1, updated_at = ?2 WHERE id = ?3",
+            params![normalized_group, now, connection_id],
+        )?;
+        if affected == 0 {
+            return Err(AppError::NotFound(format!(
+                "Connection not found: {connection_id}"
+            )));
+        }
+        let summary = conn.query_row(
+            "SELECT id, group_id, name, db_type, host, port, username, database_name,
+                    color_tag, read_only,
+                    encrypted_password IS NOT NULL,
+                    encrypted_ssh_secret IS NOT NULL,
+                    encrypted_proxy_password IS NOT NULL,
+                    options_json, created_at, updated_at
+             FROM connections
+             WHERE id = ?1",
+            params![connection_id],
+            map_connection_summary,
+        )?;
+        Ok(summary)
     }
 
     pub fn list_connections(&self) -> Result<Vec<ConnectionSummary>, AppError> {
@@ -354,6 +552,24 @@ impl LocalStorage {
             .map_err(|_| AppError::Storage("Storage mutex poisoned".into()))?;
         let now = Utc::now().to_rfc3339();
 
+        let normalized_group = record
+            .group_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(gid) = normalized_group {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM connection_groups WHERE id = ?1)",
+                params![gid],
+                |row| row.get(0),
+            )?;
+            if !exists {
+                return Err(AppError::NotFound(format!(
+                    "Connection group not found: {gid}"
+                )));
+            }
+        }
+
         let existing: Option<(Option<String>, Option<String>, Option<String>)> = conn
             .query_row(
                 "SELECT encrypted_password, encrypted_ssh_secret, encrypted_proxy_password
@@ -400,7 +616,7 @@ impl LocalStorage {
                 updated_at = excluded.updated_at",
             params![
                 record.id,
-                record.group_id,
+                normalized_group,
                 record.name,
                 record.db_type,
                 record.host,
@@ -614,6 +830,15 @@ impl LocalStorage {
     }
 }
 
+fn map_connection_group(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConnectionGroup> {
+    Ok(ConnectionGroup {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        sort_order: row.get(2)?,
+        created_at: row.get(3)?,
+    })
+}
+
 fn map_snippet(row: &rusqlite::Row<'_>) -> rusqlite::Result<SqlSnippet> {
     Ok(SqlSnippet {
         id: row.get(0)?,
@@ -821,8 +1046,88 @@ mod tests {
 
         let big_val = "v".repeat(MAX_SETTING_VALUE_LEN + 1);
         assert!(storage.set_setting("valid", &big_val).is_err());
+        // workspace.session supports up to MAX_SESSION_VALUE_LEN
+        assert!(storage.set_setting(SETTING_WORKSPACE_SESSION, &big_val).is_ok());
+        let too_big_session = "v".repeat(MAX_SESSION_VALUE_LEN + 1);
+        assert!(storage
+            .set_setting(SETTING_WORKSPACE_SESSION, &too_big_session)
+            .is_err());
 
         assert!(storage.set_setting("   ", "ok").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn connection_groups_crud_move_and_preserve_connections_on_delete() {
+        let (dir, db_path) = temp_db_path();
+        let storage = LocalStorage::open(&db_path).unwrap();
+
+        let g1 = storage.save_connection_group("g1", "  Production  ", None).unwrap();
+        assert_eq!(g1.name, "Production");
+        assert_eq!(g1.sort_order, 0);
+
+        let g2 = storage.find_or_create_group_by_name("Staging").unwrap();
+        assert_eq!(g2.sort_order, 1);
+
+        // Case-insensitive dedupe
+        let g1_again = storage.find_or_create_group_by_name("production").unwrap();
+        assert_eq!(g1_again.id, g1.id);
+
+        // Multi-byte UTF-8 truncation respects MAX_GROUP_NAME_LEN bytes and deduplicates
+        let long_cjk = "分".repeat(60); // 180 bytes > 128
+        let g_cjk_1 = storage.find_or_create_group_by_name(&long_cjk).unwrap();
+        assert!(g_cjk_1.name.len() <= MAX_GROUP_NAME_LEN);
+        let g_cjk_2 = storage.find_or_create_group_by_name(&long_cjk).unwrap();
+        assert_eq!(g_cjk_2.id, g_cjk_1.id);
+
+        // Missing group rejected cleanly on save_connection
+        let mut bad_conn = sample_record("c-bad", "Bad Group");
+        bad_conn.group_id = Some("missing-group".into());
+        assert!(storage
+            .save_connection(
+                &bad_conn,
+                PasswordUpdate::Set(None),
+                PasswordUpdate::Set(None),
+                PasswordUpdate::Set(None),
+            )
+            .is_err());
+
+        // Validation
+        assert!(storage.save_connection_group("bad", "   ", None).is_err());
+
+        // Rename preserves sort order
+        let g1_ren = storage.save_connection_group("g1", "Prod Cluster", None).unwrap();
+        assert_eq!(g1_ren.name, "Prod Cluster");
+        assert_eq!(g1_ren.sort_order, 0);
+
+        let conn = storage
+            .save_connection(
+                &sample_record("c1", "Main DB"),
+                PasswordUpdate::Set(None),
+                PasswordUpdate::Set(None),
+                PasswordUpdate::Set(None),
+            )
+            .unwrap();
+        assert!(conn.group_id.is_none());
+
+        let moved = storage.move_connection_to_group("c1", Some("g1")).unwrap();
+        assert_eq!(moved.group_id.as_deref(), Some("g1"));
+
+        assert!(storage
+            .move_connection_to_group("c1", Some("missing-group"))
+            .is_err());
+        assert!(storage
+            .move_connection_to_group("missing-conn", Some("g1"))
+            .is_err());
+
+        // Deleting a group preserves the connection and sets group_id = NULL
+        storage.delete_connection_group("g1").unwrap();
+        let conns = storage.list_connections().unwrap();
+        assert_eq!(conns.len(), 1);
+        assert_eq!(conns[0].id, "c1");
+        assert!(conns[0].group_id.is_none());
+        assert_eq!(storage.list_connection_groups().unwrap().len(), 2);
+
         let _ = fs::remove_dir_all(&dir);
     }
 

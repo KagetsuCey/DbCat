@@ -862,13 +862,33 @@ pub async fn list_database_objects(
         .await
         .map_err(|e| AppError::Driver(format!("Failed to list PostgreSQL routines: {e}")))?;
 
-    let routines = routine_rows
+    let mut routines: Vec<RoutineInfo> = routine_rows
         .into_iter()
         .map(|r| RoutineInfo {
             name: r.get(0),
             routine_type: r.get(1),
         })
         .collect();
+
+    let trigger_rows = client
+        .query(
+            "SELECT DISTINCT t.tgname \
+             FROM pg_trigger t \
+             JOIN pg_class c ON c.oid = t.tgrelid \
+             JOIN pg_namespace n ON n.oid = c.relnamespace \
+             WHERE n.nspname = $1 AND NOT t.tgisinternal \
+             ORDER BY t.tgname",
+            &[&sch],
+        )
+        .await
+        .unwrap_or_default();
+
+    for r in trigger_rows {
+        routines.push(RoutineInfo {
+            name: r.get(0),
+            routine_type: "TRIGGER".into(),
+        });
+    }
 
     Ok(DatabaseObjects {
         tables,
@@ -1141,6 +1161,105 @@ pub async fn get_table_ddl(
 ) -> Result<String, AppError> {
     let client = handle.get_client(Some(database)).await?;
     get_table_ddl_on_client(&client, schema, table).await
+}
+
+pub async fn get_object_definition(
+    handle: &PostgresHandle,
+    database: &str,
+    schema: Option<&str>,
+    object_type: &str,
+    name: &str,
+) -> Result<String, AppError> {
+    let kind = object_type.trim().to_ascii_lowercase();
+    let client = handle.get_client(Some(database)).await?;
+    let sch = normalize_schema(schema);
+
+    match kind.as_str() {
+        "table" => get_table_ddl_on_client(&client, Some(sch), name).await,
+        "view" => {
+            let tbl_q = quote_pg_table(Some(sch), name)?;
+            let row = client
+                .query_opt(
+                    "SELECT c.relkind::text, pg_get_viewdef(c.oid, true) \
+                     FROM pg_class c \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1 AND c.relname = $2 AND c.relkind IN ('v', 'm')",
+                    &[&sch, &name],
+                )
+                .await
+                .map_err(|e| AppError::Driver(format!("Failed to read view definition: {e}")))?
+                .ok_or_else(|| AppError::NotFound(format!("View not found: {sch}.{name}")))?;
+            let relkind: String = row.get(0);
+            let def: String = row.get(1);
+            let body = def.trim().trim_end_matches(';');
+            if relkind == "m" {
+                Ok(format!(
+                    "DROP MATERIALIZED VIEW IF EXISTS {tbl_q};\nCREATE MATERIALIZED VIEW {tbl_q} AS\n{body};"
+                ))
+            } else {
+                Ok(format!("CREATE OR REPLACE VIEW {tbl_q} AS\n{body};"))
+            }
+        }
+        "procedure" | "function" => {
+            let prokind = if kind == "procedure" { "p" } else { "f" };
+            let rows = client
+                .query(
+                    "SELECT pg_get_functiondef(p.oid) \
+                     FROM pg_proc p \
+                     JOIN pg_namespace n ON n.oid = p.pronamespace \
+                     WHERE n.nspname = $1 AND p.proname = $2 AND p.prokind::text = $3 \
+                     ORDER BY p.oid",
+                    &[&sch, &name, &prokind],
+                )
+                .await
+                .map_err(|e| AppError::Driver(format!("Failed to read {kind} definition: {e}")))?;
+            if rows.is_empty() {
+                return Err(AppError::NotFound(format!(
+                    "{kind} not found: {sch}.{name}"
+                )));
+            }
+            let defs: Vec<String> = rows
+                .into_iter()
+                .map(|r| {
+                    let s: String = r.get(0);
+                    format!("{};", s.trim().trim_end_matches(';'))
+                })
+                .collect();
+            Ok(defs.join("\n\n"))
+        }
+        "trigger" => {
+            let rows = client
+                .query(
+                    "SELECT c.relname, pg_get_triggerdef(t.oid, true) \
+                     FROM pg_trigger t \
+                     JOIN pg_class c ON c.oid = t.tgrelid \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1 AND t.tgname = $2 AND NOT t.tgisinternal \
+                     ORDER BY c.relname",
+                    &[&sch, &name],
+                )
+                .await
+                .map_err(|e| AppError::Driver(format!("Failed to read trigger definition: {e}")))?;
+            if rows.is_empty() {
+                return Err(AppError::NotFound(format!(
+                    "Trigger not found: {sch}.{name}"
+                )));
+            }
+            let name_q = quote_double_ident(name)?;
+            let mut scripts = Vec::with_capacity(rows.len());
+            for r in rows {
+                let tbl: String = r.get(0);
+                let def: String = r.get(1);
+                let tbl_q = quote_pg_table(Some(sch), &tbl)?;
+                let body = def.trim().trim_end_matches(';');
+                scripts.push(format!("DROP TRIGGER IF EXISTS {name_q} ON {tbl_q};\n{body};"));
+            }
+            Ok(scripts.join("\n\n"))
+        }
+        other => Err(AppError::InvalidInput(format!(
+            "Unsupported object type for definition lookup: {other}"
+        ))),
+    }
 }
 
 fn escape_like_value(raw: &str) -> String {

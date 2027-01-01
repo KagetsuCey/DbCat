@@ -50,6 +50,21 @@ export interface ConnectionOptions {
 
 export type DbType = "mysql" | "mariadb" | "postgres" | "sqlite" | "redis";
 
+export interface ConnectionGroup {
+  id: string;
+  name: string;
+  sort_order: number;
+  created_at: string;
+}
+
+export interface ObjectDefinitionResponse {
+  object_type: string;
+  name: string;
+  ddl: string;
+  editable: boolean;
+  read_only: boolean;
+}
+
 export interface ConnectionSummary {
   id: string;
   group_id: string | null;
@@ -472,6 +487,42 @@ export async function setSetting(key: string, value: string): Promise<void> {
   await invoke<void>("set_setting", { key, value });
 }
 
+export async function listConnectionGroups(): Promise<ConnectionGroup[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<ConnectionGroup[]>("list_connection_groups");
+}
+
+export async function saveConnectionGroup(input: {
+  id?: string | null;
+  name: string;
+  sort_order?: number | null;
+}): Promise<ConnectionGroup> {
+  requireTauri();
+  return invoke<ConnectionGroup>("save_connection_group", {
+    input: {
+      id: input.id ?? null,
+      name: input.name,
+      sort_order: input.sort_order ?? null,
+    },
+  });
+}
+
+export async function deleteConnectionGroup(id: string): Promise<void> {
+  requireTauri();
+  await invoke<void>("delete_connection_group", { id });
+}
+
+export async function moveConnectionToGroup(
+  connectionId: string,
+  groupId: string | null,
+): Promise<ConnectionSummary> {
+  requireTauri();
+  return invoke<ConnectionSummary>("move_connection_to_group", {
+    connectionId,
+    groupId,
+  });
+}
+
 export async function listConnections(): Promise<ConnectionSummary[]> {
   if (!isTauriRuntime()) return [];
   return invoke<ConnectionSummary[]>("list_connections");
@@ -566,6 +617,23 @@ export async function getTableDdl(
     connectionId,
     database,
     table,
+    schema: schema ?? null,
+  });
+}
+
+export async function getObjectDefinition(
+  connectionId: string,
+  database: string,
+  objectType: string,
+  name: string,
+  schema?: string | null,
+): Promise<ObjectDefinitionResponse> {
+  requireTauri();
+  return invoke<ObjectDefinitionResponse>("get_object_definition", {
+    connectionId,
+    database,
+    objectType,
+    name,
     schema: schema ?? null,
   });
 }
@@ -827,6 +895,7 @@ export interface SqlImportResult {
 export interface NcxConnectionPreview {
   index: number;
   name: string;
+  group_name?: string | null;
   db_type: string | null;
   original_type: string;
   supported: boolean;

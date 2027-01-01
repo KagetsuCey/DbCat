@@ -308,10 +308,28 @@ pub async fn list_database_objects(
         .await
         .map_err(|e| AppError::Driver(format!("Failed to list routines: {e}")))?;
 
-    let routines = routine_rows
+    let mut routines: Vec<RoutineInfo> = routine_rows
         .into_iter()
         .map(|(name, routine_type)| RoutineInfo { name, routine_type })
         .collect();
+
+    let trigger_rows: Vec<String> = conn
+        .exec(
+            "SELECT TRIGGER_NAME
+             FROM information_schema.TRIGGERS
+             WHERE TRIGGER_SCHEMA = ?
+             ORDER BY TRIGGER_NAME ASC",
+            (database,),
+        )
+        .await
+        .unwrap_or_default();
+
+    for name in trigger_rows {
+        routines.push(RoutineInfo {
+            name,
+            routine_type: "TRIGGER".into(),
+        });
+    }
 
     Ok(DatabaseObjects {
         tables,
@@ -431,6 +449,86 @@ pub async fn get_table_ddl(
     Err(AppError::NotFound(format!(
         "DDL not found for {database}.{table}"
     )))
+}
+
+fn ensure_create_or_replace_view(ddl: &str) -> String {
+    let trimmed = ddl.trim().trim_end_matches(';');
+    let upper = trimmed.to_ascii_uppercase();
+    if upper.starts_with("CREATE ") && !upper.starts_with("CREATE OR REPLACE ") {
+        format!("CREATE OR REPLACE {};", &trimmed["CREATE ".len()..])
+    } else {
+        format!("{trimmed};")
+    }
+}
+
+pub async fn get_object_definition(
+    pool: &Pool,
+    database: &str,
+    object_type: &str,
+    name: &str,
+) -> Result<String, AppError> {
+    let kind = object_type.trim().to_ascii_lowercase();
+    if kind == "table" {
+        return get_table_ddl(pool, database, name).await;
+    }
+
+    let mut conn = pool
+        .get_conn()
+        .await
+        .map_err(|e| AppError::Driver(format!("Connection error: {e}")))?;
+
+    let db_q = quote_mysql_ident(database)?;
+    let name_q = quote_mysql_ident(name)?;
+    let qualified = format!("{db_q}.{name_q}");
+
+    let (sql, col_idx, drop_prefix): (String, usize, Option<String>) = match kind.as_str() {
+        "view" => (format!("SHOW CREATE VIEW {qualified}"), 1, None),
+        "procedure" => (
+            format!("SHOW CREATE PROCEDURE {qualified}"),
+            2,
+            Some(format!("DROP PROCEDURE IF EXISTS {qualified};\n")),
+        ),
+        "function" => (
+            format!("SHOW CREATE FUNCTION {qualified}"),
+            2,
+            Some(format!("DROP FUNCTION IF EXISTS {qualified};\n")),
+        ),
+        "trigger" => (
+            format!("SHOW CREATE TRIGGER {qualified}"),
+            2,
+            Some(format!("DROP TRIGGER IF EXISTS {qualified};\n")),
+        ),
+        other => {
+            return Err(AppError::InvalidInput(format!(
+                "Unsupported object type for definition lookup: {other}"
+            )));
+        }
+    };
+
+    let row: Option<mysql_async::Row> = conn
+        .query_first(sql)
+        .await
+        .map_err(|e| AppError::Driver(format!("Failed to read {kind} definition: {e}")))?;
+
+    let Some(row) = row else {
+        return Err(AppError::NotFound(format!(
+            "Definition not found for {kind} {database}.{name}"
+        )));
+    };
+
+    let raw_ddl: Option<String> = row.get(col_idx);
+    let Some(text) = raw_ddl.filter(|s| !s.trim().is_empty()) else {
+        return Err(AppError::Driver(format!(
+            "Definition for {kind} {database}.{name} is unavailable (insufficient privileges or NULL body)"
+        )));
+    };
+
+    if kind == "view" {
+        Ok(ensure_create_or_replace_view(&text))
+    } else {
+        let body = text.trim().trim_end_matches(';');
+        Ok(format!("{}{body};", drop_prefix.unwrap_or_default()))
+    }
 }
 
 fn escape_like_pattern(s: &str) -> String {
@@ -2320,5 +2418,17 @@ mod tests {
         assert!(build_drop_database_sql("mysql").is_err());
         assert!(build_drop_database_sql("INFORMATION_SCHEMA").is_err());
         assert!(build_drop_database_sql("sys").is_err());
+    }
+
+    #[test]
+    fn rewrites_view_ddl_to_create_or_replace() {
+        assert_eq!(
+            ensure_create_or_replace_view("CREATE ALGORITHM=UNDEFINED VIEW `db`.`v` AS select 1"),
+            "CREATE OR REPLACE ALGORITHM=UNDEFINED VIEW `db`.`v` AS select 1;"
+        );
+        assert_eq!(
+            ensure_create_or_replace_view("CREATE OR REPLACE VIEW `db`.`v` AS select 1;"),
+            "CREATE OR REPLACE VIEW `db`.`v` AS select 1;"
+        );
     }
 }

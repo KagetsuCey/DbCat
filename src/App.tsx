@@ -11,7 +11,7 @@ import { ToastContainer } from "@/components/ToastContainer";
 import { TopBar } from "@/components/TopBar";
 import { VaultUnlockScreen } from "@/components/VaultUnlockScreen";
 import { isModPressed } from "@/lib/platform";
-import { useWorkbenchStore } from "@/store/workbench";
+import { flushWorkspaceSession, useWorkbenchStore } from "@/store/workbench";
 
 const ExportModal = lazy(() =>
   import("@/components/ExportModal").then((m) => ({ default: m.ExportModal })),
@@ -53,6 +53,12 @@ export function App() {
   useEffect(() => {
     void hydrate();
   }, [hydrate]);
+
+  useEffect(() => {
+    const onBeforeUnload = () => flushWorkspaceSession();
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, []);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

@@ -32,6 +32,7 @@ const COLOR_SWATCHES = ["#22c55e", "#38bdf8", "#f59e0b", "#ef4444", "#a855f7"];
 export function ConnectionModal() {
   const { t } = useI18n();
   const modal = useWorkbenchStore((s) => s.connectionModal);
+  const connectionGroups = useWorkbenchStore((s) => s.connectionGroups);
   const closeModal = useWorkbenchStore((s) => s.closeConnectionModal);
   const refreshConnections = useWorkbenchStore((s) => s.refreshConnections);
   const addLogKey = useWorkbenchStore((s) => s.addLogKey);
@@ -52,6 +53,7 @@ export function ConnectionModal() {
   const [database, setDatabase] = useState("");
   const [timeoutSecs, setTimeoutSecs] = useState("10");
   const [colorTag, setColorTag] = useState("#22c55e");
+  const [groupId, setGroupId] = useState("");
   const [readOnly, setReadOnly] = useState(false);
 
   // SSL / TLS
@@ -107,6 +109,7 @@ export function ConnectionModal() {
       setDatabase(editing.database_name ?? "");
       setTimeoutSecs(String(opts.connect_timeout_secs));
       setColorTag(editing.color_tag ?? "#22c55e");
+      setGroupId(editing.group_id ?? "");
       setReadOnly(editing.read_only);
 
       setTlsMode(opts.tls_mode);
@@ -141,6 +144,7 @@ export function ConnectionModal() {
       setDatabase("");
       setTimeoutSecs("10");
       setColorTag("#22c55e");
+      setGroupId(modal.defaultGroupId ?? "");
       setReadOnly(false);
 
       setTlsMode("disabled");
@@ -168,7 +172,7 @@ export function ConnectionModal() {
     setShowPassword(false);
     setTestMessage(null);
     setFormError(null);
-  }, [modal.open, editing]);
+  }, [modal.open, modal.defaultGroupId, editing]);
 
   useEffect(() => {
     if (!modal.open) return;
@@ -322,7 +326,7 @@ export function ConnectionModal() {
     try {
       const saved = await saveConnection({
         ...buildPayload(),
-        group_id: editing?.group_id ?? null,
+        group_id: groupId ? groupId : null,
         name: name.trim(),
         color_tag: colorTag,
       });
@@ -439,20 +443,41 @@ export function ConnectionModal() {
                 </div>
               </div>
 
-              <label className="block">
-                <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
-                  {t("connModal.name")}
-                </span>
-                <input
-                  type="text"
-                  required
-                  value={name}
-                  onChange={(e) => setName(e.target.value)}
-                  placeholder={t("connModal.namePlaceholder")}
-                  className="w-full rounded border px-3 py-1.5 outline-none focus:border-[var(--accent)]"
-                  style={inputStyle}
-                />
-              </label>
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                <label className="block sm:col-span-2">
+                  <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
+                    {t("connModal.name")}
+                  </span>
+                  <input
+                    type="text"
+                    required
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    placeholder={t("connModal.namePlaceholder")}
+                    className="w-full rounded border px-3 py-1.5 outline-none focus:border-[var(--accent)]"
+                    style={inputStyle}
+                  />
+                </label>
+
+                <label className="block">
+                  <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
+                    {t("connModal.groupLabel")}
+                  </span>
+                  <select
+                    value={groupId}
+                    onChange={(e) => setGroupId(e.target.value)}
+                    className="w-full rounded border px-2.5 py-1.5 text-xs outline-none focus:border-[var(--accent)]"
+                    style={inputStyle}
+                  >
+                    <option value="">{t("connModal.ungrouped")}</option>
+                    {connectionGroups.map((g) => (
+                      <option key={g.id} value={g.id}>
+                        {g.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
 
               {isSqlite ? (
                 <div className="space-y-2">

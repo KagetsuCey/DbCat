@@ -487,6 +487,46 @@ pub async fn get_table_ddl(
         .await
 }
 
+pub async fn get_object_definition(
+    handle: &SqliteHandle,
+    database: &str,
+    object_type: &str,
+    name: &str,
+) -> Result<String, AppError> {
+    let db = database.to_string();
+    let kind = object_type.trim().to_ascii_lowercase();
+    let obj_name = name.to_string();
+    handle
+        .run(move |conn| match kind.as_str() {
+            "table" => read_table_ddl_sync(conn, &db, &obj_name),
+            "view" | "trigger" => {
+                let db_q = normalize_db(&db)?;
+                let obj_q = quote_double_ident(&obj_name)?;
+                let sql: String = conn
+                    .query_row(
+                        &format!(
+                            "SELECT sql FROM {db_q}.sqlite_master WHERE name = ?1 AND type = ?2"
+                        ),
+                        rusqlite::params![obj_name, kind],
+                        |r| r.get(0),
+                    )
+                    .map_err(|e| {
+                        AppError::NotFound(format!("Definition not found for {kind} {obj_name}: {e}"))
+                    })?;
+                let kw = if kind == "view" { "VIEW" } else { "TRIGGER" };
+                let body = sql.trim().trim_end_matches(';');
+                Ok(format!("DROP {kw} IF EXISTS {db_q}.{obj_q};\n{body};"))
+            }
+            "procedure" | "function" => Err(AppError::InvalidInput(
+                "SQLite does not support stored procedures or functions".into(),
+            )),
+            other => Err(AppError::InvalidInput(format!(
+                "Unsupported object type for definition lookup: {other}"
+            ))),
+        })
+        .await
+}
+
 fn escape_like_value(raw: &str) -> String {
     raw.replace('\\', "\\\\")
         .replace('%', "\\%")
@@ -2037,5 +2077,60 @@ mod tests {
         assert!(autocommit);
         assert_eq!(fk_on, 1);
         assert_eq!(cnt, 1);
+    }
+
+    #[tokio::test]
+    async fn sqlite_get_object_definition_handles_views_triggers_and_guards() {
+        let dir = std::env::temp_dir().join(format!("dbcat-sqlite-def-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("test.sqlite");
+        let cfg = ConnectionConfig {
+            id: "s1".into(),
+            db_type: DbType::Sqlite,
+            host: db_path.to_string_lossy().into_owned(),
+            port: 0,
+            username: String::new(),
+            password: None,
+            ssh_secret: None,
+            proxy_password: None,
+            database: None,
+            read_only: false,
+            options: crate::driver::ConnectionOptions::default(),
+        };
+        let (handle, _) = open_connection(&cfg).await.unwrap();
+        execute_statements(
+            &handle,
+            false,
+            &[
+                "CREATE TABLE \"users\" (\"id\" INTEGER PRIMARY KEY, \"name\" TEXT)".into(),
+                "CREATE VIEW \"active_users\" AS SELECT \"id\", \"name\" FROM \"users\"".into(),
+                "CREATE TRIGGER \"tr_users\" AFTER INSERT ON \"users\" BEGIN UPDATE \"users\" SET \"name\" = 'ok' WHERE \"id\" = NEW.\"id\"; END".into(),
+            ],
+            Some(10),
+        )
+        .await
+        .unwrap();
+
+        let view_def = get_object_definition(&handle, "main", "view", "active_users")
+            .await
+            .unwrap();
+        assert!(view_def.contains("DROP VIEW IF EXISTS \"main\".\"active_users\";"));
+        assert!(view_def.contains("CREATE VIEW"));
+
+        let trig_def = get_object_definition(&handle, "main", "trigger", "tr_users")
+            .await
+            .unwrap();
+        assert!(trig_def.contains("DROP TRIGGER IF EXISTS \"main\".\"tr_users\";"));
+        assert!(trig_def.contains("CREATE TRIGGER"));
+
+        assert!(get_object_definition(&handle, "main", "procedure", "p")
+            .await
+            .is_err());
+        assert!(get_object_definition(&handle, "main", "view", "missing")
+            .await
+            .is_err());
+
+        drop(handle);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

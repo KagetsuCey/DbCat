@@ -27,15 +27,15 @@ use crate::driver::transfer::{
 use crate::driver::transfer_multi;
 use crate::driver::{
     ColumnInfo, ConnectionConfig, ConnectionOptions, DatabaseObjects, DbType, DestructiveWarning,
-    ExplainPlanResponse, IndexInfo, MutationResult, PingResult, ProcessInfo, ProxyConfig,
-    QueryExecutionResponse, SshConfig, TableDesignDraft, TableFilter, TableMaintenanceAction,
-    TableMutation, TablePageResponse, TableSort, TlsMode,
+    ExplainPlanResponse, IndexInfo, MutationResult, ObjectDefinitionResponse, PingResult,
+    ProcessInfo, ProxyConfig, QueryExecutionResponse, SshConfig, TableDesignDraft, TableFilter,
+    TableMaintenanceAction, TableMutation, TablePageResponse, TableSort, TlsMode,
 };
 use crate::error::AppError;
 use crate::navicat::{self, NcxConnectionPreview};
 use crate::storage::{
-    ConnectionSummary, NewQueryHistoryRecord, PasswordUpdate, QueryHistoryItem, SqlSnippet,
-    UpsertConnectionRecord, UpsertSnippetRecord,
+    ConnectionGroup, ConnectionSummary, NewQueryHistoryRecord, PasswordUpdate, QueryHistoryItem,
+    SqlSnippet, UpsertConnectionRecord, UpsertSnippetRecord, SETTING_WORKSPACE_SESSION,
 };
 use crate::AppState;
 
@@ -331,6 +331,9 @@ pub fn get_settings(state: State<'_, AppState>) -> Result<HashMap<String, String
     map.remove(crate::mcp::SETTING_MCP_TOKEN_ENC);
     map.remove(crate::mcp::SETTING_MCP_OAUTH_GRANTS_ENC);
     map.remove(crate::ai::SETTING_AI_SECRETS_ENC);
+    if state.vault.status().is_locked {
+        map.remove(SETTING_WORKSPACE_SESSION);
+    }
     Ok(map)
 }
 
@@ -340,7 +343,66 @@ pub fn set_setting(
     key: String,
     value: String,
 ) -> Result<(), AppError> {
+    if matches!(
+        key.as_str(),
+        crate::mcp::SETTING_MCP_TOKEN_ENC
+            | crate::mcp::SETTING_MCP_OAUTH_GRANTS_ENC
+            | crate::ai::SETTING_AI_SECRETS_ENC
+    ) {
+        return Err(AppError::InvalidInput(
+            "Cannot overwrite internal encrypted setting directly".into(),
+        ));
+    }
+    if key == SETTING_WORKSPACE_SESSION {
+        ensure_unlocked(&state)?;
+    }
     state.storage.set_setting(&key, &value)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SaveConnectionGroupInput {
+    pub id: Option<String>,
+    pub name: String,
+    pub sort_order: Option<i64>,
+}
+
+#[tauri::command]
+pub fn list_connection_groups(state: State<'_, AppState>) -> Result<Vec<ConnectionGroup>, AppError> {
+    ensure_unlocked(&state)?;
+    state.storage.list_connection_groups()
+}
+
+#[tauri::command]
+pub fn save_connection_group(
+    state: State<'_, AppState>,
+    input: SaveConnectionGroupInput,
+) -> Result<ConnectionGroup, AppError> {
+    ensure_unlocked(&state)?;
+    let id = input
+        .id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    state
+        .storage
+        .save_connection_group(&id, &input.name, input.sort_order)
+}
+
+#[tauri::command]
+pub fn delete_connection_group(state: State<'_, AppState>, id: String) -> Result<(), AppError> {
+    ensure_unlocked(&state)?;
+    state.storage.delete_connection_group(&id)
+}
+
+#[tauri::command]
+pub fn move_connection_to_group(
+    state: State<'_, AppState>,
+    connection_id: String,
+    group_id: Option<String>,
+) -> Result<ConnectionSummary, AppError> {
+    ensure_unlocked(&state)?;
+    state
+        .storage
+        .move_connection_to_group(&connection_id, group_id.as_deref())
 }
 
 #[tauri::command]
@@ -414,7 +476,7 @@ pub async fn save_connection(
     let summary = state.storage.save_connection(
         &UpsertConnectionRecord {
             id: id.clone(),
-            group_id: input.group_id,
+            group_id: input.group_id.filter(|s| !s.trim().is_empty()),
             name: input.name.trim().to_string(),
             db_type: db_type.as_str().to_string(),
             host: input.host.trim().to_string(),
@@ -657,6 +719,49 @@ pub async fn get_table_ddl(
             "Table DDL is not applicable to Redis connections".into(),
         )),
     }
+}
+
+#[tauri::command]
+pub async fn get_object_definition(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    object_type: String,
+    name: String,
+    schema: Option<String>,
+) -> Result<ObjectDefinitionResponse, AppError> {
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    let normalized_type = object_type.trim().to_ascii_lowercase();
+    let ddl = match &active.backend {
+        DriverBackend::Mysql(pool) => {
+            mysql::get_object_definition(pool, &database, &normalized_type, &name).await?
+        }
+        DriverBackend::Postgres(handle) => {
+            postgres::get_object_definition(
+                handle,
+                &database,
+                schema.as_deref(),
+                &normalized_type,
+                &name,
+            )
+            .await?
+        }
+        DriverBackend::Sqlite(handle) => {
+            sqlite::get_object_definition(handle, &database, &normalized_type, &name).await?
+        }
+        DriverBackend::Redis(_) => {
+            return Err(AppError::InvalidInput(
+                "Object definitions are not applicable to Redis connections".into(),
+            ));
+        }
+    };
+    Ok(ObjectDefinitionResponse {
+        object_type: normalized_type,
+        name,
+        ddl,
+        editable: !active.read_only,
+        read_only: active.read_only,
+    })
 }
 
 #[tauri::command]
@@ -1574,6 +1679,7 @@ pub async fn import_ncx_connections(
     .await
     .map_err(|e| AppError::Storage(format!("NCX import task failed: {e}")))??;
 
+    let mut group_cache: HashMap<String, String> = HashMap::new();
     let mut saved = Vec::new();
     for entry in parsed {
         if !selected_indices.contains(&entry.preview.index) || !entry.preview.supported {
@@ -1586,6 +1692,18 @@ pub async fn import_ncx_connections(
         if entry.preview.host.trim().is_empty() || (!is_sqlite && entry.preview.port == 0) {
             continue;
         }
+        let resolved_group_id = if let Some(ref gname) = entry.preview.group_name {
+            let cache_key = gname.trim().to_lowercase();
+            if let Some(id) = group_cache.get(&cache_key) {
+                Some(id.clone())
+            } else {
+                let grp = state.storage.find_or_create_group_by_name(gname)?;
+                group_cache.insert(cache_key, grp.id.clone());
+                Some(grp.id)
+            }
+        } else {
+            None
+        };
         let default_user = match db_type.as_str() {
             "postgres" => "postgres",
             "sqlite" | "redis" => "",
@@ -1624,7 +1742,7 @@ pub async fn import_ncx_connections(
         let summary = state.storage.save_connection(
             &UpsertConnectionRecord {
                 id: Uuid::new_v4().to_string(),
-                group_id: None,
+                group_id: resolved_group_id,
                 name: entry.preview.name.clone(),
                 db_type,
                 host: entry.preview.host.clone(),

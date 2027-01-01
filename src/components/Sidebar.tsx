@@ -12,6 +12,8 @@ import {
   FileCode2,
   Folder,
   FolderInput,
+  FolderOpen,
+  FolderPlus,
   GitCompareArrows,
   GitFork,
   Hash,
@@ -39,6 +41,10 @@ import { formatIpcError, redisFlushDb } from "@/lib/ipc";
 import { dbCacheKey, tableCacheKey, useWorkbenchStore } from "@/store/workbench";
 
 type PendingDialog =
+  | { kind: "create_group" }
+  | { kind: "rename_group"; groupId: string; name: string }
+  | { kind: "delete_group"; groupId: string; name: string }
+  | { kind: "move_conn_group"; connId: string; connName: string; currentGroupId: string | null }
   | { kind: "delete_conn"; connId: string; name: string }
   | { kind: "create_db"; connId: string; dbType: string }
   | { kind: "drop_db"; connId: string; db: string }
@@ -111,6 +117,12 @@ export function Sidebar() {
   const sidebarWidth = useWorkbenchStore((s) => s.sidebarWidth);
   const setSidebarWidth = useWorkbenchStore((s) => s.setSidebarWidth);
   const connections = useWorkbenchStore((s) => s.connections);
+  const connectionGroups = useWorkbenchStore((s) => s.connectionGroups);
+  const collapsedGroupIds = useWorkbenchStore((s) => s.collapsedGroupIds);
+  const toggleGroupCollapsed = useWorkbenchStore((s) => s.toggleGroupCollapsed);
+  const saveConnectionGroupAction = useWorkbenchStore((s) => s.saveConnectionGroupAction);
+  const deleteConnectionGroupAction = useWorkbenchStore((s) => s.deleteConnectionGroupAction);
+  const moveConnectionToGroupAction = useWorkbenchStore((s) => s.moveConnectionToGroupAction);
   const connectedIds = useWorkbenchStore((s) => s.connectedIds);
   const databasesByConn = useWorkbenchStore((s) => s.databasesByConn);
   const redisDbsByConn = useWorkbenchStore((s) => s.redisDbsByConn);
@@ -136,6 +148,7 @@ export function Sidebar() {
   const openMockDataModal = useWorkbenchStore((s) => s.openMockDataModal);
   const openTableTab = useWorkbenchStore((s) => s.openTableTab);
   const openDdlTab = useWorkbenchStore((s) => s.openDdlTab);
+  const openObjectDefinitionTab = useWorkbenchStore((s) => s.openObjectDefinitionTab);
   const openCreateTableTab = useWorkbenchStore((s) => s.openCreateTableTab);
   const openDesignTableTab = useWorkbenchStore((s) => s.openDesignTableTab);
   const openExportModal = useWorkbenchStore((s) => s.openExportModal);
@@ -169,24 +182,59 @@ export function Sidebar() {
   );
   const [pendingDialog, setPendingDialog] = useState<PendingDialog | null>(null);
   const cleanupResizeRef = useRef<(() => void) | null>(null);
+  const viewClickTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     return () => {
       cleanupResizeRef.current?.();
       cleanupResizeRef.current = null;
+      if (viewClickTimerRef.current) {
+        clearTimeout(viewClickTimerRef.current);
+        viewClickTimerRef.current = null;
+      }
     };
   }, []);
 
   const filtered = useMemo(() => {
     const q = filter.trim().toLowerCase();
     if (!q) return connections;
-    return connections.filter(
-      (c) =>
+    return connections.filter((c) => {
+      const grpName = c.group_id
+        ? (connectionGroups.find((g) => g.id === c.group_id)?.name.toLowerCase() ?? "")
+        : "";
+      return (
         c.name.toLowerCase().includes(q) ||
         c.host.toLowerCase().includes(q) ||
-        c.db_type.toLowerCase().includes(q),
-    );
-  }, [connections, filter]);
+        c.db_type.toLowerCase().includes(q) ||
+        grpName.includes(q)
+      );
+    });
+  }, [connections, connectionGroups, filter]);
+
+  const groupIdSet = useMemo(
+    () => new Set(connectionGroups.map((g) => g.id)),
+    [connectionGroups],
+  );
+
+  const groupedSections = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    const byGroup = new Map<string, typeof filtered>();
+    for (const grp of connectionGroups) {
+      byGroup.set(grp.id, []);
+    }
+    const ungrouped: typeof filtered = [];
+    for (const conn of filtered) {
+      if (conn.group_id && groupIdSet.has(conn.group_id)) {
+        byGroup.get(conn.group_id)?.push(conn);
+      } else {
+        ungrouped.push(conn);
+      }
+    }
+    const groups = connectionGroups
+      .map((group) => ({ group, items: byGroup.get(group.id) ?? [] }))
+      .filter((entry) => !q || entry.items.length > 0 || entry.group.name.toLowerCase().includes(q));
+    return { groups, ungrouped };
+  }, [connectionGroups, filtered, groupIdSet, filter]);
 
   const startResize = (event: React.MouseEvent<HTMLDivElement>) => {
     event.preventDefault();
@@ -400,6 +448,21 @@ export function Sidebar() {
         dividerBefore: true,
         onClick: () => copyWithToast(hostText),
       },
+      ...(connectionGroups.length > 0 || conn.group_id
+        ? [
+            {
+              label: t("sidebar.ctxMoveToGroup"),
+              icon: <FolderInput className="h-3.5 w-3.5" />,
+              onClick: () =>
+                setPendingDialog({
+                  kind: "move_conn_group",
+                  connId: conn.id,
+                  connName: conn.name,
+                  currentGroupId: conn.group_id,
+                }),
+            },
+          ]
+        : []),
       {
         label: t("sidebar.actionEdit"),
         icon: <Pencil className="h-3.5 w-3.5" />,
@@ -416,6 +479,35 @@ export function Sidebar() {
     setCtxMenu({ x: e.clientX, y: e.clientY, items });
   };
 
+  const openGroupContextMenu = (e: React.MouseEvent, groupId: string, name: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setCtxMenu({
+      x: e.clientX,
+      y: e.clientY,
+      items: [
+        {
+          label: t("sidebar.newConnection"),
+          icon: <Plus className="h-3.5 w-3.5" />,
+          onClick: () => openNewConnectionModal(groupId),
+        },
+        {
+          label: t("sidebar.ctxRenameGroup"),
+          icon: <Pencil className="h-3.5 w-3.5" />,
+          dividerBefore: true,
+          onClick: () => setPendingDialog({ kind: "rename_group", groupId, name }),
+        },
+        {
+          label: t("sidebar.ctxDeleteGroup"),
+          icon: <Trash2 className="h-3.5 w-3.5" />,
+          danger: true,
+          dividerBefore: true,
+          onClick: () => setPendingDialog({ kind: "delete_group", groupId, name }),
+        },
+      ],
+    });
+  };
+
   const openSidebarBlankContextMenu = (e: React.MouseEvent) => {
     if (e.defaultPrevented) return;
     e.preventDefault();
@@ -428,6 +520,11 @@ export function Sidebar() {
           label: t("sidebar.newConnection"),
           icon: <Plus className="h-3.5 w-3.5" />,
           onClick: () => openNewConnectionModal(),
+        },
+        {
+          label: t("sidebar.ctxNewGroup"),
+          icon: <FolderPlus className="h-3.5 w-3.5" />,
+          onClick: () => setPendingDialog({ kind: "create_group" }),
         },
         {
           label: t("sidebar.importNcx"),
@@ -692,10 +789,14 @@ export function Sidebar() {
           ]
         : []),
       {
-        label: t("sidebar.actionShowDdl"),
+        label: isView ? t("sidebar.ctxEditDefinition") : t("sidebar.actionShowDdl"),
         icon: <FileCode2 className="h-3.5 w-3.5" />,
         onClick: () => {
-          void openDdlTab(connId, db, table, schema);
+          if (isView) {
+            void openObjectDefinitionTab(connId, db, "view", table, schema);
+          } else {
+            void openDdlTab(connId, db, table, schema);
+          }
         },
       },
       {
@@ -913,16 +1014,38 @@ export function Sidebar() {
     });
   };
 
-  const openRoutineContextMenu = (e: React.MouseEvent, name: string) => {
+  const openRoutineContextMenu = (
+    e: React.MouseEvent,
+    connId: string,
+    db: string,
+    routineType: string,
+    name: string,
+    schema?: string,
+  ) => {
     e.preventDefault();
     e.stopPropagation();
+    const normalized = routineType.trim().toLowerCase();
+    const objectType: "procedure" | "function" | "trigger" =
+      normalized === "function"
+        ? "function"
+        : normalized === "trigger"
+          ? "trigger"
+          : "procedure";
     setCtxMenu({
       x: e.clientX,
       y: e.clientY,
       items: [
         {
+          label: t("sidebar.ctxEditDefinition"),
+          icon: <FileCode2 className="h-3.5 w-3.5" />,
+          onClick: () => {
+            void openObjectDefinitionTab(connId, db, objectType, name, schema);
+          },
+        },
+        {
           label: t("sidebar.ctxCopyName"),
           icon: <Copy className="h-3.5 w-3.5" />,
+          dividerBefore: true,
           onClick: () => copyWithToast(name),
         },
       ],
@@ -1138,9 +1261,23 @@ export function Sidebar() {
                 {objs.views.map((v) => (
                   <li
                     key={v.name}
-                    className="dbcat-row-hover flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 font-mono text-xs"
+                    className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 font-mono text-xs"
                     onClick={() => {
-                      void openTableTab(connId, db, v.name, schema);
+                      if (viewClickTimerRef.current) {
+                        clearTimeout(viewClickTimerRef.current);
+                      }
+                      viewClickTimerRef.current = setTimeout(() => {
+                        viewClickTimerRef.current = null;
+                        void openTableTab(connId, db, v.name, schema);
+                      }, 220);
+                    }}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation();
+                      if (viewClickTimerRef.current) {
+                        clearTimeout(viewClickTimerRef.current);
+                        viewClickTimerRef.current = null;
+                      }
+                      void openObjectDefinitionTab(connId, db, "view", v.name, schema);
                     }}
                     onContextMenu={(e) =>
                       openTableContextMenu(e, connId, dbType, readOnly, db, v.name, true, schema)
@@ -1148,6 +1285,17 @@ export function Sidebar() {
                   >
                     <Eye className="h-3 w-3 shrink-0 opacity-70" />
                     <span className="truncate">{v.name}</span>
+                    <button
+                      type="button"
+                      title={t("sidebar.ctxEditDefinition")}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void openObjectDefinitionTab(connId, db, "view", v.name, schema);
+                      }}
+                      className={`ml-auto hidden group-hover:flex ${iconBtnClass}`}
+                    >
+                      <FileCode2 className="h-3 w-3" />
+                    </button>
                   </li>
                 ))}
               </ul>
@@ -1176,18 +1324,43 @@ export function Sidebar() {
             </div>
             {isRoutinesOpen && (
               <ul className="ml-5 space-y-0.5">
-                {objs.routines.map((r) => (
-                  <li
-                    key={`${r.routine_type}:${r.name}`}
-                    className="dbcat-row-hover flex items-center gap-1.5 rounded px-1.5 py-0.5 font-mono text-xs"
-                    onContextMenu={(e) => openRoutineContextMenu(e, r.name)}
-                  >
-                    <span className="truncate">{r.name}</span>
-                    <span className="ml-auto text-[10px]" style={{ color: "var(--text-muted)" }}>
-                      {r.routine_type}
-                    </span>
-                  </li>
-                ))}
+                {objs.routines.map((r, idx) => {
+                  const normalized = r.routine_type.trim().toLowerCase();
+                  const objectType: "procedure" | "function" | "trigger" =
+                    normalized === "function"
+                      ? "function"
+                      : normalized === "trigger"
+                        ? "trigger"
+                        : "procedure";
+                  return (
+                    <li
+                      key={`${r.routine_type}:${r.name}:${idx}`}
+                      className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-0.5 font-mono text-xs"
+                      onDoubleClick={() => {
+                        void openObjectDefinitionTab(connId, db, objectType, r.name, schema);
+                      }}
+                      onContextMenu={(e) =>
+                        openRoutineContextMenu(e, connId, db, r.routine_type, r.name, schema)
+                      }
+                    >
+                      <span className="truncate">{r.name}</span>
+                      <span className="ml-auto text-[10px]" style={{ color: "var(--text-muted)" }}>
+                        {r.routine_type}
+                      </span>
+                      <button
+                        type="button"
+                        title={t("sidebar.ctxEditDefinition")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void openObjectDefinitionTab(connId, db, objectType, r.name, schema);
+                        }}
+                        className={`hidden group-hover:flex ${iconBtnClass}`}
+                      >
+                        <FileCode2 className="h-3 w-3" />
+                      </button>
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </>
@@ -1198,6 +1371,363 @@ export function Sidebar() {
 
   const iconBtnClass =
     "dbcat-icon-btn flex h-5 w-5 cursor-pointer items-center justify-center rounded opacity-75 hover:opacity-100";
+
+  const renderConnectionNode = (conn: (typeof connections)[number]) => {
+    const connKey = `conn:${conn.id}`;
+    const isConnOpen = !!expanded[connKey];
+    const isConnected = !!connectedIds[conn.id];
+    const isLoading = !!loadingNodes[connKey];
+    const dbs = databasesByConn[conn.id] ?? [];
+
+    return (
+      <li key={conn.id}>
+        <div
+          className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded-r border-l-2 py-1.5 pr-2 pl-1.5"
+          style={{
+            borderLeftColor: conn.color_tag ?? "transparent",
+          }}
+          onClick={() => {
+            void handleToggleConn(conn.id);
+          }}
+          onContextMenu={(e) => openConnContextMenu(e, conn, isConnected)}
+        >
+          {isLoading ? (
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+          ) : isConnOpen ? (
+            <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" />
+          ) : (
+            <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-70" />
+          )}
+          <span className="relative flex shrink-0 items-center justify-center">
+            <DbEngineIcon dbType={conn.db_type} size={16} />
+            {isConnected && (
+              <span
+                className="absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full ring-1"
+                style={{
+                  backgroundColor: "var(--success)",
+                  boxShadow: "0 0 0 1px var(--bg-surface)",
+                }}
+              />
+            )}
+          </span>
+          <span className="truncate font-medium">{conn.name}</span>
+          <DbEnginePill dbType={conn.db_type} compact />
+          {conn.read_only && (
+            <span
+              className="rounded px-1 text-[10px] font-medium"
+              style={{
+                backgroundColor: "rgba(245, 158, 11, 0.16)",
+                color: "var(--warning)",
+              }}
+            >
+              {t("sidebar.readOnlyBadge")}
+            </span>
+          )}
+
+          <div
+            className="ml-auto hidden items-center gap-0.5 group-hover:flex"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <button
+              type="button"
+              title={t("sidebar.actionNewQuery")}
+              onClick={() => openQueryTab({ connectionId: conn.id })}
+              className={iconBtnClass}
+            >
+              <FileCode2 className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              title={t("sidebar.actionRefresh")}
+              onClick={() => {
+                void withLoading(connKey, async () => {
+                  if (!connectedIds[conn.id]) await connectAction(conn.id);
+                  else if (conn.db_type === "redis") await loadRedisDatabases(conn.id);
+                  else await loadDatabases(conn.id);
+                });
+              }}
+              className={iconBtnClass}
+            >
+              <RefreshCw className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              title={t("sidebar.actionEdit")}
+              onClick={() => openEditConnectionModal(conn)}
+              className={iconBtnClass}
+            >
+              <Pencil className="h-3 w-3" />
+            </button>
+            {isConnected && (
+              <>
+                {conn.db_type !== "sqlite" && (
+                  <button
+                    type="button"
+                    title={t("sidebar.actionProcesslist")}
+                    onClick={() => openProcesslistModal(conn.id)}
+                    className={iconBtnClass}
+                  >
+                    <Activity className="h-3 w-3" />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  title={t("sidebar.actionDisconnect")}
+                  onClick={() => {
+                    void disconnectAction(conn.id);
+                    setExpanded((prev) => ({ ...prev, [connKey]: false }));
+                  }}
+                  className={iconBtnClass}
+                >
+                  <Unplug className="h-3 w-3" />
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              title={
+                confirmDeleteId === conn.id
+                  ? t("sidebar.actionConfirmDelete")
+                  : t("sidebar.actionDelete")
+              }
+              onClick={() => {
+                if (confirmDeleteId === conn.id) {
+                  setConfirmDeleteId(null);
+                  void deleteConnectionAction(conn.id);
+                } else {
+                  setConfirmDeleteId(conn.id);
+                  setTimeout(() => {
+                    setConfirmDeleteId((prev) => (prev === conn.id ? null : prev));
+                  }, 3000);
+                }
+              }}
+              className={iconBtnClass}
+              style={{
+                color: confirmDeleteId === conn.id ? "var(--danger)" : undefined,
+                opacity: confirmDeleteId === conn.id ? 1 : undefined,
+              }}
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          </div>
+        </div>
+
+        {/* Databases / Redis Logical DBs */}
+        {isConnOpen && conn.db_type === "redis" && (
+          <ul
+            className="ml-4 space-y-0.5 border-l pl-1.5"
+            style={{ borderColor: "var(--border-subtle)" }}
+          >
+            {(redisDbsByConn[conn.id] ?? []).map((rdb) => (
+              <li key={rdb.index}>
+                <div
+                  className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1"
+                  onClick={() => openRedisTab(conn.id, rdb.index, "browser")}
+                  onContextMenu={(e) =>
+                    openRedisDbContextMenu(e, conn.id, rdb.index, conn.read_only)
+                  }
+                >
+                  <DbEngineIcon dbType="redis" size={14} className="shrink-0" />
+                  <span className="truncate font-mono text-xs">{rdb.name}</span>
+                  {rdb.keys > 0 && (
+                    <span
+                      className="ml-auto rounded px-1.5 font-mono text-[10px]"
+                      style={{
+                        backgroundColor: "var(--bg-elevated)",
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      {rdb.keys}
+                    </span>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+
+        {isConnOpen && conn.db_type !== "redis" && (
+          <ul
+            className="ml-4 space-y-0.5 border-l pl-1.5"
+            style={{ borderColor: "var(--border-subtle)" }}
+          >
+            {dbs.map((db) => {
+              const isPostgres = conn.db_type === "postgres";
+              const dKey = dbCacheKey(conn.id, db);
+              const dbNodeKey = `db:${dKey}`;
+              const isDbOpen = !!expanded[dbNodeKey];
+              const isDbLoading = !!loadingNodes[dbNodeKey];
+              const schemas = schemasByDb[dKey] ?? [];
+
+              return (
+                <li key={db}>
+                  <div
+                    className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1"
+                    onClick={() => {
+                      void handleToggleDb(conn.id, db, isPostgres);
+                    }}
+                    onContextMenu={(e) =>
+                      openDbContextMenu(e, conn.id, conn.db_type, conn.read_only, db)
+                    }
+                  >
+                    {isDbLoading ? (
+                      <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                    ) : isDbOpen ? (
+                      <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+                    ) : (
+                      <ChevronRight className="h-3 w-3 shrink-0 opacity-70" />
+                    )}
+                    <Database
+                      className="h-3.5 w-3.5 shrink-0"
+                      style={{ color: "var(--accent)" }}
+                    />
+                    <span className="truncate font-mono text-xs">{db}</span>
+
+                    <div
+                      className="ml-auto hidden items-center gap-0.5 group-hover:flex"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {!isPostgres && (
+                        <button
+                          type="button"
+                          title={t("sidebar.ctxNewTable")}
+                          onClick={() => openCreateTableTab(conn.id, db)}
+                          className={iconBtnClass}
+                        >
+                          <Plus className="h-3 w-3" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        title={t("sidebar.actionNewQuery")}
+                        onClick={() =>
+                          openQueryTab({ connectionId: conn.id, database: db })
+                        }
+                        className={iconBtnClass}
+                      >
+                        <FileCode2 className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        title={t("sidebar.actionRefresh")}
+                        onClick={() => {
+                          void withLoading(dbNodeKey, async () => {
+                            if (isPostgres) await loadSchemas(conn.id, db);
+                            else await loadDatabaseObjects(conn.id, db);
+                          });
+                        }}
+                        className={iconBtnClass}
+                      >
+                        <RefreshCw className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+
+                  {isDbOpen && isPostgres && (
+                    <ul
+                      className="ml-3.5 space-y-0.5 border-l pl-1.5"
+                      style={{ borderColor: "var(--border-subtle)" }}
+                    >
+                      {schemas.map((sch) => {
+                        const sKey = dbCacheKey(conn.id, db, sch);
+                        const schNodeKey = `sch:${sKey}`;
+                        const isSchOpen = !!expanded[schNodeKey];
+                        const isSchLoading = !!loadingNodes[schNodeKey];
+                        return (
+                          <li key={sch}>
+                            <div
+                              className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1"
+                              onClick={() => {
+                                void handleToggleSchema(conn.id, db, sch);
+                              }}
+                              onContextMenu={(e) =>
+                                openDbContextMenu(
+                                  e,
+                                  conn.id,
+                                  conn.db_type,
+                                  conn.read_only,
+                                  db,
+                                  sch,
+                                )
+                              }
+                            >
+                              {isSchLoading ? (
+                                <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                              ) : isSchOpen ? (
+                                <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+                              ) : (
+                                <ChevronRight className="h-3 w-3 shrink-0 opacity-70" />
+                              )}
+                              <Layers
+                                className="h-3.5 w-3.5 shrink-0 opacity-80"
+                                style={{ color: "var(--accent)" }}
+                              />
+                              <span className="truncate font-mono text-xs">{sch}</span>
+                              <div
+                                className="ml-auto hidden items-center gap-0.5 group-hover:flex"
+                                onClick={(e) => e.stopPropagation()}
+                              >
+                                <button
+                                  type="button"
+                                  title={t("sidebar.ctxNewTable")}
+                                  onClick={() => openCreateTableTab(conn.id, db, sch)}
+                                  className={iconBtnClass}
+                                >
+                                  <Plus className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  title={t("sidebar.actionNewQuery")}
+                                  onClick={() =>
+                                    openQueryTab({
+                                      connectionId: conn.id,
+                                      database: db,
+                                      schema: sch,
+                                    })
+                                  }
+                                  className={iconBtnClass}
+                                >
+                                  <FileCode2 className="h-3 w-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  title={t("sidebar.actionRefresh")}
+                                  onClick={() => {
+                                    void withLoading(schNodeKey, async () => {
+                                      await loadDatabaseObjects(conn.id, db, sch);
+                                    });
+                                  }}
+                                  className={iconBtnClass}
+                                >
+                                  <RefreshCw className="h-3 w-3" />
+                                </button>
+                              </div>
+                            </div>
+                            {isSchOpen &&
+                              renderObjectFolders(
+                                conn.id,
+                                conn.db_type,
+                                conn.read_only,
+                                db,
+                                sch,
+                              )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+
+                  {isDbOpen &&
+                    !isPostgres &&
+                    renderObjectFolders(conn.id, conn.db_type, conn.read_only, db)}
+                </li>
+              );
+            })}
+          </ul>
+        )}
+      </li>
+    );
+  };
 
   return (
     <aside
@@ -1219,6 +1749,15 @@ export function Sidebar() {
           </span>
           <button
             type="button"
+            onClick={() => setPendingDialog({ kind: "create_group" })}
+            title={t("sidebar.ctxNewGroup")}
+            className="flex h-5 w-5 cursor-pointer items-center justify-center rounded opacity-75 hover:opacity-100"
+            style={{ color: "var(--text-secondary)" }}
+          >
+            <FolderPlus className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
             onClick={openNcxModal}
             title={t("sidebar.importNcx")}
             className="flex h-5 w-5 cursor-pointer items-center justify-center rounded opacity-75 hover:opacity-100"
@@ -1228,7 +1767,7 @@ export function Sidebar() {
           </button>
           <button
             type="button"
-            onClick={openNewConnectionModal}
+            onClick={() => openNewConnectionModal()}
             title={t("sidebar.newConnection")}
             className="flex h-5 w-5 cursor-pointer items-center justify-center rounded opacity-80 hover:opacity-100"
             style={{ color: "var(--accent)" }}
@@ -1273,7 +1812,7 @@ export function Sidebar() {
         className="flex-1 overflow-y-auto px-1.5 pb-3 text-[13px]"
         onContextMenu={openSidebarBlankContextMenu}
       >
-        {filtered.length === 0 ? (
+        {groupedSections.groups.length === 0 && groupedSections.ungrouped.length === 0 ? (
           <div
             className="mx-1 mt-6 flex flex-col items-center rounded-lg border border-dashed px-4 py-6 text-center"
             style={{ borderColor: "var(--border-strong)", color: "var(--text-muted)" }}
@@ -1285,7 +1824,7 @@ export function Sidebar() {
             <p className="mt-1.5 text-xs leading-relaxed">{t("sidebar.emptyDesc")}</p>
             <button
               type="button"
-              onClick={openNewConnectionModal}
+              onClick={() => openNewConnectionModal()}
               className="mt-3 flex cursor-pointer items-center gap-1 rounded px-3 py-1 text-xs font-medium"
               style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
             >
@@ -1295,362 +1834,89 @@ export function Sidebar() {
           </div>
         ) : (
           <ul className="space-y-0.5">
-            {filtered.map((conn) => {
-              const connKey = `conn:${conn.id}`;
-              const isConnOpen = !!expanded[connKey];
-              const isConnected = !!connectedIds[conn.id];
-              const isLoading = !!loadingNodes[connKey];
-              const dbs = databasesByConn[conn.id] ?? [];
-
+            {groupedSections.groups.map(({ group, items }) => {
+              const isFiltering = filter.trim().length > 0;
+              const isCollapsed = !isFiltering && collapsedGroupIds.includes(group.id);
               return (
-                <li key={conn.id}>
+                <li key={`grp:${group.id}`} className="mb-0.5">
                   <div
-                    className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded-r border-l-2 py-1.5 pr-2 pl-1.5"
-                    style={{
-                      borderLeftColor: conn.color_tag ?? "transparent",
-                    }}
-                    onClick={() => {
-                      void handleToggleConn(conn.id);
-                    }}
-                    onContextMenu={(e) => openConnContextMenu(e, conn, isConnected)}
+                    className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1.5 text-xs font-semibold"
+                    style={{ color: "var(--text-secondary)" }}
+                    onClick={() => toggleGroupCollapsed(group.id)}
+                    onContextMenu={(e) => openGroupContextMenu(e, group.id, group.name)}
                   >
-                    {isLoading ? (
-                      <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
-                    ) : isConnOpen ? (
-                      <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" />
-                    ) : (
+                    {isCollapsed ? (
                       <ChevronRight className="h-3.5 w-3.5 shrink-0 opacity-70" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0 opacity-70" />
                     )}
-                    <span className="relative flex shrink-0 items-center justify-center">
-                      <DbEngineIcon dbType={conn.db_type} size={16} />
-                      {isConnected && (
-                        <span
-                          className="absolute -right-0.5 -bottom-0.5 h-2 w-2 rounded-full ring-1"
-                          style={{
-                            backgroundColor: "var(--success)",
-                            boxShadow: "0 0 0 1px var(--bg-surface)",
-                          }}
-                        />
-                      )}
+                    {isCollapsed ? (
+                      <Folder className="h-3.5 w-3.5 shrink-0" style={{ color: "var(--accent)" }} />
+                    ) : (
+                      <FolderOpen
+                        className="h-3.5 w-3.5 shrink-0"
+                        style={{ color: "var(--accent)" }}
+                      />
+                    )}
+                    <span className="truncate">{group.name}</span>
+                    <span
+                      className="ml-auto font-mono text-[10px] font-normal"
+                      style={{ color: "var(--text-muted)" }}
+                    >
+                      {items.length}
                     </span>
-                    <span className="truncate font-medium">{conn.name}</span>
-                    <DbEnginePill dbType={conn.db_type} compact />
-                    {conn.read_only && (
-                      <span
-                        className="rounded px-1 text-[10px] font-medium"
-                        style={{
-                          backgroundColor: "rgba(245, 158, 11, 0.16)",
-                          color: "var(--warning)",
-                        }}
-                      >
-                        {t("sidebar.readOnlyBadge")}
-                      </span>
-                    )}
-
                     <div
-                      className="ml-auto hidden items-center gap-0.5 group-hover:flex"
+                      className="hidden items-center gap-0.5 group-hover:flex"
                       onClick={(e) => e.stopPropagation()}
                     >
                       <button
                         type="button"
-                        title={t("sidebar.actionNewQuery")}
-                        onClick={() => openQueryTab({ connectionId: conn.id })}
+                        title={t("sidebar.newConnection")}
+                        onClick={() => openNewConnectionModal(group.id)}
                         className={iconBtnClass}
                       >
-                        <FileCode2 className="h-3.5 w-3.5" />
+                        <Plus className="h-3 w-3" />
                       </button>
                       <button
                         type="button"
-                        title={t("sidebar.actionRefresh")}
-                        onClick={() => {
-                          void withLoading(connKey, async () => {
-                            if (!connectedIds[conn.id]) await connectAction(conn.id);
-                            else if (conn.db_type === "redis") await loadRedisDatabases(conn.id);
-                            else await loadDatabases(conn.id);
-                          });
-                        }}
-                        className={iconBtnClass}
-                      >
-                        <RefreshCw className="h-3 w-3" />
-                      </button>
-                      <button
-                        type="button"
-                        title={t("sidebar.actionEdit")}
-                        onClick={() => openEditConnectionModal(conn)}
+                        title={t("sidebar.ctxRenameGroup")}
+                        onClick={() =>
+                          setPendingDialog({ kind: "rename_group", groupId: group.id, name: group.name })
+                        }
                         className={iconBtnClass}
                       >
                         <Pencil className="h-3 w-3" />
                       </button>
-                      {isConnected && (
-                        <>
-                          {conn.db_type !== "sqlite" && (
-                            <button
-                              type="button"
-                              title={t("sidebar.actionProcesslist")}
-                              onClick={() => openProcesslistModal(conn.id)}
-                              className={iconBtnClass}
-                            >
-                              <Activity className="h-3 w-3" />
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            title={t("sidebar.actionDisconnect")}
-                            onClick={() => {
-                              void disconnectAction(conn.id);
-                              setExpanded((prev) => ({ ...prev, [connKey]: false }));
-                            }}
-                            className={iconBtnClass}
-                          >
-                            <Unplug className="h-3 w-3" />
-                          </button>
-                        </>
-                      )}
-                      <button
-                        type="button"
-                        title={
-                          confirmDeleteId === conn.id
-                            ? t("sidebar.actionConfirmDelete")
-                            : t("sidebar.actionDelete")
-                        }
-                        onClick={() => {
-                          if (confirmDeleteId === conn.id) {
-                            setConfirmDeleteId(null);
-                            void deleteConnectionAction(conn.id);
-                          } else {
-                            setConfirmDeleteId(conn.id);
-                            setTimeout(() => {
-                              setConfirmDeleteId((prev) => (prev === conn.id ? null : prev));
-                            }, 3000);
-                          }
-                        }}
-                        className={iconBtnClass}
-                        style={{
-                          color: confirmDeleteId === conn.id ? "var(--danger)" : undefined,
-                          opacity: confirmDeleteId === conn.id ? 1 : undefined,
-                        }}
-                      >
-                        <Trash2 className="h-3 w-3" />
-                      </button>
                     </div>
                   </div>
-
-                  {/* Databases / Redis Logical DBs */}
-                  {isConnOpen && conn.db_type === "redis" && (
+                  {!isCollapsed && (
                     <ul
-                      className="ml-4 space-y-0.5 border-l pl-1.5"
+                      className="ml-2.5 space-y-0.5 border-l pl-1"
                       style={{ borderColor: "var(--border-subtle)" }}
                     >
-                      {(redisDbsByConn[conn.id] ?? []).map((rdb) => (
-                        <li key={rdb.index}>
-                          <div
-                            className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1"
-                            onClick={() => openRedisTab(conn.id, rdb.index, "browser")}
-                            onContextMenu={(e) =>
-                              openRedisDbContextMenu(e, conn.id, rdb.index, conn.read_only)
-                            }
-                          >
-                            <DbEngineIcon dbType="redis" size={14} className="shrink-0" />
-                            <span className="truncate font-mono text-xs">{rdb.name}</span>
-                            {rdb.keys > 0 && (
-                              <span
-                                className="ml-auto rounded px-1.5 font-mono text-[10px]"
-                                style={{
-                                  backgroundColor: "var(--bg-elevated)",
-                                  color: "var(--text-muted)",
-                                }}
-                              >
-                                {rdb.keys}
-                              </span>
-                            )}
-                          </div>
+                      {items.length === 0 ? (
+                        <li
+                          className="px-2 py-1 text-[11px] italic"
+                          style={{ color: "var(--text-muted)" }}
+                        >
+                          {t("sidebar.emptyGroup")}
                         </li>
-                      ))}
-                    </ul>
-                  )}
-
-                  {isConnOpen && conn.db_type !== "redis" && (
-                    <ul
-                      className="ml-4 space-y-0.5 border-l pl-1.5"
-                      style={{ borderColor: "var(--border-subtle)" }}
-                    >
-                      {dbs.map((db) => {
-                        const isPostgres = conn.db_type === "postgres";
-                        const dKey = dbCacheKey(conn.id, db);
-                        const dbNodeKey = `db:${dKey}`;
-                        const isDbOpen = !!expanded[dbNodeKey];
-                        const isDbLoading = !!loadingNodes[dbNodeKey];
-                        const schemas = schemasByDb[dKey] ?? [];
-
-                        return (
-                          <li key={db}>
-                            <div
-                              className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1"
-                              onClick={() => {
-                                void handleToggleDb(conn.id, db, isPostgres);
-                              }}
-                              onContextMenu={(e) =>
-                                openDbContextMenu(e, conn.id, conn.db_type, conn.read_only, db)
-                              }
-                            >
-                              {isDbLoading ? (
-                                <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
-                              ) : isDbOpen ? (
-                                <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
-                              ) : (
-                                <ChevronRight className="h-3 w-3 shrink-0 opacity-70" />
-                              )}
-                              <Database
-                                className="h-3.5 w-3.5 shrink-0"
-                                style={{ color: "var(--accent)" }}
-                              />
-                              <span className="truncate font-mono text-xs">{db}</span>
-
-                              <div
-                                className="ml-auto hidden items-center gap-0.5 group-hover:flex"
-                                onClick={(e) => e.stopPropagation()}
-                              >
-                                {!isPostgres && (
-                                  <button
-                                    type="button"
-                                    title={t("sidebar.ctxNewTable")}
-                                    onClick={() => openCreateTableTab(conn.id, db)}
-                                    className={iconBtnClass}
-                                  >
-                                    <Plus className="h-3 w-3" />
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  title={t("sidebar.actionNewQuery")}
-                                  onClick={() =>
-                                    openQueryTab({ connectionId: conn.id, database: db })
-                                  }
-                                  className={iconBtnClass}
-                                >
-                                  <FileCode2 className="h-3 w-3" />
-                                </button>
-                                <button
-                                  type="button"
-                                  title={t("sidebar.actionRefresh")}
-                                  onClick={() => {
-                                    void withLoading(dbNodeKey, async () => {
-                                      if (isPostgres) await loadSchemas(conn.id, db);
-                                      else await loadDatabaseObjects(conn.id, db);
-                                    });
-                                  }}
-                                  className={iconBtnClass}
-                                >
-                                  <RefreshCw className="h-3 w-3" />
-                                </button>
-                              </div>
-                            </div>
-
-                            {isDbOpen && isPostgres && (
-                              <ul
-                                className="ml-3.5 space-y-0.5 border-l pl-1.5"
-                                style={{ borderColor: "var(--border-subtle)" }}
-                              >
-                                {schemas.map((sch) => {
-                                  const sKey = dbCacheKey(conn.id, db, sch);
-                                  const schNodeKey = `sch:${sKey}`;
-                                  const isSchOpen = !!expanded[schNodeKey];
-                                  const isSchLoading = !!loadingNodes[schNodeKey];
-                                  return (
-                                    <li key={sch}>
-                                      <div
-                                        className="dbcat-row-hover group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1"
-                                        onClick={() => {
-                                          void handleToggleSchema(conn.id, db, sch);
-                                        }}
-                                        onContextMenu={(e) =>
-                                          openDbContextMenu(
-                                            e,
-                                            conn.id,
-                                            conn.db_type,
-                                            conn.read_only,
-                                            db,
-                                            sch,
-                                          )
-                                        }
-                                      >
-                                        {isSchLoading ? (
-                                          <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
-                                        ) : isSchOpen ? (
-                                          <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
-                                        ) : (
-                                          <ChevronRight className="h-3 w-3 shrink-0 opacity-70" />
-                                        )}
-                                        <Layers
-                                          className="h-3.5 w-3.5 shrink-0 opacity-80"
-                                          style={{ color: "var(--accent)" }}
-                                        />
-                                        <span className="truncate font-mono text-xs">{sch}</span>
-                                        <div
-                                          className="ml-auto hidden items-center gap-0.5 group-hover:flex"
-                                          onClick={(e) => e.stopPropagation()}
-                                        >
-                                          <button
-                                            type="button"
-                                            title={t("sidebar.ctxNewTable")}
-                                            onClick={() => openCreateTableTab(conn.id, db, sch)}
-                                            className={iconBtnClass}
-                                          >
-                                            <Plus className="h-3 w-3" />
-                                          </button>
-                                          <button
-                                            type="button"
-                                            title={t("sidebar.actionNewQuery")}
-                                            onClick={() =>
-                                              openQueryTab({
-                                                connectionId: conn.id,
-                                                database: db,
-                                                schema: sch,
-                                              })
-                                            }
-                                            className={iconBtnClass}
-                                          >
-                                            <FileCode2 className="h-3 w-3" />
-                                          </button>
-                                          <button
-                                            type="button"
-                                            title={t("sidebar.actionRefresh")}
-                                            onClick={() => {
-                                              void withLoading(schNodeKey, async () => {
-                                                await loadDatabaseObjects(conn.id, db, sch);
-                                              });
-                                            }}
-                                            className={iconBtnClass}
-                                          >
-                                            <RefreshCw className="h-3 w-3" />
-                                          </button>
-                                        </div>
-                                      </div>
-                                      {isSchOpen &&
-                                        renderObjectFolders(
-                                          conn.id,
-                                          conn.db_type,
-                                          conn.read_only,
-                                          db,
-                                          sch,
-                                        )}
-                                    </li>
-                                  );
-                                })}
-                              </ul>
-                            )}
-
-                            {isDbOpen &&
-                              !isPostgres &&
-                              renderObjectFolders(conn.id, conn.db_type, conn.read_only, db)}
-                          </li>
-                        );
-                      })}
+                      ) : (
+                        items.map((conn) => renderConnectionNode(conn))
+                      )}
                     </ul>
                   )}
                 </li>
               );
             })}
+            {groupedSections.groups.length > 0 && groupedSections.ungrouped.length > 0 && (
+              <li
+                aria-hidden="true"
+                className="my-1.5 border-t"
+                style={{ borderColor: "var(--border-subtle)" }}
+              />
+            )}
+            {groupedSections.ungrouped.map((conn) => renderConnectionNode(conn))}
           </ul>
         )}
       </div>
@@ -1669,6 +1935,65 @@ export function Sidebar() {
           y={ctxMenu.y}
           items={ctxMenu.items}
           onClose={() => setCtxMenu(null)}
+        />
+      )}
+
+      {pendingDialog?.kind === "create_group" && (
+        <ActionDialog
+          title={t("dialog.createGroupTitle")}
+          inputLabel={t("dialog.groupNameLabel")}
+          onCancel={() => setPendingDialog(null)}
+          onConfirm={async (groupName) => {
+            await saveConnectionGroupAction({ name: groupName });
+            setPendingDialog(null);
+          }}
+        />
+      )}
+
+      {pendingDialog?.kind === "rename_group" && (
+        <ActionDialog
+          title={t("dialog.renameGroupTitle")}
+          inputLabel={t("dialog.groupNameLabel")}
+          initialValue={pendingDialog.name}
+          onCancel={() => setPendingDialog(null)}
+          onConfirm={async (groupName) => {
+            await saveConnectionGroupAction({ id: pendingDialog.groupId, name: groupName });
+            setPendingDialog(null);
+          }}
+        />
+      )}
+
+      {pendingDialog?.kind === "delete_group" && (
+        <ActionDialog
+          title={t("dialog.deleteGroupTitle")}
+          description={t("dialog.deleteGroupDesc", { name: pendingDialog.name })}
+          danger
+          onCancel={() => setPendingDialog(null)}
+          onConfirm={async () => {
+            await deleteConnectionGroupAction(pendingDialog.groupId);
+            setPendingDialog(null);
+          }}
+        />
+      )}
+
+      {pendingDialog?.kind === "move_conn_group" && (
+        <ActionDialog
+          title={t("dialog.moveGroupTitle")}
+          description={t("dialog.moveGroupDesc", { name: pendingDialog.connName })}
+          selectLabel={t("connModal.groupLabel")}
+          selectOptions={[
+            { value: "", label: t("connModal.ungrouped") },
+            ...connectionGroups.map((g) => ({ value: g.id, label: g.name })),
+          ]}
+          initialSelect={pendingDialog.currentGroupId ?? ""}
+          onCancel={() => setPendingDialog(null)}
+          onConfirm={async (_val, _checked, selectedGroupId) => {
+            await moveConnectionToGroupAction(
+              pendingDialog.connId,
+              selectedGroupId ? selectedGroupId : null,
+            );
+            setPendingDialog(null);
+          }}
         />
       )}
 

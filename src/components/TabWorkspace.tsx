@@ -30,7 +30,9 @@ import { ContextMenu, type ContextMenuItem } from "@/components/ContextMenu";
 import { DataGrid } from "@/components/DataGrid";
 import { DbCatLogo } from "@/components/DbCatLogo";
 import { DB_ENGINE_LIST, DbEngineIcon, DbEnginePill } from "@/components/DbEngineIcon";
+import { SqlParamsModal } from "@/components/SqlParamsModal";
 import { useI18n } from "@/i18n";
+import { type SqlParamDescriptor, scanSqlParams } from "@/lib/sqlParams";
 
 const SqlEditor = lazy(() =>
   import("@/components/SqlEditor").then((m) => ({ default: m.SqlEditor })),
@@ -155,7 +157,7 @@ function WelcomeView() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={openNewConnectionModal}
+              onClick={() => openNewConnectionModal()}
               className="flex cursor-pointer items-center gap-1.5 rounded-md px-3.5 py-2 text-[13px] font-medium transition-all hover:opacity-90 active:scale-[0.98]"
               style={{
                 backgroundColor: "var(--accent)",
@@ -359,6 +361,7 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
   const objectsByDb = useWorkbenchStore((s) => s.objectsByDb);
   const columnsByTable = useWorkbenchStore((s) => s.columnsByTable);
   const updateQueryTab = useWorkbenchStore((s) => s.updateQueryTab);
+  const setQueryTabParamValues = useWorkbenchStore((s) => s.setQueryTabParamValues);
   const runQueryInTab = useWorkbenchStore((s) => s.runQueryInTab);
   const explainQueryInTab = useWorkbenchStore((s) => s.explainQueryInTab);
   const cancelQueryInTab = useWorkbenchStore((s) => s.cancelQueryInTab);
@@ -368,6 +371,11 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
   const loadDatabaseObjects = useWorkbenchStore((s) => s.loadDatabaseObjects);
 
   const [selection, setSelection] = useState("");
+  const [paramPrompt, setParamPrompt] = useState<{
+    mode: "run" | "explain";
+    sql: string;
+    params: SqlParamDescriptor[];
+  } | null>(null);
   const [editorRatio, setEditorRatio] = useState(0.46);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const cleanupSplitRef = useRef<(() => void) | null>(null);
@@ -432,6 +440,23 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
         : isSqlite
           ? "sqlite"
           : "mysql";
+
+  const triggerSqlAction = (mode: "run" | "explain", sqlOverride?: string) => {
+    const candidate = (sqlOverride ?? tab.sql).trim();
+    if (!candidate) return;
+    if (!tab.connectionId) {
+      if (mode === "run") void runQueryInTab(tab.id, candidate);
+      else void explainQueryInTab(tab.id, candidate);
+      return;
+    }
+    const detected = scanSqlParams(candidate, sqlDialect);
+    if (detected.length > 0) {
+      setParamPrompt({ mode, sql: candidate, params: detected });
+      return;
+    }
+    if (mode === "run") void runQueryInTab(tab.id, candidate);
+    else void explainQueryInTab(tab.id, candidate);
+  };
 
   const handleFormatSql = async () => {
     try {
@@ -505,9 +530,7 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
         ) : (
           <button
             type="button"
-            onClick={() => {
-              void runQueryInTab(tab.id);
-            }}
+            onClick={() => triggerSqlAction("run")}
             className="flex cursor-pointer items-center gap-1.5 rounded px-3 py-1.5 text-[13px] font-medium"
             style={{ backgroundColor: "var(--accent-soft)", color: "var(--accent)" }}
           >
@@ -519,15 +542,26 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
         {!tab.isRunning && selection.trim().length > 0 && (
           <button
             type="button"
-            onClick={() => {
-              void runQueryInTab(tab.id, selection);
-            }}
+            onClick={() => triggerSqlAction("run", selection)}
             className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs font-medium"
             style={{ borderColor: "var(--accent)", color: "var(--accent)" }}
           >
             <Play className="h-3 w-3" />
             {t("query.runSelection")}
           </button>
+        )}
+
+        {tab.objectMeta && selectedConn?.read_only && (
+          <span
+            className="inline-flex items-center gap-1 rounded px-2 py-0.5 text-[11px] font-medium"
+            style={{
+              backgroundColor: "rgba(245, 158, 11, 0.16)",
+              color: "var(--warning)",
+            }}
+          >
+            <Lock className="h-3 w-3" />
+            {t("query.readOnlyObjectBadge")}
+          </span>
         )}
 
         <button
@@ -574,9 +608,7 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
         <button
           type="button"
           disabled={tab.isRunning || tab.isExplaining || !tab.connectionId || !tab.sql.trim()}
-          onClick={() => {
-            void explainQueryInTab(tab.id, selection.trim() || undefined);
-          }}
+          onClick={() => triggerSqlAction("explain", selection.trim() || undefined)}
           className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs disabled:opacity-40"
           style={{
             borderColor: "var(--border-subtle)",
@@ -757,9 +789,7 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
             <SqlEditor
               value={tab.sql}
               onChange={(next) => updateQueryTab(tab.id, { sql: next })}
-              onRun={(selectedText) => {
-                void runQueryInTab(tab.id, selectedText);
-              }}
+              onRun={(selectedText) => triggerSqlAction("run", selectedText)}
               onFormat={() => {
                 void handleFormatSql();
               }}
@@ -935,6 +965,23 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
           )}
         </div>
       </div>
+
+      <SqlParamsModal
+        open={paramPrompt !== null}
+        mode={paramPrompt?.mode ?? "run"}
+        sql={paramPrompt?.sql ?? ""}
+        dialect={sqlDialect}
+        params={paramPrompt?.params ?? []}
+        initialValues={tab.paramValues}
+        onCancel={() => setParamPrompt(null)}
+        onSubmit={(substitutedSql, savedValues) => {
+          const mode = paramPrompt?.mode ?? "run";
+          setQueryTabParamValues(tab.id, savedValues);
+          setParamPrompt(null);
+          if (mode === "explain") void explainQueryInTab(tab.id, substitutedSql);
+          else void runQueryInTab(tab.id, substitutedSql);
+        }}
+      />
     </div>
   );
 }
@@ -1366,7 +1413,25 @@ function TableTabView({ tab }: { tab: TableTab }) {
               },
             }}
           />
-        ) : null}
+        ) : (
+          <div
+            className="flex h-full flex-col items-center justify-center gap-3 text-xs"
+            style={{ color: "var(--text-muted)" }}
+          >
+            <span>{t("table.restoredHint")}</span>
+            <button
+              type="button"
+              onClick={() => {
+                void loadTablePage(tab.id, tab.page, tab.pageSize);
+              }}
+              className="flex cursor-pointer items-center gap-1.5 rounded px-3.5 py-1.5 text-xs font-medium"
+              style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              {t("table.loadData")}
+            </button>
+          </div>
+        )}
       </div>
     </div>
   );

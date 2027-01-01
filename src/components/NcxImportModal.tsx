@@ -160,6 +160,7 @@ export function NcxImportModal() {
                   <tr>
                     <th className="w-8 px-2 py-2" />
                     <th className="px-2 py-2 font-medium">{t("ncx.colName")}</th>
+                    <th className="px-2 py-2 font-medium">{t("ncx.colGroup")}</th>
                     <th className="px-2 py-2 font-medium">{t("ncx.colType")}</th>
                     <th className="px-2 py-2 font-medium">{t("ncx.colHost")}</th>
                     <th className="px-2 py-2 font-medium">{t("ncx.colUser")}</th>
@@ -187,6 +188,9 @@ export function NcxImportModal() {
                         />
                       </td>
                       <td className="px-2 py-1.5 font-medium">{c.name}</td>
+                      <td className="px-2 py-1.5" style={{ color: "var(--text-secondary)" }}>
+                        {c.group_name ?? "—"}
+                      </td>
                       <td className="px-2 py-1.5 font-mono uppercase">{c.original_type}</td>
                       <td className="px-2 py-1.5 font-mono">
                         {c.host}:{c.port}

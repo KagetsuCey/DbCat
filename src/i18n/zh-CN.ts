@@ -744,4 +744,46 @@ export const zhCN: Messages = {
   "logs.dbDropped": "已删除数据库：{name}",
   "logs.schemaCreated": "已创建 Schema：{name}",
   "logs.schemaDropped": "已删除 Schema：{name}",
+
+  "sidebar.ctxNewGroup": "新建分组...",
+  "sidebar.ctxRenameGroup": "重命名分组",
+  "sidebar.ctxDeleteGroup": "删除分组",
+  "sidebar.ctxMoveToGroup": "移动到分组...",
+  "sidebar.emptyGroup": "该分组暂无连接",
+  "sidebar.ctxEditDefinition": "查看 / 编辑定义",
+
+  "dialog.createGroupTitle": "新建连接分组",
+  "dialog.renameGroupTitle": "重命名连接分组",
+  "dialog.groupNameLabel": "分组名称",
+  "dialog.deleteGroupTitle": "删除连接分组",
+  "dialog.deleteGroupDesc": "确定删除分组“{name}”？其中的连接不会被删除，将自动移回未分组区域。",
+  "dialog.moveGroupTitle": "移动连接所属分组",
+  "dialog.moveGroupDesc": "为连接“{name}”选择目标分组：",
+
+  "connModal.groupLabel": "所属分组",
+  "connModal.ungrouped": "未分组",
+
+  "ncx.colGroup": "分组",
+
+  "query.readOnlyObjectBadge": "只读连接（禁止应用变更）",
+
+  "table.restoredHint": "此表数据标签已从上次会话恢复。",
+  "table.loadData": "加载数据",
+
+  "params.title": "SQL 查询参数",
+  "params.desc": "检测到以下占位符参数。输入值将按目标方言安全转义后执行，并仅在当前标签页内记忆。",
+  "params.typeLabel": "参数类型",
+  "params.typeString": "字符串",
+  "params.typeNumber": "数字",
+  "params.typeBoolean": "布尔",
+  "params.valuePlaceholder": "请输入参数值...",
+  "params.escapeHint": "方言转义：{dialect} · 编辑器中的原始参数化 SQL 将保持不变。",
+  "params.runBtn": "替换并执行",
+  "params.explainBtn": "替换并查看计划",
+
+  "toast.groupCreated": "已创建分组：{name}",
+  "toast.groupRenamed": "已重命名分组：{name}",
+  "toast.groupDeleted": "已删除分组：{name}（连接已保留）",
+  "toast.connMovedToGroup": "已将“{name}”移至 {group}",
+  "toast.connRemovedFromGroup": "已将“{name}”移至未分组",
 };
