@@ -17,6 +17,7 @@ dist/
 # Rust & Tauri build / generated artifacts
 src-tauri/target/
 src-tauri/gen/schemas/
+release/
 
 # Portable runtime data & local secrets
 .dbcat-data/
