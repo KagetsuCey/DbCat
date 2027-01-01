@@ -6,30 +6,65 @@ use mysql_async::prelude::Queryable;
 use mysql_async::Pool;
 use tokio::sync::{Mutex, RwLock};
 
-use crate::driver::mysql;
+use crate::driver::postgres::{self, PostgresHandle};
+use crate::driver::sqlite::{self, SqliteHandle};
 use crate::driver::tunnel::{self, TunnelHandle};
-use crate::driver::{ConnectionConfig, DbType, PingResult};
+use crate::driver::{mysql, ConnectionConfig, DbType, PingResult};
 use crate::error::AppError;
 
 #[derive(Clone)]
-pub struct ActivePool {
-    pub pool: Pool,
+pub enum DriverBackend {
+    Mysql(Pool),
+    Postgres(PostgresHandle),
+    Sqlite(SqliteHandle),
+}
+
+#[derive(Clone)]
+pub struct ActiveConnection {
+    pub backend: DriverBackend,
     pub read_only: bool,
-    #[allow(dead_code)]
     pub db_type: DbType,
     tunnel: Option<Arc<Mutex<Option<TunnelHandle>>>>,
 }
 
+impl ActiveConnection {
+    pub async fn close(&self) {
+        match &self.backend {
+            DriverBackend::Mysql(pool) => {
+                let _ = pool.clone().disconnect().await;
+            }
+            DriverBackend::Postgres(handle) => {
+                handle.disconnect_all().await;
+            }
+            DriverBackend::Sqlite(_) => {
+                // Dropped when ActiveConnection goes out of scope.
+            }
+        }
+        if let Some(t_arc) = &self.tunnel {
+            if let Some(t) = t_arc.lock().await.take() {
+                t.shutdown().await;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
-struct RunningQuery {
-    connection_id: String,
-    thread_id: u32,
+pub enum CancelHandle {
+    Mysql {
+        connection_id: String,
+        thread_id: u32,
+    },
+    Postgres {
+        cancel_token: tokio_postgres::CancelToken,
+        config: Arc<ConnectionConfig>,
+        local_port: Option<u16>,
+    },
 }
 
 #[derive(Clone, Default)]
 pub struct ConnectionManager {
-    pools: Arc<RwLock<HashMap<String, ActivePool>>>,
-    running_queries: Arc<RwLock<HashMap<String, RunningQuery>>>,
+    connections: Arc<RwLock<HashMap<String, ActiveConnection>>>,
+    running_queries: Arc<RwLock<HashMap<String, CancelHandle>>>,
 }
 
 impl ConnectionManager {
@@ -38,31 +73,62 @@ impl ConnectionManager {
     }
 
     pub async fn connect(&self, config: &ConnectionConfig) -> Result<PingResult, AppError> {
-        let tunnel_handle = tunnel::start_forwarder(config).await?;
+        let tunnel_handle = if config.db_type == DbType::Sqlite {
+            None
+        } else {
+            tunnel::start_forwarder(config).await?
+        };
         let local_port = tunnel_handle.as_ref().map(|h| h.local_port);
+        let timeout_dur = Duration::from_secs(config.options.connect_timeout_secs.clamp(2, 120));
 
-        let pool = match mysql::create_pool(config, 4, local_port) {
-            Ok(p) => p,
-            Err(err) => {
-                if let Some(t) = tunnel_handle {
-                    t.shutdown().await;
+        let connect_res: Result<(DriverBackend, PingResult), AppError> = match config.db_type {
+            DbType::Mysql | DbType::Mariadb => {
+                let pool = match mysql::create_pool(config, 4, local_port) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        if let Some(t) = tunnel_handle {
+                            t.shutdown().await;
+                        }
+                        return Err(err);
+                    }
+                };
+                let ping_res = match tokio::time::timeout(timeout_dur, mysql::ping_pool(&pool)).await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(AppError::Driver(format!(
+                        "Connection timed out after {}s",
+                        timeout_dur.as_secs()
+                    ))),
+                };
+                match ping_res {
+                    Ok(p) => Ok((DriverBackend::Mysql(pool), p)),
+                    Err(err) => {
+                        let _ = pool.disconnect().await;
+                        Err(err)
+                    }
                 }
-                return Err(err);
+            }
+            DbType::Postgres => {
+                let res =
+                    tokio::time::timeout(timeout_dur, postgres::connect(config, local_port)).await;
+                match res {
+                    Ok(Ok((handle, ping))) => Ok((DriverBackend::Postgres(handle), ping)),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(AppError::Driver(format!(
+                        "Connection timed out after {}s",
+                        timeout_dur.as_secs()
+                    ))),
+                }
+            }
+            DbType::Sqlite => {
+                let (handle, ping) = sqlite::open_connection(config).await?;
+                Ok((DriverBackend::Sqlite(handle), ping))
             }
         };
 
-        let timeout_dur = Duration::from_secs(config.options.connect_timeout_secs.clamp(2, 120));
-        let ping_res = match tokio::time::timeout(timeout_dur, mysql::ping_pool(&pool)).await {
-            Ok(res) => res,
-            Err(_) => Err(AppError::Driver(format!(
-                "Connection timed out after {}s",
-                timeout_dur.as_secs()
-            ))),
-        };
-        let ping = match ping_res {
-            Ok(p) => p,
+        let (backend, ping) = match connect_res {
+            Ok(ok) => ok,
             Err(err) => {
-                let _ = pool.disconnect().await;
                 if let Some(t) = tunnel_handle {
                     let tunnel_err = t.last_error().await;
                     t.shutdown().await;
@@ -77,11 +143,11 @@ impl ConnectionManager {
         let tunnel = tunnel_handle.map(|h| Arc::new(Mutex::new(Some(h))));
 
         let old = {
-            let mut guard = self.pools.write().await;
+            let mut guard = self.connections.write().await;
             guard.insert(
                 config.id.clone(),
-                ActivePool {
-                    pool,
+                ActiveConnection {
+                    backend,
                     read_only: config.read_only,
                     db_type: config.db_type,
                     tunnel,
@@ -89,12 +155,7 @@ impl ConnectionManager {
             )
         };
         if let Some(prev) = old {
-            let _ = prev.pool.disconnect().await;
-            if let Some(t_arc) = prev.tunnel {
-                if let Some(t) = t_arc.lock().await.take() {
-                    t.shutdown().await;
-                }
-            }
+            prev.close().await;
         }
 
         Ok(ping)
@@ -102,38 +163,22 @@ impl ConnectionManager {
 
     pub async fn disconnect(&self, connection_id: &str) {
         let removed = {
-            let mut guard = self.pools.write().await;
+            let mut guard = self.connections.write().await;
             guard.remove(connection_id)
         };
         if let Some(active) = removed {
-            let _ = active.pool.disconnect().await;
-            if let Some(t_arc) = active.tunnel {
-                if let Some(t) = t_arc.lock().await.take() {
-                    t.shutdown().await;
-                }
-            }
+            active.close().await;
         }
     }
 
-    pub async fn get_pool(&self, connection_id: &str) -> Option<ActivePool> {
-        let guard = self.pools.read().await;
+    pub async fn get_connection(&self, connection_id: &str) -> Option<ActiveConnection> {
+        let guard = self.connections.read().await;
         guard.get(connection_id).cloned()
     }
 
-    pub async fn register_running_query(
-        &self,
-        query_id: String,
-        connection_id: String,
-        thread_id: u32,
-    ) {
+    pub async fn register_running_query(&self, query_id: String, handle: CancelHandle) {
         let mut guard = self.running_queries.write().await;
-        guard.insert(
-            query_id,
-            RunningQuery {
-                connection_id,
-                thread_id,
-            },
-        );
+        guard.insert(query_id, handle);
     }
 
     pub async fn unregister_running_query(&self, query_id: &str) {
@@ -150,22 +195,36 @@ impl ConnectionManager {
             return Ok(false);
         };
 
-        let active = self
-            .get_pool(&running.connection_id)
-            .await
-            .ok_or_else(|| AppError::NotFound("Connection is no longer active".into()))?;
-
-        let mut conn = active
-            .pool
-            .get_conn()
-            .await
-            .map_err(|e| AppError::Driver(format!("Failed to open cancel connection: {e}")))?;
-
-        let kill_sql = format!("KILL QUERY {}", running.thread_id);
-        conn.query_drop(kill_sql)
-            .await
-            .map_err(|e| AppError::Driver(format!("Failed to cancel query: {e}")))?;
-
-        Ok(true)
+        match running {
+            CancelHandle::Mysql {
+                connection_id,
+                thread_id,
+            } => {
+                let active = self
+                    .get_connection(&connection_id)
+                    .await
+                    .ok_or_else(|| AppError::NotFound("Connection is no longer active".into()))?;
+                let DriverBackend::Mysql(pool) = active.backend else {
+                    return Ok(false);
+                };
+                let mut conn = pool
+                    .get_conn()
+                    .await
+                    .map_err(|e| AppError::Driver(format!("Failed to open cancel connection: {e}")))?;
+                let kill_sql = format!("KILL QUERY {thread_id}");
+                conn.query_drop(kill_sql)
+                    .await
+                    .map_err(|e| AppError::Driver(format!("Failed to cancel query: {e}")))?;
+                Ok(true)
+            }
+            CancelHandle::Postgres {
+                cancel_token,
+                config,
+                local_port,
+            } => {
+                postgres::cancel_with_token(&cancel_token, &config, local_port).await?;
+                Ok(true)
+            }
+        }
     }
 }

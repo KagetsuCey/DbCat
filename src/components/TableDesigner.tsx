@@ -12,7 +12,7 @@ import { type DesignerTab, useWorkbenchStore } from "@/store/workbench";
 
 type DesignerSection = "columns" | "indexes" | "foreign_keys" | "sql";
 
-const TYPE_PRESETS = [
+const MYSQL_TYPE_PRESETS = [
   "BIGINT",
   "INT",
   "TINYINT(1)",
@@ -27,12 +27,41 @@ const TYPE_PRESETS = [
   "VARBINARY(255)",
 ];
 
+const PG_TYPE_PRESETS = [
+  "bigint",
+  "integer",
+  "boolean",
+  "text",
+  "varchar(255)",
+  "numeric(10,2)",
+  "double precision",
+  "timestamptz",
+  "timestamp",
+  "date",
+  "jsonb",
+  "uuid",
+  "bytea",
+];
+
+const SQLITE_TYPE_PRESETS = ["INTEGER", "TEXT", "REAL", "BLOB", "NUMERIC"];
+
 const FK_RULES = ["RESTRICT", "CASCADE", "SET NULL", "NO ACTION"];
 
 export function TableDesigner({ tab }: { tab: DesignerTab }) {
   const { t } = useI18n();
+  const connections = useWorkbenchStore((s) => s.connections);
   const updateDraft = useWorkbenchStore((s) => s.updateDesignerDraft);
   const saveDesignerTab = useWorkbenchStore((s) => s.saveDesignerTab);
+
+  const conn = connections.find((c) => c.id === tab.connectionId);
+  const dbType = conn?.db_type;
+  const isPostgres = dbType === "postgres";
+  const isSqlite = dbType === "sqlite";
+  const typePresets = isPostgres
+    ? PG_TYPE_PRESETS
+    : isSqlite
+      ? SQLITE_TYPE_PRESETS
+      : MYSQL_TYPE_PRESETS;
 
   const [section, setSection] = useState<DesignerSection>("columns");
   const [previewSql, setPreviewSql] = useState<string[]>([]);
@@ -42,7 +71,13 @@ export function TableDesigner({ tab }: { tab: DesignerTab }) {
     if (section !== "sql") return;
     let active = true;
     setPreviewError(null);
-    void previewTableDesignDdl(tab.database, tab.original, tab.draft)
+    void previewTableDesignDdl(
+      tab.database,
+      tab.original,
+      tab.draft,
+      tab.schema ?? null,
+      dbType ?? null,
+    )
       .then((stmts) => {
         if (active) setPreviewSql(stmts);
       })
@@ -55,7 +90,7 @@ export function TableDesigner({ tab }: { tab: DesignerTab }) {
     return () => {
       active = false;
     };
-  }, [section, tab.database, tab.original, tab.draft]);
+  }, [section, tab.database, tab.schema, tab.original, tab.draft, dbType]);
 
   const draft = tab.draft;
 
@@ -72,7 +107,7 @@ export function TableDesigner({ tab }: { tab: DesignerTab }) {
         {
           original_name: null,
           name: `col_${draft.columns.length + 1}`,
-          column_type: "VARCHAR(255)",
+          column_type: isPostgres ? "text" : isSqlite ? "TEXT" : "VARCHAR(255)",
           nullable: true,
           primary_key: false,
           auto_increment: false,
@@ -170,7 +205,7 @@ export function TableDesigner({ tab }: { tab: DesignerTab }) {
   return (
     <div className="flex h-full min-h-0 flex-col select-text">
       <datalist id="dbcat-type-presets">
-        {TYPE_PRESETS.map((preset) => (
+        {typePresets.map((preset) => (
           <option key={preset} value={preset} />
         ))}
       </datalist>
@@ -196,34 +231,38 @@ export function TableDesigner({ tab }: { tab: DesignerTab }) {
           />
         </label>
 
-        <label className="w-28">
-          <span className="mb-1 block" style={{ color: "var(--text-secondary)" }}>
-            {t("designer.engine")}
-          </span>
-          <select
-            value={draft.engine}
-            onChange={(e) => updateDraft(tab.id, { ...draft, engine: e.target.value })}
-            className="w-full rounded border px-2 py-1 font-mono outline-none"
-            style={inputStyle}
-          >
-            <option value="InnoDB">InnoDB</option>
-            <option value="MyISAM">MyISAM</option>
-            <option value="MEMORY">MEMORY</option>
-          </select>
-        </label>
+        {!isPostgres && !isSqlite && (
+          <label className="w-28">
+            <span className="mb-1 block" style={{ color: "var(--text-secondary)" }}>
+              {t("designer.engine")}
+            </span>
+            <select
+              value={draft.engine}
+              onChange={(e) => updateDraft(tab.id, { ...draft, engine: e.target.value })}
+              className="w-full rounded border px-2 py-1 font-mono outline-none"
+              style={inputStyle}
+            >
+              <option value="InnoDB">InnoDB</option>
+              <option value="MyISAM">MyISAM</option>
+              <option value="MEMORY">MEMORY</option>
+            </select>
+          </label>
+        )}
 
-        <label className="min-w-48 flex-1">
-          <span className="mb-1 block" style={{ color: "var(--text-secondary)" }}>
-            {t("designer.comment")}
-          </span>
-          <input
-            type="text"
-            value={draft.comment}
-            onChange={(e) => updateDraft(tab.id, { ...draft, comment: e.target.value })}
-            className="w-full rounded border px-2.5 py-1 outline-none focus:border-sky-400"
-            style={inputStyle}
-          />
-        </label>
+        {!isSqlite && (
+          <label className="min-w-48 flex-1">
+            <span className="mb-1 block" style={{ color: "var(--text-secondary)" }}>
+              {t("designer.comment")}
+            </span>
+            <input
+              type="text"
+              value={draft.comment}
+              onChange={(e) => updateDraft(tab.id, { ...draft, comment: e.target.value })}
+              className="w-full rounded border px-2.5 py-1 outline-none focus:border-sky-400"
+              style={inputStyle}
+            />
+          </label>
+        )}
 
         <button
           type="button"

@@ -37,6 +37,7 @@ import {
   listDatabaseObjects,
   listDatabases,
   listQueryHistory,
+  listSchemas,
   listSnippets,
   listTableColumns,
   listTableIndexes,
@@ -59,6 +60,7 @@ export interface QueryTab {
   titleOverride?: string;
   connectionId?: string;
   database?: string;
+  schema?: string;
   sql: string;
   maxRows: number;
   isRunning: boolean;
@@ -75,6 +77,7 @@ export interface TableTab {
   type: "table";
   connectionId: string;
   database: string;
+  schema?: string;
   table: string;
   page: number;
   pageSize: number;
@@ -91,6 +94,7 @@ export interface DesignerTab {
   mode: "create" | "alter";
   connectionId: string;
   database: string;
+  schema?: string;
   tableName?: string;
   original: TableDesignDraft | null;
   draft: TableDesignDraft;
@@ -121,6 +125,7 @@ export type ExportModalTarget =
       kind: "table";
       connectionId: string;
       database: string;
+      schema?: string;
       table: string;
       filters?: TableFilter[];
       sort?: TableSort | null;
@@ -129,12 +134,14 @@ export type ExportModalTarget =
       kind: "query";
       connectionId: string;
       database?: string;
+      schema?: string;
       sql: string;
     }
   | {
       kind: "database";
       connectionId: string;
       database: string;
+      schema?: string;
       tables: string[];
     };
 
@@ -143,20 +150,22 @@ export type ImportModalTarget =
       kind: "table";
       connectionId: string;
       database: string;
+      schema?: string;
       table: string;
     }
   | {
       kind: "sql_file";
       connectionId: string;
       database?: string;
+      schema?: string;
     };
 
-export function dbCacheKey(connId: string, db: string): string {
-  return `${connId}::${db}`;
+export function dbCacheKey(connId: string, db: string, schema?: string): string {
+  return schema ? `${connId}::${db}::${schema}` : `${connId}::${db}`;
 }
 
-export function tableCacheKey(connId: string, db: string, table: string): string {
-  return `${connId}::${db}::${table}`;
+export function tableCacheKey(connId: string, db: string, table: string, schema?: string): string {
+  return schema ? `${connId}::${db}::${schema}::${table}` : `${connId}::${db}::${table}`;
 }
 
 function nowTime(): string {
@@ -182,7 +191,53 @@ function applyLocaleAttr(locale: Locale) {
   }
 }
 
-function createEmptyTableDraft(): TableDesignDraft {
+function createEmptyTableDraft(dbType?: string): TableDesignDraft {
+  if (dbType === "postgres") {
+    return {
+      name: "new_table",
+      engine: "PostgreSQL",
+      charset: "UTF8",
+      collation: "default",
+      comment: "",
+      columns: [
+        {
+          original_name: null,
+          name: "id",
+          column_type: "bigint",
+          nullable: false,
+          primary_key: true,
+          auto_increment: true,
+          default_value: null,
+          comment: "",
+        },
+      ],
+      indexes: [],
+      foreign_keys: [],
+    };
+  }
+  if (dbType === "sqlite") {
+    return {
+      name: "new_table",
+      engine: "SQLite",
+      charset: "UTF-8",
+      collation: "BINARY",
+      comment: "",
+      columns: [
+        {
+          original_name: null,
+          name: "id",
+          column_type: "INTEGER",
+          nullable: false,
+          primary_key: true,
+          auto_increment: true,
+          default_value: null,
+          comment: "",
+        },
+      ],
+      indexes: [],
+      foreign_keys: [],
+    };
+  }
   return {
     name: "new_table",
     engine: "InnoDB",
@@ -236,6 +291,7 @@ interface WorkbenchState {
   connections: ConnectionSummary[];
   connectedIds: Record<string, { serverVersion: string }>;
   databasesByConn: Record<string, string[]>;
+  schemasByDb: Record<string, string[]>;
   objectsByDb: Record<string, DatabaseObjects>;
   columnsByTable: Record<string, ColumnInfo[]>;
   indexesByTable: Record<string, IndexInfo[]>;
@@ -292,16 +348,18 @@ interface WorkbenchState {
   connectAction: (id: string) => Promise<boolean>;
   disconnectAction: (id: string) => Promise<void>;
   loadDatabases: (connId: string) => Promise<string[]>;
-  loadDatabaseObjects: (connId: string, db: string) => Promise<DatabaseObjects | null>;
-  loadTableSchema: (connId: string, db: string, table: string) => Promise<void>;
+  loadSchemas: (connId: string, db: string) => Promise<string[]>;
+  loadDatabaseObjects: (connId: string, db: string, schema?: string) => Promise<DatabaseObjects | null>;
+  loadTableSchema: (connId: string, db: string, table: string, schema?: string) => Promise<void>;
 
   openQueryTab: (opts?: {
     connectionId?: string;
     database?: string;
+    schema?: string;
     initialSql?: string;
     titleOverride?: string;
   }) => void;
-  openTableTab: (connectionId: string, database: string, table: string) => Promise<void>;
+  openTableTab: (connectionId: string, database: string, table: string, schema?: string) => Promise<void>;
   loadTablePage: (
     tabId: string,
     page?: number,
@@ -311,8 +369,8 @@ interface WorkbenchState {
   ) => Promise<void>;
   setTableFilters: (tabId: string, filters: TableFilter[]) => Promise<void>;
   toggleTableSort: (tabId: string, column: string) => Promise<void>;
-  openCreateTableTab: (connectionId: string, database: string) => void;
-  openDesignTableTab: (connectionId: string, database: string, table: string) => Promise<void>;
+  openCreateTableTab: (connectionId: string, database: string, schema?: string) => void;
+  openDesignTableTab: (connectionId: string, database: string, table: string, schema?: string) => Promise<void>;
   updateDesignerDraft: (tabId: string, draft: TableDesignDraft) => void;
   saveDesignerTab: (tabId: string) => Promise<void>;
   runTableMaintenanceAction: (
@@ -320,15 +378,16 @@ interface WorkbenchState {
     database: string,
     table: string,
     action: TableMaintenanceAction,
+    schema?: string,
   ) => Promise<boolean>;
 
-  openDdlTab: (connectionId: string, database: string, table: string) => Promise<void>;
+  openDdlTab: (connectionId: string, database: string, table: string, schema?: string) => Promise<void>;
   closeTab: (id: string) => void;
   setActiveTab: (id: string) => void;
   updateQueryTab: (
     id: string,
     patch: Partial<
-      Pick<QueryTab, "connectionId" | "database" | "sql" | "maxRows" | "activeResultIndex">
+      Pick<QueryTab, "connectionId" | "database" | "schema" | "sql" | "maxRows" | "activeResultIndex">
     >,
   ) => void;
   runQueryInTab: (
@@ -367,6 +426,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   connections: [],
   connectedIds: {},
   databasesByConn: {},
+  schemasByDb: {},
   objectsByDb: {},
   columnsByTable: {},
   indexesByTable: {},
@@ -554,8 +614,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   closeCommandPalette: () => set({ commandPaletteOpen: false }),
 
   openProcesslistModal: (connId) => {
-    const fallback =
-      connId ?? Object.keys(get().connectedIds)[0] ?? get().connections[0]?.id ?? null;
+    const serverConns = get().connections.filter((c) => c.db_type !== "sqlite");
+    const connectedServer = Object.keys(get().connectedIds).find((id) =>
+      serverConns.some((c) => c.id === id),
+    );
+    const requested = connId && serverConns.some((c) => c.id === connId) ? connId : undefined;
+    const fallback = requested ?? connectedServer ?? serverConns[0]?.id ?? "";
     set({ processlistConnId: fallback });
   },
   closeProcesslistModal: () => set({ processlistConnId: null }),
@@ -578,6 +642,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         delete nextConnected[id];
         const nextDbs = { ...state.databasesByConn };
         delete nextDbs[id];
+        const nextSchemas = Object.fromEntries(
+          Object.entries(state.schemasByDb).filter(([k]) => !k.startsWith(`${id}::`)),
+        );
         const nextObjs = Object.fromEntries(
           Object.entries(state.objectsByDb).filter(([k]) => !k.startsWith(`${id}::`)),
         );
@@ -591,6 +658,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           connections: state.connections.filter((c) => c.id !== id),
           connectedIds: nextConnected,
           databasesByConn: nextDbs,
+          schemasByDb: nextSchemas,
           objectsByDb: nextObjs,
           columnsByTable: nextCols,
           indexesByTable: nextIdxs,
@@ -654,11 +722,24 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  loadDatabaseObjects: async (connId, db) => {
+  loadSchemas: async (connId, db) => {
     try {
-      const objs = await listDatabaseObjects(connId, db);
+      const schemas = await listSchemas(connId, db);
       set((state) => ({
-        objectsByDb: { ...state.objectsByDb, [dbCacheKey(connId, db)]: objs },
+        schemasByDb: { ...state.schemasByDb, [dbCacheKey(connId, db)]: schemas },
+      }));
+      return schemas;
+    } catch (err) {
+      get().addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+      return [];
+    }
+  },
+
+  loadDatabaseObjects: async (connId, db, schema) => {
+    try {
+      const objs = await listDatabaseObjects(connId, db, schema ?? null);
+      set((state) => ({
+        objectsByDb: { ...state.objectsByDb, [dbCacheKey(connId, db, schema)]: objs },
       }));
       return objs;
     } catch (err) {
@@ -667,13 +748,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  loadTableSchema: async (connId, db, table) => {
+  loadTableSchema: async (connId, db, table, schema) => {
     try {
       const [cols, idxs] = await Promise.all([
-        listTableColumns(connId, db, table),
-        listTableIndexes(connId, db, table),
+        listTableColumns(connId, db, table, schema ?? null),
+        listTableIndexes(connId, db, table, schema ?? null),
       ]);
-      const key = tableCacheKey(connId, db, table);
+      const key = tableCacheKey(connId, db, table, schema);
       set((state) => ({
         columnsByTable: { ...state.columnsByTable, [key]: cols },
         indexesByTable: { ...state.indexesByTable, [key]: idxs },
@@ -692,7 +773,18 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       get().connections[0]?.id ??
       undefined;
     const conn = defaultConnId ? get().connections.find((c) => c.id === defaultConnId) : undefined;
-    const defaultDb = opts?.database ?? conn?.database_name ?? undefined;
+    const defaultDb =
+      opts?.database ??
+      conn?.database_name ??
+      (conn?.db_type === "sqlite" ? "main" : undefined);
+    const defaultSchema = opts?.schema ?? (conn?.db_type === "postgres" ? "public" : undefined);
+
+    let defaultInitialSql = translate(get().locale, "query.initialSql");
+    if (conn?.db_type === "postgres") {
+      defaultInitialSql = "SELECT version() AS version, NOW() AS server_time;\n";
+    } else if (conn?.db_type === "sqlite") {
+      defaultInitialSql = "SELECT sqlite_version() AS version, datetime('now') AS utc_time;\n";
+    }
 
     const newTab: QueryTab = {
       id,
@@ -701,7 +793,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       titleOverride: opts?.titleOverride,
       connectionId: defaultConnId,
       database: defaultDb,
-      sql: opts?.initialSql ?? translate(get().locale, "query.initialSql"),
+      schema: defaultSchema,
+      sql: opts?.initialSql ?? defaultInitialSql,
       maxRows: 1000,
       isRunning: false,
       activeResultIndex: 0,
@@ -713,12 +806,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }));
   },
 
-  openTableTab: async (connectionId, database, table) => {
+  openTableTab: async (connectionId, database, table, schema) => {
     const existing = get().tabs.find(
       (t): t is TableTab =>
         t.type === "table" &&
         t.connectionId === connectionId &&
         t.database === database &&
+        (t.schema ?? "") === (schema ?? "") &&
         t.table === table,
     );
     if (existing) {
@@ -729,12 +823,15 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return;
     }
 
-    const id = `table-${connectionId}-${database}-${table}`;
+    const id = schema
+      ? `table-${connectionId}-${database}-${schema}-${table}`
+      : `table-${connectionId}-${database}-${table}`;
     const newTab: TableTab = {
       id,
       type: "table",
       connectionId,
       database,
+      schema,
       table,
       page: 1,
       pageSize: 200,
@@ -782,6 +879,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         nextSize,
         nextFilters,
         nextSort,
+        current.schema ?? null,
       );
       set((state) => ({
         tabs: state.tabs.map((t) =>
@@ -819,15 +917,17 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     await get().loadTablePage(tabId, 1, undefined, undefined, nextSort);
   },
 
-  openCreateTableTab: (connectionId, database) => {
-    const id = `designer-create-${connectionId}-${database}-${Date.now()}`;
-    const draft = createEmptyTableDraft();
+  openCreateTableTab: (connectionId, database, schema) => {
+    const conn = get().connections.find((c) => c.id === connectionId);
+    const id = `designer-create-${connectionId}-${database}-${schema ?? ""}-${Date.now()}`;
+    const draft = createEmptyTableDraft(conn?.db_type);
     const newTab: DesignerTab = {
       id,
       type: "designer",
       mode: "create",
       connectionId,
       database,
+      schema,
       original: null,
       draft,
       isLoading: false,
@@ -839,13 +939,14 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }));
   },
 
-  openDesignTableTab: async (connectionId, database, table) => {
+  openDesignTableTab: async (connectionId, database, table, schema) => {
     const existing = get().tabs.find(
       (t): t is DesignerTab =>
         t.type === "designer" &&
         t.mode === "alter" &&
         t.connectionId === connectionId &&
         t.database === database &&
+        (t.schema ?? "") === (schema ?? "") &&
         t.tableName === table,
     );
     if (existing) {
@@ -853,8 +954,11 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       return;
     }
 
-    const id = `designer-alter-${connectionId}-${database}-${table}`;
-    const placeholder = createEmptyTableDraft();
+    const conn = get().connections.find((c) => c.id === connectionId);
+    const id = schema
+      ? `designer-alter-${connectionId}-${database}-${schema}-${table}`
+      : `designer-alter-${connectionId}-${database}-${table}`;
+    const placeholder = createEmptyTableDraft(conn?.db_type);
     placeholder.name = table;
     const newTab: DesignerTab = {
       id,
@@ -862,6 +966,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       mode: "alter",
       connectionId,
       database,
+      schema,
       tableName: table,
       original: null,
       draft: placeholder,
@@ -874,7 +979,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }));
 
     try {
-      const design = await getTableDesign(connectionId, database, table);
+      const design = await getTableDesign(connectionId, database, table, schema ?? null);
       set((state) => ({
         tabs: state.tabs.map((t) =>
           t.id === id && t.type === "designer"
@@ -926,10 +1031,16 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
         tab.database,
         tab.original,
         tab.draft,
+        tab.schema ?? null,
       );
-      await get().loadDatabaseObjects(tab.connectionId, tab.database);
+      await get().loadDatabaseObjects(tab.connectionId, tab.database, tab.schema);
       const nextName = tab.draft.name.trim();
-      const refreshed = await getTableDesign(tab.connectionId, tab.database, nextName);
+      const refreshed = await getTableDesign(
+        tab.connectionId,
+        tab.database,
+        nextName,
+        tab.schema ?? null,
+      );
       set((state) => ({
         tabs: state.tabs.map((t) =>
           t.id === tabId && t.type === "designer"
@@ -945,7 +1056,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             : t,
         ),
       }));
-      void get().loadTableSchema(tab.connectionId, tab.database, nextName);
+      void get().loadTableSchema(tab.connectionId, tab.database, nextName, tab.schema);
       get().addLogKey("info", "logs.schemaUpdated", {
         table: nextName,
         count: executed.length,
@@ -961,10 +1072,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  runTableMaintenanceAction: async (connectionId, database, table, action) => {
+  runTableMaintenanceAction: async (connectionId, database, table, action, schema) => {
     try {
-      await tableMaintenance(connectionId, database, table, action);
-      await get().loadDatabaseObjects(connectionId, database);
+      await tableMaintenance(connectionId, database, table, action, schema ?? null);
+      await get().loadDatabaseObjects(connectionId, database, schema);
 
       if (action.kind === "drop_table" || action.kind === "drop_view" || action.kind === "rename") {
         set((state) => {
@@ -974,11 +1085,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
                 (t.type === "table" &&
                   t.connectionId === connectionId &&
                   t.database === database &&
+                  (t.schema ?? "") === (schema ?? "") &&
                   t.table === table) ||
                 (t.type === "designer" &&
                   t.mode === "alter" &&
                   t.connectionId === connectionId &&
                   t.database === database &&
+                  (t.schema ?? "") === (schema ?? "") &&
                   t.tableName === table)
               ),
           );
@@ -996,6 +1109,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
             t.type === "table" &&
             t.connectionId === connectionId &&
             t.database === database &&
+            (t.schema ?? "") === (schema ?? "") &&
             t.table === table,
         );
         if (openTab) {
@@ -1012,12 +1126,13 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
     }
   },
 
-  openDdlTab: async (connectionId, database, table) => {
+  openDdlTab: async (connectionId, database, table, schema) => {
     try {
-      const ddl = await getTableDdl(connectionId, database, table);
+      const ddl = await getTableDdl(connectionId, database, table, schema ?? null);
       get().openQueryTab({
         connectionId,
         database,
+        schema,
         initialSql: `${ddl}\n`,
         titleOverride: `${table}.sql`,
       });
@@ -1108,6 +1223,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       const response = await executeSql({
         connectionId: tab.connectionId,
         database: tab.database || null,
+        schema: tab.schema || null,
         sql: sqlToRun,
         queryId,
         maxRows: tab.maxRows,
@@ -1159,7 +1275,12 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       ),
     }));
     try {
-      const plan = await explainSql(tab.connectionId, tab.database || null, sqlToRun);
+      const plan = await explainSql(
+        tab.connectionId,
+        tab.database || null,
+        sqlToRun,
+        tab.schema || null,
+      );
       set((state) => ({
         tabs: state.tabs.map((t) =>
           t.id === tabId && t.type === "query"

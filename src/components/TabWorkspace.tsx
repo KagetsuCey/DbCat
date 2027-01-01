@@ -216,6 +216,7 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
   const theme = useWorkbenchStore((s) => s.theme);
   const connections = useWorkbenchStore((s) => s.connections);
   const databasesByConn = useWorkbenchStore((s) => s.databasesByConn);
+  const schemasByDb = useWorkbenchStore((s) => s.schemasByDb);
   const objectsByDb = useWorkbenchStore((s) => s.objectsByDb);
   const columnsByTable = useWorkbenchStore((s) => s.columnsByTable);
   const updateQueryTab = useWorkbenchStore((s) => s.updateQueryTab);
@@ -224,6 +225,7 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
   const cancelQueryInTab = useWorkbenchStore((s) => s.cancelQueryInTab);
   const openSnippetsModal = useWorkbenchStore((s) => s.openSnippetsModal);
   const loadDatabases = useWorkbenchStore((s) => s.loadDatabases);
+  const loadSchemas = useWorkbenchStore((s) => s.loadSchemas);
   const loadDatabaseObjects = useWorkbenchStore((s) => s.loadDatabaseObjects);
 
   const [selection, setSelection] = useState("");
@@ -238,33 +240,72 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
     };
   }, []);
 
-  // Auto-load table names for autocomplete when a database is selected.
-  useEffect(() => {
-    if (tab.connectionId && tab.database && !objectsByDb[dbCacheKey(tab.connectionId, tab.database)]) {
-      void loadDatabaseObjects(tab.connectionId, tab.database);
-    }
-  }, [tab.connectionId, tab.database, objectsByDb, loadDatabaseObjects]);
-
   const selectedConn = connections.find((c) => c.id === tab.connectionId);
+  const isPostgres = selectedConn?.db_type === "postgres";
+  const isSqlite = selectedConn?.db_type === "sqlite";
+  const activeSchema = isPostgres ? (tab.schema ?? "public") : undefined;
+
+  // Auto-load schemas (PG) and table names for autocomplete when database/schema changes.
+  useEffect(() => {
+    if (!tab.connectionId || !tab.database) return;
+    if (isPostgres && !schemasByDb[dbCacheKey(tab.connectionId, tab.database)]) {
+      void loadSchemas(tab.connectionId, tab.database);
+    }
+    const cacheKey = dbCacheKey(tab.connectionId, tab.database, activeSchema);
+    if (!objectsByDb[cacheKey]) {
+      void loadDatabaseObjects(tab.connectionId, tab.database, activeSchema);
+    }
+  }, [
+    tab.connectionId,
+    tab.database,
+    activeSchema,
+    isPostgres,
+    schemasByDb,
+    objectsByDb,
+    loadSchemas,
+    loadDatabaseObjects,
+  ]);
+
   const dbs = tab.connectionId ? (databasesByConn[tab.connectionId] ?? []) : [];
+  const schemas =
+    isPostgres && tab.connectionId && tab.database
+      ? (schemasByDb[dbCacheKey(tab.connectionId, tab.database)] ?? [])
+      : [];
 
   const completionSchema = useMemo(() => {
     if (!tab.connectionId || !tab.database) return undefined;
-    const objs = objectsByDb[dbCacheKey(tab.connectionId, tab.database)];
+    const objs = objectsByDb[dbCacheKey(tab.connectionId, tab.database, activeSchema)];
     if (!objs) return undefined;
     const map: Record<string, string[]> = {};
     for (const tbl of [...objs.tables, ...objs.views]) {
-      const cols = columnsByTable[tableCacheKey(tab.connectionId, tab.database, tbl.name)];
+      const cols =
+        columnsByTable[tableCacheKey(tab.connectionId, tab.database, tbl.name, activeSchema)];
       map[tbl.name] = cols ? cols.map((c) => c.name) : [];
     }
     return map;
-  }, [tab.connectionId, tab.database, objectsByDb, columnsByTable]);
+  }, [tab.connectionId, tab.database, activeSchema, objectsByDb, columnsByTable]);
+
+  const sqlDialect: "mysql" | "mariadb" | "postgres" | "sqlite" =
+    selectedConn?.db_type === "mariadb"
+      ? "mariadb"
+      : isPostgres
+        ? "postgres"
+        : isSqlite
+          ? "sqlite"
+          : "mysql";
 
   const handleFormatSql = async () => {
     try {
       const { format } = await import("sql-formatter");
       const formatted = format(tab.sql, {
-        language: selectedConn?.db_type === "mariadb" ? "mariadb" : "mysql",
+        language:
+          sqlDialect === "postgres"
+            ? "postgresql"
+            : sqlDialect === "sqlite"
+              ? "sqlite"
+              : sqlDialect === "mariadb"
+                ? "mariadb"
+                : "mysql",
         keywordCase: "upper",
         tabWidth: 2,
       });
@@ -412,7 +453,9 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
             const nextConn = connections.find((c) => c.id === nextId);
             updateQueryTab(tab.id, {
               connectionId: nextId,
-              database: nextConn?.database_name ?? undefined,
+              database:
+                nextConn?.database_name ?? (nextConn?.db_type === "sqlite" ? "main" : undefined),
+              schema: nextConn?.db_type === "postgres" ? "public" : undefined,
             });
             if (nextId && !databasesByConn[nextId]) {
               void loadDatabases(nextId);
@@ -436,7 +479,16 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
         <select
           value={tab.database ?? ""}
           disabled={!tab.connectionId}
-          onChange={(e) => updateQueryTab(tab.id, { database: e.target.value || undefined })}
+          onChange={(e) => {
+            const nextDb = e.target.value || undefined;
+            updateQueryTab(tab.id, {
+              database: nextDb,
+              schema: isPostgres ? "public" : undefined,
+            });
+            if (isPostgres && tab.connectionId && nextDb) {
+              void loadSchemas(tab.connectionId, nextDb);
+            }
+          }}
           className="max-w-44 rounded border px-2 py-1 font-mono text-xs outline-none disabled:opacity-50"
           style={{
             backgroundColor: "var(--bg-canvas)",
@@ -455,6 +507,31 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
           ))}
         </select>
 
+        {isPostgres && (
+          <select
+            value={tab.schema ?? "public"}
+            disabled={!tab.connectionId || !tab.database}
+            onChange={(e) => updateQueryTab(tab.id, { schema: e.target.value || "public" })}
+            title={t("query.selectSchema")}
+            className="max-w-36 rounded border px-2 py-1 font-mono text-xs outline-none disabled:opacity-50"
+            style={{
+              backgroundColor: "var(--bg-canvas)",
+              borderColor: "var(--border-strong)",
+              color: "var(--text-primary)",
+            }}
+          >
+            {tab.schema && !schemas.includes(tab.schema) && (
+              <option value={tab.schema}>{tab.schema}</option>
+            )}
+            {!tab.schema && !schemas.includes("public") && <option value="public">public</option>}
+            {schemas.map((sch) => (
+              <option key={sch} value={sch}>
+                {sch}
+              </option>
+            ))}
+          </select>
+        )}
+
         <div className="ml-auto flex items-center gap-1.5" style={{ color: "var(--text-muted)" }}>
           <button
             type="button"
@@ -465,6 +542,7 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
                 kind: "query",
                 connectionId: tab.connectionId,
                 database: tab.database,
+                schema: activeSchema,
                 sql: selection.trim() || tab.sql,
               });
             }}
@@ -521,9 +599,9 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
                 void handleFormatSql();
               }}
               theme={theme}
-              dialect={selectedConn?.db_type === "mariadb" ? "mariadb" : "mysql"}
+              dialect={sqlDialect}
               schema={completionSchema}
-              defaultSchema={tab.database}
+              defaultSchema={activeSchema ?? tab.database}
               onSelectionChange={setSelection}
             />
           </Suspense>
@@ -698,7 +776,8 @@ function TableTabView({ tab }: { tab: TableTab }) {
         <div className="flex min-w-0 items-center gap-1.5 font-mono">
           <Table2 className="h-4 w-4 shrink-0" style={{ color: "var(--accent)" }} />
           <span className="truncate" style={{ color: "var(--text-secondary)" }}>
-            {conn?.name ?? tab.connectionId} / {tab.database} /
+            {conn?.name ?? tab.connectionId} / {tab.database}
+            {tab.schema ? ` / ${tab.schema}` : ""} /
           </span>
           <span className="truncate font-semibold" style={{ color: "var(--text-primary)" }}>
             {tab.table}
@@ -756,6 +835,7 @@ function TableTabView({ tab }: { tab: TableTab }) {
                 kind: "table",
                 connectionId: tab.connectionId,
                 database: tab.database,
+                schema: tab.schema,
                 table: tab.table,
                 filters: tab.filters,
                 sort: tab.sort,
@@ -778,6 +858,7 @@ function TableTabView({ tab }: { tab: TableTab }) {
                 kind: "table",
                 connectionId: tab.connectionId,
                 database: tab.database,
+                schema: tab.schema,
                 table: tab.table,
               })
             }
@@ -794,7 +875,7 @@ function TableTabView({ tab }: { tab: TableTab }) {
           <button
             type="button"
             onClick={() => {
-              void openDesignTableTab(tab.connectionId, tab.database, tab.table);
+              void openDesignTableTab(tab.connectionId, tab.database, tab.table, tab.schema);
             }}
             className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
             style={{
@@ -809,7 +890,7 @@ function TableTabView({ tab }: { tab: TableTab }) {
           <button
             type="button"
             onClick={() => {
-              void openDdlTab(tab.connectionId, tab.database, tab.table);
+              void openDdlTab(tab.connectionId, tab.database, tab.table, tab.schema);
             }}
             className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
             style={{
@@ -824,11 +905,24 @@ function TableTabView({ tab }: { tab: TableTab }) {
           <button
             type="button"
             onClick={() => {
-              const escaped = tab.table.replaceAll("`", "``");
+              const dt = conn?.db_type;
+              let selectSql: string;
+              if (dt === "postgres") {
+                const sEsc = (tab.schema ?? "public").replaceAll('"', '""');
+                const tEsc = tab.table.replaceAll('"', '""');
+                selectSql = `SELECT * FROM "${sEsc}"."${tEsc}" LIMIT 100;\n`;
+              } else if (dt === "sqlite") {
+                const tEsc = tab.table.replaceAll('"', '""');
+                selectSql = `SELECT * FROM "${tEsc}" LIMIT 100;\n`;
+              } else {
+                const escaped = tab.table.replaceAll("`", "``");
+                selectSql = `SELECT * FROM \`${escaped}\` LIMIT 100;\n`;
+              }
               openQueryTab({
                 connectionId: tab.connectionId,
                 database: tab.database,
-                initialSql: `SELECT * FROM \`${escaped}\` LIMIT 100;\n`,
+                schema: tab.schema,
+                initialSql: selectSql,
               });
             }}
             className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
@@ -1011,7 +1105,13 @@ function TableTabView({ tab }: { tab: TableTab }) {
             readOnlyConnection={Boolean(conn?.read_only)}
             primaryKeyColumns={tab.pageData.primary_key_columns}
             onPreviewMutations={(mutations) =>
-              previewTableMutations(tab.database, tab.table, mutations)
+              previewTableMutations(
+                tab.database,
+                tab.table,
+                mutations,
+                tab.schema ?? null,
+                conn?.db_type ?? null,
+              )
             }
             onCommitMutations={async (mutations) => {
               const res = await applyTableMutations(
@@ -1019,6 +1119,7 @@ function TableTabView({ tab }: { tab: TableTab }) {
                 tab.database,
                 tab.table,
                 mutations,
+                tab.schema ?? null,
               );
               addLogKey("info", "logs.mutationsCommitted", {
                 inserted: res.inserted,

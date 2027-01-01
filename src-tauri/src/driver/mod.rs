@@ -2,9 +2,12 @@ pub mod ddl;
 pub mod manager;
 pub mod mutate;
 pub mod mysql;
+pub mod postgres;
 pub mod proxy;
 pub mod sql_split;
+pub mod sqlite;
 pub mod transfer;
+pub mod transfer_multi;
 pub mod tunnel;
 
 use serde::{Deserialize, Serialize};
@@ -16,6 +19,8 @@ use crate::error::AppError;
 pub enum DbType {
     Mysql,
     Mariadb,
+    Postgres,
+    Sqlite,
 }
 
 impl DbType {
@@ -23,6 +28,8 @@ impl DbType {
         match self {
             Self::Mysql => "mysql",
             Self::Mariadb => "mariadb",
+            Self::Postgres => "postgres",
+            Self::Sqlite => "sqlite",
         }
     }
 
@@ -30,13 +37,30 @@ impl DbType {
         match self {
             Self::Mysql => "MySQL",
             Self::Mariadb => "MariaDB",
+            Self::Postgres => "PostgreSQL",
+            Self::Sqlite => "SQLite",
         }
+    }
+
+    pub fn default_port(&self) -> u16 {
+        match self {
+            Self::Mysql | Self::Mariadb => 3306,
+            Self::Postgres => 5432,
+            Self::Sqlite => 0,
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn supports_schemas(&self) -> bool {
+        matches!(self, Self::Postgres)
     }
 
     pub fn from_str_name(value: &str) -> Result<Self, AppError> {
         match value.trim().to_ascii_lowercase().as_str() {
             "mysql" => Ok(Self::Mysql),
             "mariadb" => Ok(Self::Mariadb),
+            "postgres" | "postgresql" | "pgsql" => Ok(Self::Postgres),
+            "sqlite" | "sqlite3" => Ok(Self::Sqlite),
             other => Err(AppError::InvalidInput(format!(
                 "Unsupported database type: {other}"
             ))),
@@ -321,6 +345,8 @@ pub struct TableSort {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TablePageResponse {
     pub database: String,
+    #[serde(default)]
+    pub schema: Option<String>,
     pub table: String,
     pub page: u32,
     pub page_size: u32,

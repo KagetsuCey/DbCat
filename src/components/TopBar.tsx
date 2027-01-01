@@ -124,7 +124,7 @@ export function TopBar() {
 
         <button
           type="button"
-          disabled={connections.length === 0}
+          disabled={!connections.some((c) => c.db_type !== "sqlite")}
           onClick={() => openProcesslistModal()}
           title={t("topBar.processlist")}
           className="flex h-8 w-8 cursor-pointer items-center justify-center rounded transition-colors disabled:opacity-40"

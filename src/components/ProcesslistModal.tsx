@@ -43,7 +43,11 @@ export function ProcesslistModal() {
     }
   }, [initialConnId]);
 
-  const activeConn = connections.find((c) => c.id === connId);
+  const serverConnections = useMemo(
+    () => connections.filter((c) => c.db_type !== "sqlite"),
+    [connections],
+  );
+  const activeConn = serverConnections.find((c) => c.id === connId);
 
   const fetchList = useCallback(async () => {
     if (!connId) return;
@@ -177,11 +181,15 @@ export function ProcesslistModal() {
               color: "var(--text-primary)",
             }}
           >
-            {connections.map((c) => (
-              <option key={c.id} value={c.id}>
-                {c.name}
-              </option>
-            ))}
+            {serverConnections.length === 0 ? (
+              <option value="">—</option>
+            ) : (
+              serverConnections.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))
+            )}
           </select>
 
           <div
@@ -242,7 +250,18 @@ export function ProcesslistModal() {
           </button>
         </div>
 
-        {activeConn?.read_only && (
+        {serverConnections.length === 0 ? (
+          <div
+            className="border-b px-4 py-2 text-xs"
+            style={{
+              borderColor: "var(--border-subtle)",
+              backgroundColor: "rgba(245,158,11,0.1)",
+              color: "var(--warning)",
+            }}
+          >
+            {t("processlist.unsupportedSqlite")}
+          </div>
+        ) : activeConn?.read_only ? (
           <div
             className="border-b px-4 py-1.5 text-[11px]"
             style={{
@@ -253,7 +272,7 @@ export function ProcesslistModal() {
           >
             {t("processlist.readOnlyHint")}
           </div>
-        )}
+        ) : null}
 
         {error && (
           <div

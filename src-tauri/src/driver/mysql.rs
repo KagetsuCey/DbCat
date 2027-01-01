@@ -503,6 +503,7 @@ pub async fn browse_table(
 
     Ok(TablePageResponse {
         database: database.to_string(),
+        schema: None,
         table: table.to_string(),
         page: safe_page,
         page_size: safe_size,
@@ -1391,10 +1392,12 @@ mod tests {
         assert!(!mgr_ping.server_version.is_empty());
 
         let active = manager
-            .get_pool(&base_cfg.id)
+            .get_connection(&base_cfg.id)
             .await
-            .expect("active pool missing");
-        let pool = active.pool;
+            .expect("active connection missing");
+        let crate::driver::manager::DriverBackend::Mysql(pool) = active.backend else {
+            panic!("expected mysql backend");
+        };
 
         let dbs = list_databases(&pool).await.expect("list_databases failed");
         assert!(!dbs.is_empty(), "expected at least one database");
@@ -1631,7 +1634,15 @@ mod tests {
 
             let reg_task = tokio::spawn(async move {
                 if let Ok(tid) = rx.await {
-                    mgr_bg.register_running_query(qid_bg, cid_bg, tid).await;
+                    mgr_bg
+                        .register_running_query(
+                            qid_bg,
+                            crate::driver::manager::CancelHandle::Mysql {
+                                connection_id: cid_bg,
+                                thread_id: tid,
+                            },
+                        )
+                        .await;
                 }
             });
 

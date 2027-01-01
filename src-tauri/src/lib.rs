@@ -93,6 +93,7 @@ pub fn run() {
             commands::connect_connection,
             commands::disconnect_connection,
             commands::list_databases,
+            commands::list_schemas,
             commands::list_database_objects,
             commands::list_table_columns,
             commands::list_table_indexes,

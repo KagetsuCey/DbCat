@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import {
   CheckCircle2,
   Eye,
@@ -12,6 +12,7 @@ import {
 } from "lucide-react";
 import { useI18n } from "@/i18n";
 import {
+  type DbType,
   type ProxyType,
   type SshAuthType,
   type TlsMode,
@@ -39,7 +40,7 @@ export function ConnectionModal() {
 
   // General
   const [name, setName] = useState("");
-  const [dbType, setDbType] = useState<"mysql" | "mariadb">("mysql");
+  const [dbType, setDbType] = useState<DbType>("mysql");
   const [host, setHost] = useState("127.0.0.1");
   const [port, setPort] = useState("3306");
   const [username, setUsername] = useState("root");
@@ -87,7 +88,12 @@ export function ConnectionModal() {
     if (editing) {
       const opts = parseConnectionOptions(editing.options_json);
       setName(editing.name);
-      setDbType(editing.db_type === "mariadb" ? "mariadb" : "mysql");
+      const rawType = editing.db_type;
+      const mappedType: DbType =
+        rawType === "mariadb" || rawType === "postgres" || rawType === "sqlite"
+          ? rawType
+          : "mysql";
+      setDbType(mappedType);
       setHost(editing.host);
       setPort(String(editing.port));
       setUsername(editing.username);
@@ -193,37 +199,93 @@ export function ConnectionModal() {
     }
   };
 
+  const isSqlite = dbType === "sqlite";
+
+  const handleDbTypeChange = (next: DbType) => {
+    setDbType(next);
+    if (next === "sqlite") {
+      setActiveTab("general");
+      setPort("0");
+      setUsername("");
+      if (!editing && (host === "127.0.0.1" || host === "localhost")) {
+        setHost("");
+      }
+      setTlsMode("disabled");
+      setSshEnabled(false);
+      setProxyEnabled(false);
+    } else if (next === "postgres") {
+      if (port === "3306" || port === "0" || port === "") setPort("5432");
+      if (username === "root" || username === "") setUsername("postgres");
+      if (!editing && host === "") setHost("127.0.0.1");
+    } else {
+      if (port === "5432" || port === "0" || port === "") setPort("3306");
+      if (username === "postgres" || username === "") setUsername("root");
+      if (!editing && host === "") setHost("127.0.0.1");
+    }
+  };
+
+  const pickSaveSqlite = async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const selected = await saveFileDialog({
+        filters: [{ name: "SQLite Database", extensions: ["db", "sqlite", "sqlite3"] }],
+        defaultPath: host.trim() || "database.sqlite",
+      });
+      if (typeof selected === "string") setHost(selected);
+    } catch {
+      // cancelled
+    }
+  };
+
   const buildPayload = () => ({
     id: editing?.id ?? null,
     db_type: dbType,
     host: host.trim(),
-    port: parsePort(port),
-    username: username.trim(),
-    password: secretPayload(password, clearPassword),
-    database_name: database.trim() || null,
+    port: isSqlite ? 0 : parsePort(port),
+    username: isSqlite ? "" : username.trim(),
+    password: isSqlite ? "" : secretPayload(password, clearPassword),
+    database_name: isSqlite ? null : database.trim() || null,
     read_only: readOnly,
-    tls_mode: tlsMode,
-    accept_invalid_certs: acceptInvalidCerts,
-    ca_cert_path: caCertPath.trim() || null,
+    tls_mode: isSqlite ? "disabled" : tlsMode,
+    accept_invalid_certs: isSqlite ? false : acceptInvalidCerts,
+    ca_cert_path: isSqlite ? null : caCertPath.trim() || null,
     connect_timeout_secs: parseTimeout(),
-    ssh: {
-      enabled: sshEnabled,
-      host: sshHost.trim(),
-      port: parsePort(sshPort, 22),
-      username: sshUsername.trim(),
-      auth_type: sshAuthType,
-      private_key_path: sshKeyPath.trim() || null,
-    },
-    ssh_secret: secretPayload(sshSecret, clearSshSecret),
-    proxy: {
-      enabled: proxyEnabled,
-      proxy_type: proxyType,
-      host: proxyHost.trim(),
-      port: parsePort(proxyPort, proxyType === "socks5" ? 1080 : 7890),
-      username: proxyUsername.trim() || null,
-      accept_invalid_certs: proxyAcceptInvalid,
-    },
-    proxy_password: secretPayload(proxyPassword, clearProxyPassword),
+    ssh: isSqlite
+      ? {
+          enabled: false,
+          host: "",
+          port: 22,
+          username: "",
+          auth_type: "password" as SshAuthType,
+          private_key_path: null,
+        }
+      : {
+          enabled: sshEnabled,
+          host: sshHost.trim(),
+          port: parsePort(sshPort, 22),
+          username: sshUsername.trim(),
+          auth_type: sshAuthType,
+          private_key_path: sshKeyPath.trim() || null,
+        },
+    ssh_secret: isSqlite ? "" : secretPayload(sshSecret, clearSshSecret),
+    proxy: isSqlite
+      ? {
+          enabled: false,
+          proxy_type: "http" as ProxyType,
+          host: "",
+          port: 7890,
+          username: null,
+          accept_invalid_certs: false,
+        }
+      : {
+          enabled: proxyEnabled,
+          proxy_type: proxyType,
+          host: proxyHost.trim(),
+          port: parsePort(proxyPort, proxyType === "socks5" ? 1080 : 7890),
+          username: proxyUsername.trim() || null,
+          accept_invalid_certs: proxyAcceptInvalid,
+        },
+    proxy_password: isSqlite ? "" : secretPayload(proxyPassword, clearProxyPassword),
   });
 
   const handleTest = async () => {
@@ -303,32 +365,34 @@ export function ConnectionModal() {
         </div>
 
         {/* Section Tabs */}
-        <div
-          className="flex shrink-0 items-center gap-1 border-b px-4 py-1.5 text-xs"
-          style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-elevated)" }}
-        >
-          {(
-            [
-              ["general", t("connModal.tabGeneral")],
-              ["tls", t("connModal.tabTls")],
-              ["ssh", `${t("connModal.tabSsh")}${sshEnabled ? " ●" : ""}`],
-              ["proxy", `${t("connModal.tabProxy")}${proxyEnabled ? " ●" : ""}`],
-            ] as [ModalTab, string][]
-          ).map(([key, label]) => (
-            <button
-              key={key}
-              type="button"
-              onClick={() => setActiveTab(key)}
-              className="cursor-pointer rounded px-3 py-1 font-medium"
-              style={{
-                backgroundColor: activeTab === key ? "var(--bg-surface)" : "transparent",
-                color: activeTab === key ? "var(--text-primary)" : "var(--text-secondary)",
-              }}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
+        {!isSqlite && (
+          <div
+            className="flex shrink-0 items-center gap-1 border-b px-4 py-1.5 text-xs"
+            style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-elevated)" }}
+          >
+            {(
+              [
+                ["general", t("connModal.tabGeneral")],
+                ["tls", t("connModal.tabTls")],
+                ["ssh", `${t("connModal.tabSsh")}${sshEnabled ? " ●" : ""}`],
+                ["proxy", `${t("connModal.tabProxy")}${proxyEnabled ? " ●" : ""}`],
+              ] as [ModalTab, string][]
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setActiveTab(key)}
+                className="cursor-pointer rounded px-3 py-1 font-medium"
+                style={{
+                  backgroundColor: activeTab === key ? "var(--bg-surface)" : "transparent",
+                  color: activeTab === key ? "var(--text-primary)" : "var(--text-secondary)",
+                }}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* Body */}
         <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4 text-[13px] select-text">
@@ -356,134 +420,190 @@ export function ConnectionModal() {
                   </span>
                   <select
                     value={dbType}
-                    onChange={(e) => setDbType(e.target.value === "mariadb" ? "mariadb" : "mysql")}
+                    onChange={(e) => handleDbTypeChange(e.target.value as DbType)}
                     className="w-full rounded border px-2.5 py-1.5 outline-none focus:border-sky-400"
                     style={inputStyle}
                   >
                     <option value="mysql">MySQL</option>
                     <option value="mariadb">MariaDB</option>
+                    <option value="postgres">PostgreSQL</option>
+                    <option value="sqlite">SQLite</option>
                   </select>
                 </label>
               </div>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
-                <label className="sm:col-span-3">
-                  <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
-                    {t("connModal.host")}
+              {isSqlite ? (
+                <div className="space-y-2">
+                  <span className="block text-xs" style={{ color: "var(--text-secondary)" }}>
+                    {t("connModal.sqliteFile")}
                   </span>
-                  <input
-                    type="text"
-                    required
-                    value={host}
-                    onChange={(e) => setHost(e.target.value)}
-                    className="w-full rounded border px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-400"
-                    style={inputStyle}
-                  />
-                </label>
-
-                <label>
-                  <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
-                    {t("connModal.port")}
-                  </span>
-                  <input
-                    type="number"
-                    min={1}
-                    max={65535}
-                    required
-                    value={port}
-                    onChange={(e) => setPort(e.target.value)}
-                    className="w-full rounded border px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-400"
-                    style={inputStyle}
-                  />
-                </label>
-              </div>
-
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <label>
-                  <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
-                    {t("connModal.username")}
-                  </span>
-                  <input
-                    type="text"
-                    required
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    className="w-full rounded border px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-400"
-                    style={inputStyle}
-                  />
-                </label>
-
-                <div>
-                  <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
-                    {t("connModal.password")}
-                  </span>
-                  <div className="relative">
+                  <div className="flex items-center gap-2">
                     <input
-                      type={showPassword ? "text" : "password"}
-                      value={password}
-                      disabled={clearPassword}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder={editing?.has_password ? t("connModal.passwordKeepHint") : ""}
-                      className="w-full rounded border py-1.5 pr-9 pl-3 font-mono text-xs outline-none focus:border-sky-400 disabled:opacity-50"
+                      type="text"
+                      required
+                      value={host}
+                      onChange={(e) => setHost(e.target.value)}
+                      placeholder={t("connModal.sqliteFilePlaceholder")}
+                      className="min-w-0 flex-1 rounded border px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-400"
                       style={inputStyle}
                     />
+                  </div>
+                  <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => setShowPassword((v) => !v)}
-                      className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer opacity-70 hover:opacity-100"
-                      style={{ color: "var(--text-secondary)" }}
+                      onClick={() => {
+                        void pickFile(setHost, [
+                          { name: "SQLite Database", extensions: ["db", "sqlite", "sqlite3"] },
+                        ]);
+                      }}
+                      className="flex cursor-pointer items-center gap-1.5 rounded border px-2.5 py-1 text-xs hover:bg-sky-500/10"
+                      style={{ borderColor: "var(--border-strong)", color: "var(--text-primary)" }}
                     >
-                      {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      {t("connModal.sqliteOpen")}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        void pickSaveSqlite();
+                      }}
+                      className="flex cursor-pointer items-center gap-1.5 rounded border px-2.5 py-1 text-xs hover:bg-sky-500/10"
+                      style={{ borderColor: "var(--border-strong)", color: "var(--text-primary)" }}
+                    >
+                      <FolderOpen className="h-3.5 w-3.5" />
+                      {t("connModal.sqliteCreate")}
                     </button>
                   </div>
-                  {editing?.has_password && (
-                    <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-xs">
-                      <input
-                        type="checkbox"
-                        checked={clearPassword}
-                        onChange={(e) => {
-                          setClearPassword(e.target.checked);
-                          if (e.target.checked) setPassword("");
-                        }}
-                      />
-                      <span style={{ color: "var(--text-muted)" }}>
-                        {t("connModal.clearPassword")}
-                      </span>
-                    </label>
-                  )}
+                  <p className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    {t("connModal.sqliteHint")}
+                  </p>
                 </div>
-              </div>
+              ) : (
+                <>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
+                    <label className="sm:col-span-3">
+                      <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
+                        {t("connModal.host")}
+                      </span>
+                      <input
+                        type="text"
+                        required
+                        value={host}
+                        onChange={(e) => setHost(e.target.value)}
+                        className="w-full rounded border px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-400"
+                        style={inputStyle}
+                      />
+                    </label>
 
-              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
-                <label>
-                  <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
-                    {t("connModal.database")}
-                  </span>
-                  <input
-                    type="text"
-                    value={database}
-                    onChange={(e) => setDatabase(e.target.value)}
-                    placeholder={t("connModal.databasePlaceholder")}
-                    className="w-full rounded border px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-400"
-                    style={inputStyle}
-                  />
-                </label>
+                    <label>
+                      <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
+                        {t("connModal.port")}
+                      </span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={65535}
+                        required
+                        value={port}
+                        onChange={(e) => setPort(e.target.value)}
+                        className="w-full rounded border px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-400"
+                        style={inputStyle}
+                      />
+                    </label>
+                  </div>
 
-                <label>
-                  <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
-                    {t("connModal.timeout")}
-                  </span>
-                  <input
-                    type="number"
-                    min={2}
-                    max={120}
-                    value={timeoutSecs}
-                    onChange={(e) => setTimeoutSecs(e.target.value)}
-                    className="w-full rounded border px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-400"
-                    style={inputStyle}
-                  />
-                </label>
-              </div>
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label>
+                      <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
+                        {t("connModal.username")}
+                      </span>
+                      <input
+                        type="text"
+                        required
+                        value={username}
+                        onChange={(e) => setUsername(e.target.value)}
+                        className="w-full rounded border px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-400"
+                        style={inputStyle}
+                      />
+                    </label>
+
+                    <div>
+                      <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
+                        {t("connModal.password")}
+                      </span>
+                      <div className="relative">
+                        <input
+                          type={showPassword ? "text" : "password"}
+                          value={password}
+                          disabled={clearPassword}
+                          onChange={(e) => setPassword(e.target.value)}
+                          placeholder={editing?.has_password ? t("connModal.passwordKeepHint") : ""}
+                          className="w-full rounded border py-1.5 pr-9 pl-3 font-mono text-xs outline-none focus:border-sky-400 disabled:opacity-50"
+                          style={inputStyle}
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowPassword((v) => !v)}
+                          className="absolute top-1/2 right-2 -translate-y-1/2 cursor-pointer opacity-70 hover:opacity-100"
+                          style={{ color: "var(--text-secondary)" }}
+                        >
+                          {showPassword ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+                        </button>
+                      </div>
+                      {editing?.has_password && (
+                        <label className="mt-1.5 flex cursor-pointer items-center gap-1.5 text-xs">
+                          <input
+                            type="checkbox"
+                            checked={clearPassword}
+                            onChange={(e) => {
+                              setClearPassword(e.target.checked);
+                              if (e.target.checked) setPassword("");
+                            }}
+                          />
+                          <span style={{ color: "var(--text-muted)" }}>
+                            {t("connModal.clearPassword")}
+                          </span>
+                        </label>
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+                    <label>
+                      <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
+                        {t("connModal.database")}
+                      </span>
+                      <input
+                        type="text"
+                        value={database}
+                        onChange={(e) => setDatabase(e.target.value)}
+                        placeholder={
+                          dbType === "postgres"
+                            ? t("connModal.defaultDbPgPlaceholder")
+                            : t("connModal.databasePlaceholder")
+                        }
+                        className="w-full rounded border px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-400"
+                        style={inputStyle}
+                      />
+                    </label>
+
+                    <label>
+                      <span className="mb-1 block text-xs" style={{ color: "var(--text-secondary)" }}>
+                        {t("connModal.timeout")}
+                      </span>
+                      <input
+                        type="number"
+                        min={2}
+                        max={120}
+                        value={timeoutSecs}
+                        onChange={(e) => setTimeoutSecs(e.target.value)}
+                        className="w-full rounded border px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-400"
+                        style={inputStyle}
+                      />
+                    </label>
+                  </div>
+                </>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-4 pt-1">
                 <div>

@@ -29,7 +29,7 @@ fn validate_simple_ident(val: &str, label: &str) -> Result<(), AppError> {
     Ok(())
 }
 
-fn validate_column_type(ty: &str) -> Result<(), AppError> {
+pub(crate) fn validate_column_type(ty: &str) -> Result<(), AppError> {
     let trimmed = ty.trim();
     if trimmed.is_empty() {
         return Err(AppError::InvalidInput(

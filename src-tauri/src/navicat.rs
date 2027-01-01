@@ -147,9 +147,9 @@ fn map_conn_type(raw: &str) -> (Option<String>, bool, u16) {
     match raw.trim().to_ascii_uppercase().as_str() {
         "MYSQL" => (Some("mysql".into()), true, 3306),
         "MARIADB" => (Some("mariadb".into()), true, 3306),
-        "PGSQL" | "POSTGRESQL" => (None, false, 5432),
+        "PGSQL" | "POSTGRESQL" => (Some("postgres".into()), true, 5432),
         "ORA" | "ORACLE" => (None, false, 1521),
-        "SQLITE" => (None, false, 0),
+        "SQLITE" => (Some("sqlite".into()), true, 0),
         "MSSQL" | "SQLSERVER" => (None, false, 1433),
         "MONGODB" => (None, false, 27017),
         "REDIS" => (None, false, 6379),
@@ -189,6 +189,7 @@ pub fn parse_ncx_str(xml: &str) -> Result<Vec<ParsedNcxConnection>, AppError> {
         let mut name = String::new();
         let mut orig_type = String::from("MYSQL");
         let mut host = String::new();
+        let mut db_file_name = String::new();
         let mut port: Option<u16> = None;
         let mut username = String::new();
         let mut raw_pw = String::new();
@@ -213,6 +214,7 @@ pub fn parse_ncx_str(xml: &str) -> Result<Vec<ParsedNcxConnection>, AppError> {
                 "ConnectionName" | "Name" => name = v.to_string(),
                 "ConnType" => orig_type = v.to_string(),
                 "Host" => host = v.to_string(),
+                "DatabaseFileName" => db_file_name = v.to_string(),
                 "Port" => port = v.parse::<u16>().ok(),
                 "UserName" | "Username" => username = v.to_string(),
                 "Password" => raw_pw = v.to_string(),
@@ -254,6 +256,14 @@ pub fn parse_ncx_str(xml: &str) -> Result<Vec<ParsedNcxConnection>, AppError> {
         }
 
         let (db_type, supported, default_port) = map_conn_type(&orig_type);
+        let is_sqlite = db_type.as_deref() == Some("sqlite");
+        if is_sqlite {
+            if !db_file_name.is_empty() {
+                host = db_file_name;
+            }
+            port = Some(0);
+            username.clear();
+        }
         let has_password = !raw_pw.is_empty();
         let (password, password_decrypted) = if has_password {
             match try_decrypt_navicat(&raw_pw, prefer_v12) {
@@ -404,7 +414,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_ncx_xml_with_mysql_mariadb_ssh_and_unsupported_pg() {
+    fn parses_ncx_xml_with_mysql_mariadb_pg_sqlite_ssh_and_unsupported() {
         let mysql_pw = encrypt_navicat_12("db-secret-1");
         let ssh_pw = encrypt_navicat_12("ssh-secret-2");
         let xml = format!(
@@ -413,11 +423,13 @@ mod tests {
   <Connection ConnectionName="Prod MySQL" ConnType="MYSQL" Host="10.0.0.5" Port="3306" UserName="app" Password="{mysql_pw}" SSL="true" SSL_CA="C:\ca.pem" SSH="true" SSH_Host="bastion.local" SSH_Port="2222" SSH_UserName="ops" SSH_Authtype="Password" SSH_Password="{ssh_pw}" />
   <Connection ConnectionName="Local Maria" ConnType="MARIADB" Host="127.0.0.1" Port="3307" UserName="root" Password="" />
   <Connection ConnectionName="Analytics PG" ConnType="PGSQL" Host="pg.internal" Port="5432" UserName="pg" Password="BADHEX" />
+  <Connection ConnectionName="App SQLite" ConnType="SQLITE" DatabaseFileName="C:\data\app.db" />
+  <Connection ConnectionName="Legacy Oracle" ConnType="ORACLE" Host="ora.internal" Port="1521" UserName="sys" />
 </Connections>"#
         );
 
         let parsed = parse_ncx_str(&xml).unwrap();
-        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed.len(), 5);
 
         assert_eq!(parsed[0].preview.name, "Prod MySQL");
         assert_eq!(parsed[0].preview.db_type.as_deref(), Some("mysql"));
@@ -433,9 +445,18 @@ mod tests {
         assert!(parsed[1].preview.supported);
         assert!(!parsed[1].preview.has_password);
 
-        assert!(!parsed[2].preview.supported);
-        assert!(parsed[2].preview.db_type.is_none());
+        assert!(parsed[2].preview.supported);
+        assert_eq!(parsed[2].preview.db_type.as_deref(), Some("postgres"));
+        assert_eq!(parsed[2].preview.port, 5432);
         assert!(!parsed[2].preview.password_decrypted);
         assert!(parsed[2].password.is_none());
+
+        assert!(parsed[3].preview.supported);
+        assert_eq!(parsed[3].preview.db_type.as_deref(), Some("sqlite"));
+        assert_eq!(parsed[3].preview.host, r"C:\data\app.db");
+        assert_eq!(parsed[3].preview.port, 0);
+
+        assert!(!parsed[4].preview.supported);
+        assert!(parsed[4].preview.db_type.is_none());
     }
 }

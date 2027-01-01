@@ -35,6 +35,7 @@ function guessFormat(path: string): ImportFormat {
 export function ImportModal() {
   const { t } = useI18n();
   const target = useWorkbenchStore((s) => s.importModal);
+  const connections = useWorkbenchStore((s) => s.connections);
   const close = useWorkbenchStore((s) => s.closeImportModal);
   const addLogKey = useWorkbenchStore((s) => s.addLogKey);
   const loadDatabaseObjects = useWorkbenchStore((s) => s.loadDatabaseObjects);
@@ -79,7 +80,12 @@ export function ImportModal() {
     setErrors([]);
 
     if (target.kind === "table") {
-      void listTableColumns(target.connectionId, target.database, target.table)
+      void listTableColumns(
+        target.connectionId,
+        target.database,
+        target.table,
+        target.schema ?? null,
+      )
         .then(setTargetColumns)
         .catch(() => setTargetColumns([]));
     } else {
@@ -165,6 +171,11 @@ export function ImportModal() {
 
   if (!target) return null;
 
+  const targetConn = target
+    ? connections.find((c) => c.id === target.connectionId)
+    : undefined;
+  const isPostgres = targetConn?.db_type === "postgres";
+
   const isSql = target.kind === "sql_file";
   const title = isSql
     ? t("import.titleSql", { database: target.database ?? "" })
@@ -210,6 +221,7 @@ export function ImportModal() {
         const res = await importSqlFile({
           connectionId: target.connectionId,
           database: target.database ?? null,
+          schema: target.schema ?? null,
           filePath: filePath.trim(),
           continueOnError,
           taskId,
@@ -226,7 +238,7 @@ export function ImportModal() {
               }),
         });
         if (target.database) {
-          void loadDatabaseObjects(target.connectionId, target.database);
+          void loadDatabaseObjects(target.connectionId, target.database, target.schema);
         }
       } else {
         const column_mappings = (preview?.columns ?? [])
@@ -246,6 +258,7 @@ export function ImportModal() {
         const res = await importTableData({
           connectionId: target.connectionId,
           database: target.database,
+          schema: target.schema ?? null,
           table: target.table,
           taskId,
           input: {
@@ -282,6 +295,7 @@ export function ImportModal() {
             tab.type === "table" &&
             tab.connectionId === target.connectionId &&
             tab.database === target.database &&
+            (tab.schema ?? "") === (target.schema ?? "") &&
             tab.table === target.table,
         );
         if (openTab) {
@@ -567,7 +581,7 @@ export function ImportModal() {
                   >
                     <option value="insert">{t("import.modeInsert")}</option>
                     <option value="insert_ignore">{t("import.modeIgnore")}</option>
-                    <option value="replace">{t("import.modeReplace")}</option>
+                    {!isPostgres && <option value="replace">{t("import.modeReplace")}</option>}
                   </select>
                 </label>
                 <label>

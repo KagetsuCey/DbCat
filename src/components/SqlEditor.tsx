@@ -1,7 +1,7 @@
 import { useEffect, useRef } from "react";
 import { autocompletion, closeBrackets } from "@codemirror/autocomplete";
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
-import { MariaSQL, MySQL, sql } from "@codemirror/lang-sql";
+import { MariaSQL, MySQL, PostgreSQL, SQLite, sql } from "@codemirror/lang-sql";
 import { bracketMatching, defaultHighlightStyle, syntaxHighlighting } from "@codemirror/language";
 import { Compartment, EditorState } from "@codemirror/state";
 import { oneDark } from "@codemirror/theme-one-dark";
@@ -20,7 +20,7 @@ interface SqlEditorProps {
   onRun: (selectedText?: string) => void;
   onFormat?: () => void;
   theme: ThemeMode;
-  dialect: "mysql" | "mariadb";
+  dialect: "mysql" | "mariadb" | "postgres" | "sqlite";
   schema?: Record<string, string[]>;
   defaultSchema?: string;
   onSelectionChange?: (selection: string) => void;
@@ -100,12 +100,19 @@ export function SqlEditor({
       : [syntaxHighlighting(defaultHighlightStyle, { fallback: true }), lightEditorTheme, baseEditorTheme];
 
   const buildSqlExtension = (
-    d: "mysql" | "mariadb",
+    d: "mysql" | "mariadb" | "postgres" | "sqlite",
     s?: Record<string, string[]>,
     def?: string,
   ) =>
     sql({
-      dialect: d === "mariadb" ? MariaSQL : MySQL,
+      dialect:
+        d === "mariadb"
+          ? MariaSQL
+          : d === "postgres"
+            ? PostgreSQL
+            : d === "sqlite"
+              ? SQLite
+              : MySQL,
       schema: s,
       defaultSchema: def,
       upperCaseKeywords: true,

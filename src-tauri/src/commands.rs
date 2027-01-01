@@ -8,14 +8,19 @@ use zeroize::Zeroize;
 
 use crate::crypto::VaultStatus;
 use crate::driver::ddl;
-use crate::driver::manager::ActivePool;
+use crate::driver::manager::{ActiveConnection, CancelHandle, DriverBackend};
 use crate::driver::mutate;
 use crate::driver::mysql;
-use crate::driver::sql_split::{analyze_destructive_statements, split_sql_statements};
+use crate::driver::postgres;
+use crate::driver::sql_split::{
+    analyze_destructive_statements, split_sql_statements, split_sql_statements_with_options,
+};
+use crate::driver::sqlite;
 use crate::driver::transfer::{
     self, ExportOptions, ImportFormat, ImportPreview, ImportResult, ImportTableInput,
     SqlImportResult, TransferProgress, TransferResult,
 };
+use crate::driver::transfer_multi;
 use crate::driver::{
     ColumnInfo, ConnectionConfig, ConnectionOptions, DatabaseObjects, DbType, DestructiveWarning,
     ExplainPlanResponse, IndexInfo, MutationResult, PingResult, ProcessInfo, ProxyConfig,
@@ -110,6 +115,7 @@ fn default_timeout_secs() -> u64 {
 
 fn validate_connection_fields(
     name: Option<&str>,
+    db_type: DbType,
     host: &str,
     port: u16,
     username: &str,
@@ -120,6 +126,14 @@ fn validate_connection_fields(
                 "Connection name cannot be empty".into(),
             ));
         }
+    }
+    if db_type == DbType::Sqlite {
+        if host.trim().is_empty() || host.contains('\0') {
+            return Err(AppError::InvalidInput(
+                "SQLite database file path cannot be empty".into(),
+            ));
+        }
+        return Ok(());
     }
     if host.trim().is_empty() {
         return Err(AppError::InvalidInput("Host cannot be empty".into()));
@@ -183,7 +197,7 @@ fn resolve_connection_config(
         id: record.id,
         db_type,
         host: record.host,
-        port: u16::try_from(record.port).unwrap_or(3306),
+        port: u16::try_from(record.port).unwrap_or_else(|_| db_type.default_port()),
         username: record.username,
         password,
         ssh_secret,
@@ -194,21 +208,21 @@ fn resolve_connection_config(
     })
 }
 
-async fn ensure_active_pool(
+async fn ensure_active_connection(
     state: &State<'_, AppState>,
     connection_id: &str,
-) -> Result<ActivePool, AppError> {
+) -> Result<ActiveConnection, AppError> {
     ensure_unlocked(state)?;
-    if let Some(pool) = state.connections.get_pool(connection_id).await {
-        return Ok(pool);
+    if let Some(conn) = state.connections.get_connection(connection_id).await {
+        return Ok(conn);
     }
     let config = resolve_connection_config(state, connection_id)?;
     state.connections.connect(&config).await?;
     state
         .connections
-        .get_pool(connection_id)
+        .get_connection(connection_id)
         .await
-        .ok_or_else(|| AppError::Driver("Failed to acquire connection pool".into()))
+        .ok_or_else(|| AppError::Driver("Failed to acquire active connection".into()))
 }
 
 #[tauri::command]
@@ -230,6 +244,8 @@ pub fn get_runtime_info(state: State<'_, AppState>) -> RuntimeInfo {
         supported_drivers: vec![
             DbType::Mysql.display_name().to_string(),
             DbType::Mariadb.display_name().to_string(),
+            DbType::Postgres.display_name().to_string(),
+            DbType::Sqlite.display_name().to_string(),
         ],
     }
 }
@@ -330,28 +346,58 @@ pub async fn save_connection(
     input: SaveConnectionInput,
 ) -> Result<ConnectionSummary, AppError> {
     ensure_unlocked(&state)?;
-    validate_connection_fields(Some(&input.name), &input.host, input.port, &input.username)?;
     let db_type = DbType::from_str_name(&input.db_type)?;
+    validate_connection_fields(
+        Some(&input.name),
+        db_type,
+        &input.host,
+        input.port,
+        &input.username,
+    )?;
 
     let id = input
         .id
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    let db_pw_update = resolve_secret_input(&state, input.password)?;
-    let ssh_update = resolve_secret_input(&state, input.ssh_secret)?;
-    let proxy_update = resolve_secret_input(&state, input.proxy_password)?;
+    let is_sqlite = db_type == DbType::Sqlite;
+    let db_pw_update = if is_sqlite {
+        PasswordUpdate::Set(None)
+    } else {
+        resolve_secret_input(&state, input.password)?
+    };
+    let ssh_update = if is_sqlite {
+        PasswordUpdate::Set(None)
+    } else {
+        resolve_secret_input(&state, input.ssh_secret)?
+    };
+    let proxy_update = if is_sqlite {
+        PasswordUpdate::Set(None)
+    } else {
+        resolve_secret_input(&state, input.proxy_password)?
+    };
 
-    let options = ConnectionOptions {
-        tls_mode: input.tls_mode,
-        accept_invalid_certs: input.accept_invalid_certs,
-        ca_cert_path: input
-            .ca_cert_path
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
-        connect_timeout_secs: input.connect_timeout_secs.clamp(2, 120),
-        ssh: input.ssh,
-        proxy: input.proxy,
+    let options = if is_sqlite {
+        ConnectionOptions {
+            tls_mode: TlsMode::Disabled,
+            accept_invalid_certs: false,
+            ca_cert_path: None,
+            connect_timeout_secs: input.connect_timeout_secs.clamp(2, 120),
+            ssh: SshConfig::default(),
+            proxy: ProxyConfig::default(),
+        }
+    } else {
+        ConnectionOptions {
+            tls_mode: input.tls_mode,
+            accept_invalid_certs: input.accept_invalid_certs,
+            ca_cert_path: input
+                .ca_cert_path
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            connect_timeout_secs: input.connect_timeout_secs.clamp(2, 120),
+            ssh: input.ssh,
+            proxy: input.proxy,
+        }
     };
     let options_json = serde_json::to_string(&options)
         .map_err(|e| AppError::InvalidInput(format!("Invalid options: {e}")))?;
@@ -363,12 +409,20 @@ pub async fn save_connection(
             name: input.name.trim().to_string(),
             db_type: db_type.as_str().to_string(),
             host: input.host.trim().to_string(),
-            port: input.port as i64,
-            username: input.username.trim().to_string(),
-            database_name: input
-                .database_name
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty()),
+            port: if is_sqlite { 0 } else { input.port as i64 },
+            username: if is_sqlite {
+                String::new()
+            } else {
+                input.username.trim().to_string()
+            },
+            database_name: if is_sqlite {
+                None
+            } else {
+                input
+                    .database_name
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+            },
             color_tag: input.color_tag.filter(|s| !s.trim().is_empty()),
             read_only: input.read_only,
             options_json,
@@ -395,8 +449,8 @@ pub async fn test_connection(
     input: TestConnectionInput,
 ) -> Result<PingResult, AppError> {
     ensure_unlocked(&state)?;
-    validate_connection_fields(None, &input.host, input.port, &input.username)?;
     let db_type = DbType::from_str_name(&input.db_type)?;
+    validate_connection_fields(None, db_type, &input.host, input.port, &input.username)?;
 
     let saved = if let Some(id) = input.id.as_deref().filter(|s| !s.trim().is_empty()) {
         state.storage.get_connection(id)?
@@ -454,7 +508,11 @@ pub async fn test_connection(
         },
     };
 
-    mysql::ping_config(&config).await
+    match config.db_type {
+        DbType::Mysql | DbType::Mariadb => mysql::ping_config(&config).await,
+        DbType::Postgres => postgres::ping_config(&config).await,
+        DbType::Sqlite => sqlite::ping_config(&config).await,
+    }
 }
 
 #[tauri::command]
@@ -482,8 +540,25 @@ pub async fn list_databases(
     state: State<'_, AppState>,
     connection_id: String,
 ) -> Result<Vec<String>, AppError> {
-    let active = ensure_active_pool(&state, &connection_id).await?;
-    mysql::list_databases(&active.pool).await
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    match &active.backend {
+        DriverBackend::Mysql(pool) => mysql::list_databases(pool).await,
+        DriverBackend::Postgres(handle) => postgres::list_databases(handle).await,
+        DriverBackend::Sqlite(handle) => sqlite::list_databases(handle).await,
+    }
+}
+
+#[tauri::command]
+pub async fn list_schemas(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+) -> Result<Vec<String>, AppError> {
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    match &active.backend {
+        DriverBackend::Postgres(handle) => postgres::list_schemas(handle, &database).await,
+        DriverBackend::Mysql(_) | DriverBackend::Sqlite(_) => Ok(Vec::new()),
+    }
 }
 
 #[tauri::command]
@@ -491,9 +566,16 @@ pub async fn list_database_objects(
     state: State<'_, AppState>,
     connection_id: String,
     database: String,
+    schema: Option<String>,
 ) -> Result<DatabaseObjects, AppError> {
-    let active = ensure_active_pool(&state, &connection_id).await?;
-    mysql::list_database_objects(&active.pool, &database).await
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    match &active.backend {
+        DriverBackend::Mysql(pool) => mysql::list_database_objects(pool, &database).await,
+        DriverBackend::Postgres(handle) => {
+            postgres::list_database_objects(handle, &database, schema.as_deref()).await
+        }
+        DriverBackend::Sqlite(handle) => sqlite::list_database_objects(handle, &database).await,
+    }
 }
 
 #[tauri::command]
@@ -502,9 +584,18 @@ pub async fn list_table_columns(
     connection_id: String,
     database: String,
     table: String,
+    schema: Option<String>,
 ) -> Result<Vec<ColumnInfo>, AppError> {
-    let active = ensure_active_pool(&state, &connection_id).await?;
-    mysql::list_table_columns(&active.pool, &database, &table).await
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    match &active.backend {
+        DriverBackend::Mysql(pool) => mysql::list_table_columns(pool, &database, &table).await,
+        DriverBackend::Postgres(handle) => {
+            postgres::list_table_columns(handle, &database, schema.as_deref(), &table).await
+        }
+        DriverBackend::Sqlite(handle) => {
+            sqlite::list_table_columns(handle, &database, &table).await
+        }
+    }
 }
 
 #[tauri::command]
@@ -513,9 +604,18 @@ pub async fn list_table_indexes(
     connection_id: String,
     database: String,
     table: String,
+    schema: Option<String>,
 ) -> Result<Vec<IndexInfo>, AppError> {
-    let active = ensure_active_pool(&state, &connection_id).await?;
-    mysql::list_table_indexes(&active.pool, &database, &table).await
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    match &active.backend {
+        DriverBackend::Mysql(pool) => mysql::list_table_indexes(pool, &database, &table).await,
+        DriverBackend::Postgres(handle) => {
+            postgres::list_table_indexes(handle, &database, schema.as_deref(), &table).await
+        }
+        DriverBackend::Sqlite(handle) => {
+            sqlite::list_table_indexes(handle, &database, &table).await
+        }
+    }
 }
 
 #[tauri::command]
@@ -524,9 +624,16 @@ pub async fn get_table_ddl(
     connection_id: String,
     database: String,
     table: String,
+    schema: Option<String>,
 ) -> Result<String, AppError> {
-    let active = ensure_active_pool(&state, &connection_id).await?;
-    mysql::get_table_ddl(&active.pool, &database, &table).await
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    match &active.backend {
+        DriverBackend::Mysql(pool) => mysql::get_table_ddl(pool, &database, &table).await,
+        DriverBackend::Postgres(handle) => {
+            postgres::get_table_ddl(handle, &database, schema.as_deref(), &table).await
+        }
+        DriverBackend::Sqlite(handle) => sqlite::get_table_ddl(handle, &database, &table).await,
+    }
 }
 
 #[tauri::command]
@@ -540,18 +647,48 @@ pub async fn browse_table(
     page_size: u32,
     filters: Option<Vec<TableFilter>>,
     sort: Option<TableSort>,
+    schema: Option<String>,
 ) -> Result<TablePageResponse, AppError> {
-    let active = ensure_active_pool(&state, &connection_id).await?;
-    mysql::browse_table(
-        &active.pool,
-        &database,
-        &table,
-        page,
-        page_size,
-        filters.as_deref().unwrap_or(&[]),
-        sort.as_ref(),
-    )
-    .await
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    match &active.backend {
+        DriverBackend::Mysql(pool) => {
+            mysql::browse_table(
+                pool,
+                &database,
+                &table,
+                page,
+                page_size,
+                filters.as_deref().unwrap_or(&[]),
+                sort.as_ref(),
+            )
+            .await
+        }
+        DriverBackend::Postgres(handle) => {
+            postgres::browse_table(
+                handle,
+                &database,
+                schema.as_deref(),
+                &table,
+                page,
+                page_size,
+                filters.as_deref().unwrap_or(&[]),
+                sort.as_ref(),
+            )
+            .await
+        }
+        DriverBackend::Sqlite(handle) => {
+            sqlite::browse_table(
+                handle,
+                &database,
+                &table,
+                page,
+                page_size,
+                filters.as_deref().unwrap_or(&[]),
+                sort.as_ref(),
+            )
+            .await
+        }
+    }
 }
 
 #[tauri::command]
@@ -559,8 +696,20 @@ pub fn preview_table_mutations(
     database: String,
     table: String,
     mutations: Vec<TableMutation>,
+    schema: Option<String>,
+    db_type: Option<String>,
 ) -> Result<Vec<String>, AppError> {
-    mutate::preview_mutations_sql(&database, &table, &mutations)
+    let dt = db_type
+        .as_deref()
+        .and_then(|s| DbType::from_str_name(s).ok())
+        .unwrap_or(DbType::Mysql);
+    match dt {
+        DbType::Mysql | DbType::Mariadb => {
+            mutate::preview_mutations_sql(&database, &table, &mutations)
+        }
+        DbType::Postgres => postgres::preview_mutations_sql(schema.as_deref(), &table, &mutations),
+        DbType::Sqlite => sqlite::preview_mutations_sql(&database, &table, &mutations),
+    }
 }
 
 #[tauri::command]
@@ -570,9 +719,28 @@ pub async fn apply_table_mutations(
     database: String,
     table: String,
     mutations: Vec<TableMutation>,
+    schema: Option<String>,
 ) -> Result<MutationResult, AppError> {
-    let active = ensure_active_pool(&state, &connection_id).await?;
-    mutate::apply_mutations(&active.pool, active.read_only, &database, &table, &mutations).await
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    match &active.backend {
+        DriverBackend::Mysql(pool) => {
+            mutate::apply_mutations(pool, active.read_only, &database, &table, &mutations).await
+        }
+        DriverBackend::Postgres(handle) => {
+            postgres::apply_mutations(
+                handle,
+                active.read_only,
+                &database,
+                schema.as_deref(),
+                &table,
+                &mutations,
+            )
+            .await
+        }
+        DriverBackend::Sqlite(handle) => {
+            sqlite::apply_mutations(handle, active.read_only, &database, &table, &mutations).await
+        }
+    }
 }
 
 #[tauri::command]
@@ -581,9 +749,16 @@ pub async fn get_table_design(
     connection_id: String,
     database: String,
     table: String,
+    schema: Option<String>,
 ) -> Result<TableDesignDraft, AppError> {
-    let active = ensure_active_pool(&state, &connection_id).await?;
-    mysql::get_table_design(&active.pool, &database, &table).await
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    match &active.backend {
+        DriverBackend::Mysql(pool) => mysql::get_table_design(pool, &database, &table).await,
+        DriverBackend::Postgres(handle) => {
+            postgres::get_table_design(handle, &database, schema.as_deref(), &table).await
+        }
+        DriverBackend::Sqlite(handle) => sqlite::get_table_design(handle, &database, &table).await,
+    }
 }
 
 #[tauri::command]
@@ -591,10 +766,26 @@ pub fn preview_table_design_ddl(
     database: String,
     original: Option<TableDesignDraft>,
     draft: TableDesignDraft,
+    schema: Option<String>,
+    db_type: Option<String>,
 ) -> Result<Vec<String>, AppError> {
-    match original.as_ref() {
-        Some(orig) => ddl::generate_alter_table_sql(&database, orig, &draft),
-        None => Ok(vec![ddl::generate_create_table_sql(&database, &draft)?]),
+    let dt = db_type
+        .as_deref()
+        .and_then(|s| DbType::from_str_name(s).ok())
+        .unwrap_or(DbType::Mysql);
+    match dt {
+        DbType::Mysql | DbType::Mariadb => match original.as_ref() {
+            Some(orig) => ddl::generate_alter_table_sql(&database, orig, &draft),
+            None => Ok(vec![ddl::generate_create_table_sql(&database, &draft)?]),
+        },
+        DbType::Postgres => match original.as_ref() {
+            Some(orig) => postgres::generate_alter_table_sql(schema.as_deref(), orig, &draft),
+            None => postgres::generate_create_table_sql(schema.as_deref(), &draft),
+        },
+        DbType::Sqlite => match original.as_ref() {
+            Some(orig) => sqlite::generate_alter_table_sql(&database, orig, &draft),
+            None => sqlite::generate_create_table_sql(&database, &draft),
+        },
     }
 }
 
@@ -605,16 +796,30 @@ pub async fn apply_table_design(
     database: String,
     original: Option<TableDesignDraft>,
     draft: TableDesignDraft,
+    schema: Option<String>,
 ) -> Result<Vec<String>, AppError> {
-    let active = ensure_active_pool(&state, &connection_id).await?;
-    mysql::apply_table_design(
-        &active.pool,
-        active.read_only,
-        &database,
-        original.as_ref(),
-        &draft,
-    )
-    .await
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    match &active.backend {
+        DriverBackend::Mysql(pool) => {
+            mysql::apply_table_design(pool, active.read_only, &database, original.as_ref(), &draft)
+                .await
+        }
+        DriverBackend::Postgres(handle) => {
+            postgres::apply_table_design(
+                handle,
+                active.read_only,
+                &database,
+                schema.as_deref(),
+                original.as_ref(),
+                &draft,
+            )
+            .await
+        }
+        DriverBackend::Sqlite(handle) => {
+            sqlite::apply_table_design(handle, active.read_only, &database, original.as_ref(), &draft)
+                .await
+        }
+    }
 }
 
 #[tauri::command]
@@ -624,9 +829,28 @@ pub async fn table_maintenance(
     database: String,
     table: String,
     action: TableMaintenanceAction,
+    schema: Option<String>,
 ) -> Result<String, AppError> {
-    let active = ensure_active_pool(&state, &connection_id).await?;
-    mysql::table_maintenance(&active.pool, active.read_only, &database, &table, &action).await
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    match &active.backend {
+        DriverBackend::Mysql(pool) => {
+            mysql::table_maintenance(pool, active.read_only, &database, &table, &action).await
+        }
+        DriverBackend::Postgres(handle) => {
+            postgres::table_maintenance(
+                handle,
+                active.read_only,
+                &database,
+                schema.as_deref(),
+                &table,
+                &action,
+            )
+            .await
+        }
+        DriverBackend::Sqlite(handle) => {
+            sqlite::table_maintenance(handle, active.read_only, &database, &table, &action).await
+        }
+    }
 }
 
 #[tauri::command]
@@ -636,6 +860,7 @@ pub fn analyze_sql_risks(sql: String) -> Vec<DestructiveWarning> {
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_sql(
     state: State<'_, AppState>,
     connection_id: String,
@@ -644,6 +869,7 @@ pub async fn execute_sql(
     query_id: String,
     max_rows: Option<usize>,
     confirm_destructive: Option<bool>,
+    schema: Option<String>,
 ) -> Result<QueryExecutionResponse, AppError> {
     if sql.len() > MAX_SQL_LENGTH {
         return Err(AppError::InvalidInput(
@@ -651,7 +877,9 @@ pub async fn execute_sql(
         ));
     }
 
-    let statements = split_sql_statements(&sql);
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    let hash_comments = matches!(active.db_type, DbType::Mysql | DbType::Mariadb);
+    let statements = split_sql_statements_with_options(&sql, hash_comments);
     if statements.is_empty() {
         return Err(AppError::InvalidInput("SQL statement is empty".into()));
     }
@@ -663,37 +891,86 @@ pub async fn execute_sql(
         ));
     }
 
-    let active = ensure_active_pool(&state, &connection_id).await?;
     let started = Instant::now();
     let manager = state.connections.clone();
-    let qid_for_reg = query_id.clone();
-    let cid_for_reg = connection_id.clone();
 
-    let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
-    let reg_handle = tokio::spawn({
-        let manager = manager.clone();
-        async move {
-            if let Ok(thread_id) = rx.await {
-                manager
-                    .register_running_query(qid_for_reg, cid_for_reg, thread_id)
-                    .await;
-            }
+    let exec_result = match &active.backend {
+        DriverBackend::Mysql(pool) => {
+            let (tx, rx) = tokio::sync::oneshot::channel::<u32>();
+            let qid = query_id.clone();
+            let cid = connection_id.clone();
+            let reg_handle = tokio::spawn({
+                let manager = manager.clone();
+                async move {
+                    if let Ok(thread_id) = rx.await {
+                        manager
+                            .register_running_query(
+                                qid,
+                                CancelHandle::Mysql {
+                                    connection_id: cid,
+                                    thread_id,
+                                },
+                            )
+                            .await;
+                    }
+                }
+            });
+            let res = mysql::execute_statements(
+                pool,
+                active.read_only,
+                database.as_deref(),
+                &statements,
+                max_rows,
+                move |thread_id| {
+                    let _ = tx.send(thread_id);
+                },
+            )
+            .await;
+            let _ = reg_handle.await;
+            res
         }
-    });
+        DriverBackend::Postgres(handle) => {
+            let (tx, rx) = tokio::sync::oneshot::channel::<tokio_postgres::CancelToken>();
+            let qid = query_id.clone();
+            let cfg = handle.config.clone();
+            let lport = handle.local_port;
+            let reg_handle = tokio::spawn({
+                let manager = manager.clone();
+                async move {
+                    if let Ok(cancel_token) = rx.await {
+                        manager
+                            .register_running_query(
+                                qid,
+                                CancelHandle::Postgres {
+                                    cancel_token,
+                                    config: cfg,
+                                    local_port: lport,
+                                },
+                            )
+                            .await;
+                    }
+                }
+            });
+            let res = postgres::execute_statements(
+                handle,
+                active.read_only,
+                database.as_deref(),
+                schema.as_deref(),
+                &statements,
+                max_rows,
+                move |token| {
+                    let _ = tx.send(token);
+                },
+            )
+            .await;
+            let _ = reg_handle.await;
+            res
+        }
+        DriverBackend::Sqlite(handle) => {
+            sqlite::execute_statements(handle, active.read_only, &statements, max_rows).await
+        }
+    };
 
-    let exec_result = mysql::execute_statements(
-        &active.pool,
-        active.read_only,
-        database.as_deref(),
-        &statements,
-        max_rows,
-        move |thread_id| {
-            let _ = tx.send(thread_id);
-        },
-    )
-    .await;
-
-    let _ = reg_handle.await;
     state.connections.unregister_running_query(&query_id).await;
 
     let total_duration_ms = started.elapsed().as_millis() as u64;
@@ -782,25 +1059,61 @@ pub async fn export_table(
     options: ExportOptions,
     output_path: String,
     task_id: String,
+    schema: Option<String>,
 ) -> Result<TransferResult, AppError> {
-    let active = ensure_active_pool(&state, &connection_id).await?;
+    let active = ensure_active_connection(&state, &connection_id).await?;
     let flag = state.transfers.register(task_id.clone()).await;
     let path = std::path::PathBuf::from(output_path.trim());
     let app_cb = app.clone();
-    let res = transfer::export_table(
-        &active.pool,
-        active.read_only,
-        &database,
-        &table,
-        filters.as_deref().unwrap_or(&[]),
-        sort.as_ref(),
-        &options,
-        &path,
-        &task_id,
-        &flag,
-        move |p| emit_progress(&app_cb, p),
-    )
-    .await;
+    let res = match &active.backend {
+        DriverBackend::Mysql(pool) => {
+            transfer::export_table(
+                pool,
+                active.read_only,
+                &database,
+                &table,
+                filters.as_deref().unwrap_or(&[]),
+                sort.as_ref(),
+                &options,
+                &path,
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+        DriverBackend::Postgres(handle) => {
+            transfer_multi::export_table_pg(
+                handle,
+                &database,
+                schema.as_deref(),
+                &table,
+                filters.as_deref().unwrap_or(&[]),
+                sort.as_ref(),
+                &options,
+                &path,
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+        DriverBackend::Sqlite(handle) => {
+            transfer_multi::export_table_sqlite(
+                handle,
+                &database,
+                &table,
+                filters.as_deref().unwrap_or(&[]),
+                sort.as_ref(),
+                &options,
+                &path,
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+    };
     state.transfers.unregister(&task_id).await;
     if let Err(ref err) = res {
         emit_progress(
@@ -832,28 +1145,61 @@ pub async fn export_query(
     options: ExportOptions,
     output_path: String,
     task_id: String,
+    schema: Option<String>,
 ) -> Result<TransferResult, AppError> {
     if sql.len() > MAX_SQL_LENGTH {
         return Err(AppError::InvalidInput(
             "SQL payload exceeds maximum allowed size".into(),
         ));
     }
-    let active = ensure_active_pool(&state, &connection_id).await?;
+    let active = ensure_active_connection(&state, &connection_id).await?;
     let flag = state.transfers.register(task_id.clone()).await;
     let path = std::path::PathBuf::from(output_path.trim());
     let app_cb = app.clone();
-    let res = transfer::export_query(
-        &active.pool,
-        active.read_only,
-        database.as_deref(),
-        &sql,
-        &options,
-        &path,
-        &task_id,
-        &flag,
-        move |p| emit_progress(&app_cb, p),
-    )
-    .await;
+    let res = match &active.backend {
+        DriverBackend::Mysql(pool) => {
+            transfer::export_query(
+                pool,
+                active.read_only,
+                database.as_deref(),
+                &sql,
+                &options,
+                &path,
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+        DriverBackend::Postgres(handle) => {
+            transfer_multi::export_query_pg(
+                handle,
+                active.read_only,
+                database.as_deref(),
+                schema.as_deref(),
+                &sql,
+                &options,
+                &path,
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+        DriverBackend::Sqlite(handle) => {
+            transfer_multi::export_query_sqlite(
+                handle,
+                active.read_only,
+                &sql,
+                &options,
+                &path,
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+    };
     state.transfers.unregister(&task_id).await;
     if let Err(ref err) = res {
         emit_progress(
@@ -885,23 +1231,55 @@ pub async fn export_database_sql(
     options: ExportOptions,
     output_path: String,
     task_id: String,
+    schema: Option<String>,
 ) -> Result<TransferResult, AppError> {
-    let active = ensure_active_pool(&state, &connection_id).await?;
+    let active = ensure_active_connection(&state, &connection_id).await?;
     let flag = state.transfers.register(task_id.clone()).await;
     let path = std::path::PathBuf::from(output_path.trim());
     let app_cb = app.clone();
-    let res = transfer::export_database_sql(
-        &active.pool,
-        active.read_only,
-        &database,
-        &tables,
-        &options,
-        &path,
-        &task_id,
-        &flag,
-        move |p| emit_progress(&app_cb, p),
-    )
-    .await;
+    let res = match &active.backend {
+        DriverBackend::Mysql(pool) => {
+            transfer::export_database_sql(
+                pool,
+                active.read_only,
+                &database,
+                &tables,
+                &options,
+                &path,
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+        DriverBackend::Postgres(handle) => {
+            transfer_multi::export_database_sql_pg(
+                handle,
+                &database,
+                schema.as_deref(),
+                &tables,
+                &options,
+                &path,
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+        DriverBackend::Sqlite(handle) => {
+            transfer_multi::export_database_sql_sqlite(
+                handle,
+                &database,
+                &tables,
+                &options,
+                &path,
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+    };
     state.transfers.unregister(&task_id).await;
     if let Err(ref err) = res {
         emit_progress(
@@ -957,21 +1335,53 @@ pub async fn import_table_data(
     table: String,
     input: ImportTableInput,
     task_id: String,
+    schema: Option<String>,
 ) -> Result<ImportResult, AppError> {
-    let active = ensure_active_pool(&state, &connection_id).await?;
+    let active = ensure_active_connection(&state, &connection_id).await?;
     let flag = state.transfers.register(task_id.clone()).await;
     let app_cb = app.clone();
-    let res = transfer::import_table_data(
-        &active.pool,
-        active.read_only,
-        &database,
-        &table,
-        &input,
-        &task_id,
-        &flag,
-        move |p| emit_progress(&app_cb, p),
-    )
-    .await;
+    let res = match &active.backend {
+        DriverBackend::Mysql(pool) => {
+            transfer::import_table_data(
+                pool,
+                active.read_only,
+                &database,
+                &table,
+                &input,
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+        DriverBackend::Postgres(handle) => {
+            transfer_multi::import_table_data_pg(
+                handle,
+                active.read_only,
+                &database,
+                schema.as_deref(),
+                &table,
+                &input,
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+        DriverBackend::Sqlite(handle) => {
+            transfer_multi::import_table_data_sqlite(
+                handle,
+                active.read_only,
+                &database,
+                &table,
+                &input,
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+    };
     state.transfers.unregister(&task_id).await;
     if let Err(ref err) = res {
         emit_progress(
@@ -1002,22 +1412,53 @@ pub async fn import_sql_file(
     file_path: String,
     continue_on_error: Option<bool>,
     task_id: String,
+    schema: Option<String>,
 ) -> Result<SqlImportResult, AppError> {
-    let active = ensure_active_pool(&state, &connection_id).await?;
+    let active = ensure_active_connection(&state, &connection_id).await?;
     let flag = state.transfers.register(task_id.clone()).await;
     let path = std::path::PathBuf::from(file_path.trim());
     let app_cb = app.clone();
-    let res = transfer::import_sql_file(
-        &active.pool,
-        active.read_only,
-        database.as_deref(),
-        &path,
-        continue_on_error.unwrap_or(false),
-        &task_id,
-        &flag,
-        move |p| emit_progress(&app_cb, p),
-    )
-    .await;
+    let res = match &active.backend {
+        DriverBackend::Mysql(pool) => {
+            transfer::import_sql_file(
+                pool,
+                active.read_only,
+                database.as_deref(),
+                &path,
+                continue_on_error.unwrap_or(false),
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+        DriverBackend::Postgres(handle) => {
+            transfer_multi::import_sql_file_pg(
+                handle,
+                active.read_only,
+                database.as_deref(),
+                schema.as_deref(),
+                &path,
+                continue_on_error.unwrap_or(false),
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+        DriverBackend::Sqlite(handle) => {
+            transfer_multi::import_sql_file_sqlite(
+                handle,
+                active.read_only,
+                &path,
+                continue_on_error.unwrap_or(false),
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+    };
     state.transfers.unregister(&task_id).await;
     if let Err(ref err) = res {
         emit_progress(
@@ -1076,11 +1517,17 @@ pub async fn import_ncx_connections(
         if !selected_indices.contains(&entry.preview.index) || !entry.preview.supported {
             continue;
         }
-        if entry.preview.host.trim().is_empty() || entry.preview.port == 0 {
-            continue;
-        }
         let Some(db_type) = entry.preview.db_type.clone() else {
             continue;
+        };
+        let is_sqlite = db_type == "sqlite";
+        if entry.preview.host.trim().is_empty() || (!is_sqlite && entry.preview.port == 0) {
+            continue;
+        }
+        let default_user = match db_type.as_str() {
+            "postgres" => "postgres",
+            "sqlite" => "",
+            _ => "root",
         };
         let db_pw_update = match entry.password.as_deref().filter(|p| !p.is_empty()) {
             Some(pw) => PasswordUpdate::Set(Some(state.vault.encrypt_secret(pw)?)),
@@ -1121,7 +1568,7 @@ pub async fn import_ncx_connections(
                 host: entry.preview.host.clone(),
                 port: entry.preview.port as i64,
                 username: if entry.preview.username.is_empty() {
-                    "root".into()
+                    default_user.into()
                 } else {
                     entry.preview.username.clone()
                 },
@@ -1188,14 +1635,30 @@ pub async fn explain_sql(
     connection_id: String,
     database: Option<String>,
     sql: String,
+    schema: Option<String>,
 ) -> Result<ExplainPlanResponse, AppError> {
     if sql.len() > MAX_SQL_LENGTH {
         return Err(AppError::InvalidInput(
             "SQL payload exceeds maximum allowed size".into(),
         ));
     }
-    let active = ensure_active_pool(&state, &connection_id).await?;
-    mysql::explain_query(&active.pool, active.read_only, database.as_deref(), &sql).await
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    match &active.backend {
+        DriverBackend::Mysql(pool) => {
+            mysql::explain_query(pool, active.read_only, database.as_deref(), &sql).await
+        }
+        DriverBackend::Postgres(handle) => {
+            postgres::explain_query(
+                handle,
+                active.read_only,
+                database.as_deref(),
+                schema.as_deref(),
+                &sql,
+            )
+            .await
+        }
+        DriverBackend::Sqlite(handle) => sqlite::explain_query(handle, active.read_only, &sql).await,
+    }
 }
 
 #[tauri::command]
@@ -1203,8 +1666,14 @@ pub async fn list_processlist(
     state: State<'_, AppState>,
     connection_id: String,
 ) -> Result<Vec<ProcessInfo>, AppError> {
-    let active = ensure_active_pool(&state, &connection_id).await?;
-    mysql::list_processlist(&active.pool).await
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    match &active.backend {
+        DriverBackend::Mysql(pool) => mysql::list_processlist(pool).await,
+        DriverBackend::Postgres(handle) => postgres::list_processlist(handle).await,
+        DriverBackend::Sqlite(_) => Err(AppError::InvalidInput(
+            "Processlist is not supported for SQLite connections".into(),
+        )),
+    }
 }
 
 #[tauri::command]
@@ -1214,6 +1683,16 @@ pub async fn kill_session(
     process_id: u64,
     query_only: bool,
 ) -> Result<(), AppError> {
-    let active = ensure_active_pool(&state, &connection_id).await?;
-    mysql::kill_session(&active.pool, active.read_only, process_id, query_only).await
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    match &active.backend {
+        DriverBackend::Mysql(pool) => {
+            mysql::kill_session(pool, active.read_only, process_id, query_only).await
+        }
+        DriverBackend::Postgres(handle) => {
+            postgres::kill_session(handle, active.read_only, process_id, query_only).await
+        }
+        DriverBackend::Sqlite(_) => Err(AppError::InvalidInput(
+            "Processlist session termination is not supported for SQLite connections".into(),
+        )),
+    }
 }

@@ -1,9 +1,32 @@
 use crate::driver::DestructiveWarning;
 use crate::error::AppError;
 
+/// Matches a PostgreSQL dollar-quote delimiter (`$$` or `$tag$`) starting at `pos`.
+/// Returns the delimiter text (e.g. `"$$"` or `"$body$"`) if valid.
+fn match_dollar_quote(chars: &[char], pos: usize) -> Option<String> {
+    if chars.get(pos).copied() != Some('$') {
+        return None;
+    }
+    let mut j = pos + 1;
+    if j < chars.len() && chars[j] == '$' {
+        return Some("$$".to_string());
+    }
+    if j < chars.len() && (chars[j].is_ascii_alphabetic() || chars[j] == '_') {
+        j += 1;
+        while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') {
+            j += 1;
+        }
+        if j < chars.len() && chars[j] == '$' {
+            return Some(chars[pos..=j].iter().collect());
+        }
+    }
+    None
+}
+
 /// Splits a SQL script into individual statements on `;` while ignoring
-/// semicolons inside quotes, backtick identifiers, and comments.
-pub fn split_sql_statements(input: &str) -> Vec<String> {
+/// semicolons inside quotes, backtick identifiers, dollar-quoted strings, and comments.
+/// Treats `#` as a line comment when `hash_comments` is `true` (MySQL/MariaDB).
+pub fn split_sql_statements_with_options(input: &str, hash_comments: bool) -> Vec<String> {
     let mut statements = Vec::new();
     let mut current = String::new();
     let mut has_code = false;
@@ -16,10 +39,25 @@ pub fn split_sql_statements(input: &str) -> Vec<String> {
     let mut in_backtick = false;
     let mut in_line_comment = false;
     let mut in_block_comment = false;
+    let mut dollar_tag: Option<Vec<char>> = None;
 
     while i < chars.len() {
         let ch = chars[i];
         let next = chars.get(i + 1).copied();
+
+        if let Some(ref tag) = dollar_tag {
+            if i + tag.len() <= chars.len() && &chars[i..i + tag.len()] == tag.as_slice() {
+                for &tc in tag {
+                    current.push(tc);
+                }
+                i += tag.len();
+                dollar_tag = None;
+                continue;
+            }
+            current.push(ch);
+            i += 1;
+            continue;
+        }
 
         if in_line_comment {
             current.push(ch);
@@ -106,7 +144,7 @@ pub fn split_sql_statements(input: &str) -> Vec<String> {
             i += 2;
             continue;
         }
-        if ch == '#' {
+        if hash_comments && ch == '#' {
             current.push(ch);
             in_line_comment = true;
             i += 1;
@@ -142,6 +180,18 @@ pub fn split_sql_statements(input: &str) -> Vec<String> {
             i += 1;
             continue;
         }
+        if ch == '$' {
+            if let Some(tag) = match_dollar_quote(&chars, i) {
+                let tag_chars: Vec<char> = tag.chars().collect();
+                for &tc in &tag_chars {
+                    current.push(tc);
+                }
+                i += tag_chars.len();
+                dollar_tag = Some(tag_chars);
+                has_code = true;
+                continue;
+            }
+        }
 
         if ch == ';' {
             if has_code {
@@ -171,6 +221,11 @@ pub fn split_sql_statements(input: &str) -> Vec<String> {
     }
 
     statements
+}
+
+/// Splits a SQL script using MySQL-compatible comment rules (`#` as line comment).
+pub fn split_sql_statements(input: &str) -> Vec<String> {
+    split_sql_statements_with_options(input, true)
 }
 
 /// Returns the first uppercase SQL keyword after skipping leading comments.
@@ -238,7 +293,36 @@ pub fn is_read_only_statement(sql: &str) -> bool {
             has_read_main
         }
         "SELECT" | "TABLE" => !has_into_file_export(&tokens),
-        "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN" | "VALUES" | "USE" | "HELP" => true,
+        "EXPLAIN" => {
+            let has_analyze = tokens.iter().any(|(t, _)| t == "ANALYZE");
+            if has_analyze {
+                // PostgreSQL EXPLAIN ANALYZE actually executes the underlying statement!
+                let mutates = tokens.iter().any(|(t, d)| {
+                    *d == 0
+                        && matches!(
+                            t.as_str(),
+                            "INSERT"
+                                | "UPDATE"
+                                | "DELETE"
+                                | "REPLACE"
+                                | "DROP"
+                                | "ALTER"
+                                | "CREATE"
+                                | "TRUNCATE"
+                                | "CALL"
+                                | "DO"
+                                | "COPY"
+                                | "MERGE"
+                                | "GRANT"
+                                | "REVOKE"
+                        )
+                });
+                !mutates && !has_into_file_export(&tokens)
+            } else {
+                true
+            }
+        }
+        "SHOW" | "DESCRIBE" | "DESC" | "VALUES" | "USE" | "HELP" => true,
         _ => false,
     }
 }
@@ -255,6 +339,20 @@ pub fn quote_mysql_ident(ident: &str) -> Result<String, AppError> {
     }
     let escaped = ident.replace('`', "``");
     Ok(format!("`{escaped}`"))
+}
+
+/// Safely quotes a PostgreSQL or SQLite identifier with double quotes.
+pub fn quote_double_ident(ident: &str) -> Result<String, AppError> {
+    if ident.is_empty() {
+        return Err(AppError::InvalidInput("Identifier cannot be empty".into()));
+    }
+    if ident.contains('\0') {
+        return Err(AppError::InvalidInput(
+            "Identifier cannot contain NUL bytes".into(),
+        ));
+    }
+    let escaped = ident.replace('"', "\"\"");
+    Ok(format!("\"{escaped}\""))
 }
 
 /// Extracts uppercase SQL keywords paired with their parenthesis nesting depth,
@@ -289,7 +387,7 @@ fn extract_tokens_with_depth(sql: &str) -> Vec<(String, usize)> {
             }
             continue;
         }
-        if ch == '#' {
+        if ch == '#' && next != Some('>') {
             i += 1;
             while i < chars.len() && chars[i] != '\n' {
                 i += 1;
@@ -349,6 +447,21 @@ fn extract_tokens_with_depth(sql: &str) -> Vec<(String, usize)> {
                 i += 1;
             }
             continue;
+        }
+        // PostgreSQL dollar-quoted string literal (skip content)
+        if ch == '$' {
+            if let Some(tag) = match_dollar_quote(&chars, i) {
+                let tag_chars: Vec<char> = tag.chars().collect();
+                i += tag_chars.len();
+                while i + tag_chars.len() <= chars.len() {
+                    if &chars[i..i + tag_chars.len()] == tag_chars.as_slice() {
+                        i += tag_chars.len();
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
         }
 
         if ch == '(' {
@@ -516,6 +629,56 @@ mod tests {
         assert_eq!(quote_mysql_ident("my`table").unwrap(), "`my``table`");
         assert!(quote_mysql_ident("").is_err());
         assert!(quote_mysql_ident("bad\0name").is_err());
+    }
+
+    #[test]
+    fn quotes_double_identifiers_safely() {
+        assert_eq!(quote_double_ident("users").unwrap(), "\"users\"");
+        assert_eq!(quote_double_ident("my\"table").unwrap(), "\"my\"\"table\"");
+        assert!(quote_double_ident("").is_err());
+        assert!(quote_double_ident("bad\0name").is_err());
+    }
+
+    #[test]
+    fn splits_postgres_dollar_quoted_statements() {
+        let sql = r#"
+            CREATE FUNCTION add_one(x int) RETURNS int LANGUAGE plpgsql AS $$
+            BEGIN
+                RETURN x + 1;
+            END;
+            $$;
+            DO $body$
+            BEGIN
+                PERFORM 1;
+                PERFORM 2;
+            END;
+            $body$;
+            SELECT '$not_a_tag;ok';
+        "#;
+        let stmts = split_sql_statements(sql);
+        assert_eq!(stmts.len(), 3);
+        assert!(stmts[0].contains("RETURN x + 1;"));
+        assert!(stmts[1].contains("PERFORM 2;"));
+        assert!(stmts[2].contains("'$not_a_tag;ok'"));
+    }
+
+    #[test]
+    fn preserves_postgres_jsonb_hash_operators_when_hash_comments_disabled() {
+        let sql = "SELECT data #>> '{a,b}' FROM tbl; SELECT 2;";
+        let stmts = split_sql_statements_with_options(sql, false);
+        assert_eq!(stmts.len(), 2);
+        assert_eq!(stmts[0], "SELECT data #>> '{a,b}' FROM tbl");
+        assert_eq!(stmts[1], "SELECT 2");
+        assert!(!is_read_only_statement("WITH c AS (SELECT data #>> '{a}' FROM t) DELETE FROM t"));
+    }
+
+    #[test]
+    fn blocks_explain_analyze_mutations_in_read_only() {
+        assert!(is_read_only_statement("EXPLAIN SELECT * FROM users"));
+        assert!(is_read_only_statement("EXPLAIN (ANALYZE, FORMAT JSON) SELECT * FROM users"));
+        assert!(!is_read_only_statement("EXPLAIN ANALYZE DELETE FROM users WHERE id = 1"));
+        assert!(!is_read_only_statement("EXPLAIN (ANALYZE) UPDATE users SET name = 'a'"));
+        assert!(!is_read_only_statement("EXPLAIN ANALYZE INSERT INTO users VALUES (1)"));
     }
 
     #[test]

@@ -47,7 +47,16 @@
 - [x] Processlist monitor (`SHOW FULL PROCESSLIST`, Hide Sleep, auto-refresh intervals, Kill Query / Kill Session with read-only guard).
 
 ## Phase 4 — Multi-Database Expansion & Advanced Tools
-- PostgreSQL (schema hierarchy), SQLite, Redis, ClickHouse, MongoDB, SQL Server.
+
+### Milestone 4A — Multi-Engine Architecture, PostgreSQL & SQLite (Completed)
+- [x] Multi-engine `ActiveConnection` (`DriverBackend::Mysql | Postgres | Sqlite`) and unified `CancelHandle` (`KILL QUERY` + PostgreSQL `CancelToken`).
+- [x] Bundled SQLite driver (`rusqlite`) with file open/create picker, `SQLITE_OPEN_READ_ONLY` guard, tables/views/triggers/DDL, browse/filter/sort, transactional inline editing, Table Designer (direct `ALTER` + table-rebuild fallback), maintenance, `EXPLAIN QUERY PLAN`, and CSV/JSON/NDJSON/XLSX/SQL import & export.
+- [x] Pure-Rust PostgreSQL driver (`tokio-postgres` + `tokio-postgres-rustls`/`ring` with SNI override over tunnels), per-database client cache + dedicated sessions, 3-level `Database → Schema → Objects` tree, exact binary `NUMERIC` decoding, cast-safe filters/mutations, Table Designer `CREATE`/`ALTER`, maintenance, dollar-quoted SQL splitting & `EXPLAIN ANALYZE` read-only protection, `EXPLAIN (FORMAT TEXT/JSON)`, `pg_stat_activity` Processlist + `pg_cancel_backend`/`pg_terminate_backend`, and CSV/JSON/NDJSON/XLSX/SQL import & export.
+- [x] Navicat `.ncx` import enabled for `PGSQL`/`POSTGRESQL` and `SQLITE` (`DatabaseFileName`).
+- [x] CodeMirror 6 & `sql-formatter` dialects wired for PostgreSQL & SQLite; schema selector & 3-level tree across Sidebar, TabWorkspace, TableDesigner, Export/Import modals, and CommandPalette.
+
+### Upcoming Milestones
+- Redis, ClickHouse, MongoDB, SQL Server.
 - Schema Diff & migration SQL generator.
 - Reverse-engineered ER diagram viewer/exporter (PNG/SVG).
 - Data sync and mock data generator.

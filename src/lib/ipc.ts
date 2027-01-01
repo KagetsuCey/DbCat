@@ -48,11 +48,13 @@ export interface ConnectionOptions {
   proxy: ProxyConfig;
 }
 
+export type DbType = "mysql" | "mariadb" | "postgres" | "sqlite";
+
 export interface ConnectionSummary {
   id: string;
   group_id: string | null;
   name: string;
-  db_type: "mysql" | "mariadb" | string;
+  db_type: DbType | string;
   host: string;
   port: number;
   username: string;
@@ -71,7 +73,7 @@ export interface SaveConnectionInput {
   id?: string | null;
   group_id?: string | null;
   name: string;
-  db_type: "mysql" | "mariadb";
+  db_type: DbType;
   host: string;
   port: number;
   username: string;
@@ -91,7 +93,7 @@ export interface SaveConnectionInput {
 
 export interface TestConnectionInput {
   id?: string | null;
-  db_type: "mysql" | "mariadb";
+  db_type: DbType;
   host: string;
   port: number;
   username: string;
@@ -218,6 +220,7 @@ export interface TableSort {
 
 export interface TablePageResponse {
   database: string;
+  schema?: string | null;
   table: string;
   page: number;
   page_size: number;
@@ -405,7 +408,7 @@ const BROWSER_FALLBACK_RUNTIME: RuntimeInfo = {
   platform: "web",
   arch: "browser",
   encryption_mode: "portable (ChaCha20-Poly1305)",
-  supported_drivers: ["MySQL", "MariaDB"],
+  supported_drivers: ["MySQL", "MariaDB", "PostgreSQL", "SQLite"],
 };
 
 export async function getRuntimeInfo(): Promise<RuntimeInfo> {
@@ -504,39 +507,67 @@ export async function listDatabases(connectionId: string): Promise<string[]> {
   return invoke<string[]>("list_databases", { connectionId });
 }
 
+export async function listSchemas(connectionId: string, database: string): Promise<string[]> {
+  requireTauri();
+  return invoke<string[]>("list_schemas", { connectionId, database });
+}
+
 export async function listDatabaseObjects(
   connectionId: string,
   database: string,
+  schema?: string | null,
 ): Promise<DatabaseObjects> {
   requireTauri();
-  return invoke<DatabaseObjects>("list_database_objects", { connectionId, database });
+  return invoke<DatabaseObjects>("list_database_objects", {
+    connectionId,
+    database,
+    schema: schema ?? null,
+  });
 }
 
 export async function listTableColumns(
   connectionId: string,
   database: string,
   table: string,
+  schema?: string | null,
 ): Promise<ColumnInfo[]> {
   requireTauri();
-  return invoke<ColumnInfo[]>("list_table_columns", { connectionId, database, table });
+  return invoke<ColumnInfo[]>("list_table_columns", {
+    connectionId,
+    database,
+    table,
+    schema: schema ?? null,
+  });
 }
 
 export async function listTableIndexes(
   connectionId: string,
   database: string,
   table: string,
+  schema?: string | null,
 ): Promise<IndexInfo[]> {
   requireTauri();
-  return invoke<IndexInfo[]>("list_table_indexes", { connectionId, database, table });
+  return invoke<IndexInfo[]>("list_table_indexes", {
+    connectionId,
+    database,
+    table,
+    schema: schema ?? null,
+  });
 }
 
 export async function getTableDdl(
   connectionId: string,
   database: string,
   table: string,
+  schema?: string | null,
 ): Promise<string> {
   requireTauri();
-  return invoke<string>("get_table_ddl", { connectionId, database, table });
+  return invoke<string>("get_table_ddl", {
+    connectionId,
+    database,
+    table,
+    schema: schema ?? null,
+  });
 }
 
 export async function browseTable(
@@ -547,6 +578,7 @@ export async function browseTable(
   pageSize: number,
   filters?: TableFilter[],
   sort?: TableSort | null,
+  schema?: string | null,
 ): Promise<TablePageResponse> {
   requireTauri();
   return invoke<TablePageResponse>("browse_table", {
@@ -557,6 +589,7 @@ export async function browseTable(
     pageSize,
     filters: filters && filters.length > 0 ? filters : null,
     sort: sort ?? null,
+    schema: schema ?? null,
   });
 }
 
@@ -564,9 +597,17 @@ export async function previewTableMutations(
   database: string,
   table: string,
   mutations: TableMutation[],
+  schema?: string | null,
+  dbType?: string | null,
 ): Promise<string[]> {
   requireTauri();
-  return invoke<string[]>("preview_table_mutations", { database, table, mutations });
+  return invoke<string[]>("preview_table_mutations", {
+    database,
+    table,
+    mutations,
+    schema: schema ?? null,
+    dbType: dbType ?? null,
+  });
 }
 
 export async function applyTableMutations(
@@ -574,6 +615,7 @@ export async function applyTableMutations(
   database: string,
   table: string,
   mutations: TableMutation[],
+  schema?: string | null,
 ): Promise<MutationResult> {
   requireTauri();
   return invoke<MutationResult>("apply_table_mutations", {
@@ -581,6 +623,7 @@ export async function applyTableMutations(
     database,
     table,
     mutations,
+    schema: schema ?? null,
   });
 }
 
@@ -588,18 +631,32 @@ export async function getTableDesign(
   connectionId: string,
   database: string,
   table: string,
+  schema?: string | null,
 ): Promise<TableDesignDraft> {
   requireTauri();
-  return invoke<TableDesignDraft>("get_table_design", { connectionId, database, table });
+  return invoke<TableDesignDraft>("get_table_design", {
+    connectionId,
+    database,
+    table,
+    schema: schema ?? null,
+  });
 }
 
 export async function previewTableDesignDdl(
   database: string,
   original: TableDesignDraft | null,
   draft: TableDesignDraft,
+  schema?: string | null,
+  dbType?: string | null,
 ): Promise<string[]> {
   requireTauri();
-  return invoke<string[]>("preview_table_design_ddl", { database, original, draft });
+  return invoke<string[]>("preview_table_design_ddl", {
+    database,
+    original,
+    draft,
+    schema: schema ?? null,
+    dbType: dbType ?? null,
+  });
 }
 
 export async function applyTableDesign(
@@ -607,9 +664,16 @@ export async function applyTableDesign(
   database: string,
   original: TableDesignDraft | null,
   draft: TableDesignDraft,
+  schema?: string | null,
 ): Promise<string[]> {
   requireTauri();
-  return invoke<string[]>("apply_table_design", { connectionId, database, original, draft });
+  return invoke<string[]>("apply_table_design", {
+    connectionId,
+    database,
+    original,
+    draft,
+    schema: schema ?? null,
+  });
 }
 
 export async function tableMaintenance(
@@ -617,9 +681,16 @@ export async function tableMaintenance(
   database: string,
   table: string,
   action: TableMaintenanceAction,
+  schema?: string | null,
 ): Promise<string> {
   requireTauri();
-  return invoke<string>("table_maintenance", { connectionId, database, table, action });
+  return invoke<string>("table_maintenance", {
+    connectionId,
+    database,
+    table,
+    action,
+    schema: schema ?? null,
+  });
 }
 
 export async function analyzeSqlRisks(sql: string): Promise<DestructiveWarning[]> {
@@ -630,6 +701,7 @@ export async function analyzeSqlRisks(sql: string): Promise<DestructiveWarning[]
 export async function executeSql(params: {
   connectionId: string;
   database?: string | null;
+  schema?: string | null;
   sql: string;
   queryId: string;
   maxRows?: number;
@@ -639,6 +711,7 @@ export async function executeSql(params: {
   return invoke<QueryExecutionResponse>("execute_sql", {
     connectionId: params.connectionId,
     database: params.database ?? null,
+    schema: params.schema ?? null,
     sql: params.sql,
     queryId: params.queryId,
     maxRows: params.maxRows ?? 1000,
@@ -780,6 +853,7 @@ export async function onTransferProgress(
 export async function exportTable(params: {
   connectionId: string;
   database: string;
+  schema?: string | null;
   table: string;
   filters?: TableFilter[] | null;
   sort?: TableSort | null;
@@ -791,6 +865,7 @@ export async function exportTable(params: {
   return invoke<TransferResult>("export_table", {
     connectionId: params.connectionId,
     database: params.database,
+    schema: params.schema ?? null,
     table: params.table,
     filters: params.filters ?? null,
     sort: params.sort ?? null,
@@ -803,6 +878,7 @@ export async function exportTable(params: {
 export async function exportQuery(params: {
   connectionId: string;
   database?: string | null;
+  schema?: string | null;
   sql: string;
   options: ExportOptions;
   outputPath: string;
@@ -812,6 +888,7 @@ export async function exportQuery(params: {
   return invoke<TransferResult>("export_query", {
     connectionId: params.connectionId,
     database: params.database ?? null,
+    schema: params.schema ?? null,
     sql: params.sql,
     options: params.options,
     outputPath: params.outputPath,
@@ -822,6 +899,7 @@ export async function exportQuery(params: {
 export async function exportDatabaseSql(params: {
   connectionId: string;
   database: string;
+  schema?: string | null;
   tables: string[];
   options: ExportOptions;
   outputPath: string;
@@ -831,6 +909,7 @@ export async function exportDatabaseSql(params: {
   return invoke<TransferResult>("export_database_sql", {
     connectionId: params.connectionId,
     database: params.database,
+    schema: params.schema ?? null,
     tables: params.tables,
     options: params.options,
     outputPath: params.outputPath,
@@ -858,6 +937,7 @@ export async function previewImportFile(params: {
 export async function importTableData(params: {
   connectionId: string;
   database: string;
+  schema?: string | null;
   table: string;
   input: ImportTableInput;
   taskId: string;
@@ -866,6 +946,7 @@ export async function importTableData(params: {
   return invoke<ImportResult>("import_table_data", {
     connectionId: params.connectionId,
     database: params.database,
+    schema: params.schema ?? null,
     table: params.table,
     input: params.input,
     taskId: params.taskId,
@@ -875,6 +956,7 @@ export async function importTableData(params: {
 export async function importSqlFile(params: {
   connectionId: string;
   database?: string | null;
+  schema?: string | null;
   filePath: string;
   continueOnError?: boolean;
   taskId: string;
@@ -883,6 +965,7 @@ export async function importSqlFile(params: {
   return invoke<SqlImportResult>("import_sql_file", {
     connectionId: params.connectionId,
     database: params.database ?? null,
+    schema: params.schema ?? null,
     filePath: params.filePath,
     continueOnError: params.continueOnError ?? false,
     taskId: params.taskId,
@@ -972,12 +1055,14 @@ export async function explainSql(
   connectionId: string,
   database: string | null | undefined,
   sql: string,
+  schema?: string | null,
 ): Promise<ExplainPlanResponse> {
   requireTauri();
   return invoke<ExplainPlanResponse>("explain_sql", {
     connectionId,
     database: database ?? null,
     sql,
+    schema: schema ?? null,
   });
 }
 

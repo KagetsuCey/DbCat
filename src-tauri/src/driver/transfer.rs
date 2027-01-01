@@ -20,9 +20,9 @@ use crate::driver::{TableFilter, TableSort};
 use crate::error::AppError;
 
 const JS_MAX_SAFE_INT: i128 = 9_007_199_254_740_991;
-const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
-const PROGRESS_ROW_STEP: u64 = 500;
-const MAX_COLLECTED_ERRORS: usize = 50;
+pub(crate) const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
+pub(crate) const PROGRESS_ROW_STEP: u64 = 500;
+pub(crate) const MAX_COLLECTED_ERRORS: usize = 50;
 const MAX_SQL_STMT_BYTES: usize = 32 * 1024 * 1024;
 const PREVIEW_MAX_ROWS: usize = 20;
 
@@ -338,7 +338,7 @@ fn escape_sql_string(s: &str) -> String {
     out
 }
 
-fn parse_csv_delimiter(raw: &str) -> u8 {
+pub(crate) fn parse_csv_delimiter(raw: &str) -> u8 {
     match raw {
         "\\t" | "\t" => b'\t',
         ";" => b';',
@@ -347,7 +347,7 @@ fn parse_csv_delimiter(raw: &str) -> u8 {
     }
 }
 
-fn export_val_to_csv_field<'a>(val: &'a ExportVal, null_str: &'a str) -> String {
+pub(crate) fn export_val_to_csv_field<'a>(val: &'a ExportVal, null_str: &'a str) -> String {
     match val {
         ExportVal::Null => null_str.to_string(),
         ExportVal::Int(s) | ExportVal::Decimal(s) | ExportVal::Text(s) | ExportVal::DateTime(s) => {
@@ -358,7 +358,7 @@ fn export_val_to_csv_field<'a>(val: &'a ExportVal, null_str: &'a str) -> String 
     }
 }
 
-fn export_val_to_json_value(val: &ExportVal) -> serde_json::Value {
+pub(crate) fn export_val_to_json_value(val: &ExportVal) -> serde_json::Value {
     match val {
         ExportVal::Null => serde_json::Value::Null,
         ExportVal::Int(s) => {
@@ -379,7 +379,7 @@ fn export_val_to_json_value(val: &ExportVal) -> serde_json::Value {
     }
 }
 
-fn validate_output_path(path: &Path) -> Result<(), AppError> {
+pub(crate) fn validate_output_path(path: &Path) -> Result<(), AppError> {
     if path.as_os_str().is_empty() {
         return Err(AppError::InvalidInput("Output path cannot be empty".into()));
     }
@@ -391,21 +391,21 @@ fn validate_output_path(path: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-struct CountingWriter<W: Write> {
+pub(crate) struct CountingWriter<W: Write> {
     inner: W,
     written: u64,
 }
 
 impl<W: Write> CountingWriter<W> {
-    fn new(inner: W) -> Self {
+    pub(crate) fn new(inner: W) -> Self {
         Self { inner, written: 0 }
     }
 
-    fn bytes_written(&self) -> u64 {
+    pub(crate) fn bytes_written(&self) -> u64 {
         self.written
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    pub(crate) fn flush(&mut self) -> std::io::Result<()> {
         self.inner.flush()
     }
 }
@@ -422,7 +422,7 @@ impl<W: Write> Write for CountingWriter<W> {
     }
 }
 
-fn file_size_or_zero(path: &Path) -> u64 {
+pub(crate) fn file_size_or_zero(path: &Path) -> u64 {
     fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
@@ -1374,9 +1374,9 @@ fn str_to_mysql_value(raw: Option<String>, empty_as_null: bool) -> Value {
     }
 }
 
-type ImportBatchMsg = Result<Vec<Vec<Option<String>>>, AppError>;
+pub(crate) type ImportBatchMsg = Result<Vec<Vec<Option<String>>>, AppError>;
 
-fn stream_import_batches(
+pub(crate) fn stream_import_batches(
     input: &ImportTableInput,
     batch_size: usize,
     cancel_flag: &AtomicBool,
@@ -1805,6 +1805,7 @@ where
 /// Streaming SQL script splitter supporting quotes, backticks, comments, and `DELIMITER`.
 pub struct StreamingSqlSplitter {
     delimiter: String,
+    hash_comments: bool,
     buf: String,
     has_code: bool,
     in_single: bool,
@@ -1812,6 +1813,7 @@ pub struct StreamingSqlSplitter {
     in_backtick: bool,
     in_block_comment: bool,
     prev_escape: bool,
+    dollar_tag: Option<Vec<u8>>,
 }
 
 impl Default for StreamingSqlSplitter {
@@ -1822,8 +1824,13 @@ impl Default for StreamingSqlSplitter {
 
 impl StreamingSqlSplitter {
     pub fn new() -> Self {
+        Self::with_hash_comments(true)
+    }
+
+    pub fn with_hash_comments(hash_comments: bool) -> Self {
         Self {
             delimiter: ";".into(),
+            hash_comments,
             buf: String::new(),
             has_code: false,
             in_single: false,
@@ -1831,13 +1838,41 @@ impl StreamingSqlSplitter {
             in_backtick: false,
             in_block_comment: false,
             prev_escape: false,
+            dollar_tag: None,
         }
+    }
+
+    fn match_dollar_tag(bytes: &[u8], pos: usize) -> Option<Vec<u8>> {
+        if bytes.get(pos).copied() != Some(b'$') {
+            return None;
+        }
+        let mut j = pos + 1;
+        if bytes.get(j).copied() == Some(b'$') {
+            return Some(b"$$".to_vec());
+        }
+        if bytes
+            .get(j)
+            .map(|b| b.is_ascii_alphabetic() || *b == b'_')
+            .unwrap_or(false)
+        {
+            j += 1;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            if bytes.get(j).copied() == Some(b'$') {
+                return Some(bytes[pos..=j].to_vec());
+            }
+        }
+        None
     }
 
     pub fn push_line(&mut self, line: &str) -> Result<Vec<String>, AppError> {
         let mut stmts = Vec::new();
-        let in_normal =
-            !self.in_single && !self.in_double && !self.in_backtick && !self.in_block_comment;
+        let in_normal = !self.in_single
+            && !self.in_double
+            && !self.in_backtick
+            && !self.in_block_comment
+            && self.dollar_tag.is_none();
 
         if in_normal && !self.has_code {
             let trimmed = line.trim();
@@ -1857,6 +1892,18 @@ impl StreamingSqlSplitter {
         while i < bytes.len() {
             let b = bytes[i];
             let next = bytes.get(i + 1).copied();
+
+            if let Some(ref tag) = self.dollar_tag {
+                if bytes[i..].starts_with(tag) {
+                    let tag_str = std::str::from_utf8(tag).unwrap_or("$$");
+                    self.buf.push_str(tag_str);
+                    i += tag.len();
+                    self.dollar_tag = None;
+                } else {
+                    self.push_utf8_char(line, &mut i);
+                }
+                continue;
+            }
 
             if self.in_block_comment {
                 if b == b'*' && next == Some(b'/') {
@@ -1905,7 +1952,7 @@ impl StreamingSqlSplitter {
             }
 
             // Line comments
-            if (b == b'-' && next == Some(b'-')) || b == b'#' {
+            if (b == b'-' && next == Some(b'-')) || (self.hash_comments && b == b'#') {
                 self.buf.push_str(&line[i..]);
                 break;
             }
@@ -1939,6 +1986,16 @@ impl StreamingSqlSplitter {
                 self.has_code = true;
             } else if b == b'`' {
                 self.in_backtick = true;
+                self.has_code = true;
+            } else if b == b'$' {
+                if let Some(tag) = Self::match_dollar_tag(bytes, i) {
+                    let tag_str = std::str::from_utf8(&tag).unwrap_or("$$");
+                    self.buf.push_str(tag_str);
+                    i += tag.len();
+                    self.dollar_tag = Some(tag);
+                    self.has_code = true;
+                    continue;
+                }
                 self.has_code = true;
             } else if !b.is_ascii_whitespace() {
                 self.has_code = true;
@@ -2173,6 +2230,33 @@ SELECT 1;
         assert_eq!(stmts.len(), 1);
         assert!(stmts[0].contains("/* 中文注释 */"));
         assert!(stmts[0].contains("你好"));
+    }
+
+    #[test]
+    fn streaming_sql_splitter_preserves_pg_hash_operators() {
+        let mut splitter = StreamingSqlSplitter::with_hash_comments(false);
+        let stmts = splitter
+            .push_line("SELECT data #>> '{a,b}' FROM t; SELECT 2;\n")
+            .unwrap();
+        assert_eq!(stmts.len(), 2);
+        assert_eq!(stmts[0], "SELECT data #>> '{a,b}' FROM t");
+        assert_eq!(stmts[1], "SELECT 2");
+    }
+
+    #[test]
+    fn streaming_sql_splitter_handles_dollar_quotes() {
+        let script = "CREATE FUNCTION f() RETURNS int AS $$\nBEGIN\n  RETURN 1;\nEND;\n$$ LANGUAGE plpgsql;\nSELECT 2;\n";
+        let mut splitter = StreamingSqlSplitter::new();
+        let mut out = Vec::new();
+        for line in script.split_inclusive('\n') {
+            out.extend(splitter.push_line(line).unwrap());
+        }
+        if let Some(last) = splitter.finish() {
+            out.push(last);
+        }
+        assert_eq!(out.len(), 2);
+        assert!(out[0].contains("RETURN 1;"));
+        assert_eq!(out[1], "SELECT 2");
     }
 
     #[test]

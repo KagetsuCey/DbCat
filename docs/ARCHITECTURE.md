@@ -6,7 +6,11 @@ DbCat is a lightweight, cross-platform, **portable-first** desktop database tool
 
 - **Desktop Runtime**: Tauri v2 with strict local CSP (`src-tauri/tauri.conf.json`).
 - **Backend Language**: Rust (edition 2021), `tokio` async runtime, bundled SQLite via `rusqlite`.
-- **Database Driver (Phase 1–3)**: `mysql_async 0.37` with `default-rustls-ring` + `client_ed25519` (pure Rust TLS — zero OpenSSL dependency), plus pure-Rust `russh 0.67` SSH tunneling and HTTP/HTTPS/SOCKS5 proxy chaining (`tokio-rustls` + `ring`).
+- **Database Drivers (Phase 1–4A)**:
+  - **MySQL / MariaDB**: `mysql_async 0.37` with `default-rustls-ring` + `client_ed25519` (pure Rust TLS — zero OpenSSL dependency).
+  - **PostgreSQL**: `tokio-postgres 0.7` (`with-chrono-0_4`, `with-serde_json-1`, `with-uuid-1`) + `tokio-postgres-rustls 0.14` (`ring`, SNI override over tunnels), per-database cached `Arc<Client>` + dedicated sessions for transactions/queries/EXPLAIN.
+  - **SQLite**: Already-bundled `rusqlite 0.44` executed off-thread via `tokio::task::spawn_blocking`, enforcing `SQLITE_OPEN_READ_ONLY` when read-only.
+  - **Tunneling & Proxy**: Pure-Rust `russh 0.67` SSH tunneling and HTTP/HTTPS/SOCKS5 proxy chaining (`tokio-rustls` + `ring`), shared across MySQL/MariaDB and PostgreSQL.
 - **Frontend**: React 19, TypeScript 7, Vite 8 (dev port `34210`), Tailwind CSS v4, Zustand, `lucide-react`.
 - **Editor, Grid & Lazy Chunking**:
   - **CodeMirror 6** (`@codemirror/lang-sql`), **TableDesigner**, **`sql-formatter`**, **Export/Import/NCX modals**, **SnippetsModal**, **CommandPalette**, **ExplainPanel**, and **ProcesslistModal** are lazy-loaded via dynamic imports / `React.lazy` so initial startup stays fast and lean.
@@ -65,16 +69,18 @@ Prior to the first formal release, `LocalStorage::migrate()` cleanly drops and r
 
 ## 4. Database Driver & Dialect Layer (`src-tauri/src/driver/`)
 
-- **`mod.rs`**: Shared DTOs (`DbType`, `TlsMode`, `ProxyType`, `ProxyConfig`, `SshAuthType`, `SshConfig`, `ConnectionOptions`, `DestructiveWarning`, `DatabaseObjects`, `ColumnInfo`, `IndexInfo`, `CellValue`, `QueryResultSet`, `TableFilter`, `TableSort`, `TableMutation`, `TableDesignDraft`, `TableMaintenanceAction`).
+- **`mod.rs`**: Shared DTOs (`DbType::Mysql | Mariadb | Postgres | Sqlite`, `TlsMode`, `ProxyType`, `ProxyConfig`, `SshAuthType`, `SshConfig`, `ConnectionOptions`, `DestructiveWarning`, `DatabaseObjects`, `ColumnInfo`, `IndexInfo`, `CellValue`, `QueryResultSet`, `TableFilter`, `TableSort`, `TableMutation`, `TableDesignDraft`, `TableMaintenanceAction`).
 - **`proxy.rs`**: Pure-Rust HTTP `CONNECT`, HTTPS `CONNECT` (`tokio-rustls` + `webpki-roots`), and SOCKS5 (RFC 1928/1929 auth, IPv4/IPv6/domain targets) with strict CRLF/control-character validation and `zeroize` credential cleanup.
 - **`tunnel.rs`**: Pure-Rust `russh 0.67` SSH tunnel (password or private key + passphrase loaded off-thread) and local TCP forwarder (`127.0.0.1:0`, `TCP_NODELAY`), supporting Proxy-only, SSH-only, and **SSH over Proxy** chaining. Tracks relay tasks via `JoinSet` and surfaces the underlying proxy/SSH error if a dial fails.
-- **`sql_split.rs`**: Quote/comment-aware SQL statement splitter, parenthesis-depth-aware lexer that also inspects MySQL conditional executable comments (`/*!50000 ... */`), strict read-only keyword guard (blocking `WITH ... DELETE/UPDATE` and `SELECT ... INTO OUTFILE/DUMPFILE`), `analyze_destructive_statements` (catching `DELETE`/`UPDATE` without top-level `WHERE`, `DROP`, `TRUNCATE`, `ALTER TABLE ... DROP`), `leading_keyword_upper`, and `quote_mysql_ident`.
+- **`sql_split.rs`**: Quote/comment/dollar-quote-aware (`$$...$$` / `$tag$...$tag$`) SQL statement splitter, parenthesis-depth-aware lexer that also inspects MySQL conditional executable comments (`/*!50000 ... */`), strict read-only keyword guard (blocking `WITH ... DELETE/UPDATE`, `SELECT ... INTO OUTFILE/DUMPFILE`, and `EXPLAIN ANALYZE` mutations), `analyze_destructive_statements` (catching `DELETE`/`UPDATE` without top-level `WHERE`, `DROP`, `TRUNCATE`, `ALTER TABLE ... DROP`), `leading_keyword_upper`, `quote_mysql_ident`, and `quote_double_ident`.
 - **`mysql.rs`**: Async MySQL / MariaDB operations over `mysql_async::Pool` (ping with timeout, custom CA cert file validation + `SslOpts::with_root_certs`, tunneled port forwarding, metadata queries via parameterized `information_schema`, `SHOW CREATE TABLE`, filtered/sorted paginated browsing with `ESCAPE '\\'` LIKE escaping, `get_table_design`, `apply_table_design`, `table_maintenance`, multi-statement streaming with `max_rows` truncation, `explain_query` requesting `EXPLAIN FORMAT=TRADITIONAL` + JSON plans with warnings, `list_processlist`, and `kill_session`).
-- **`mutate.rs`**: Parameterized transactional batch editor (`INSERT` / `UPDATE` / `DELETE` with atomic commit/rollback) and human-readable SQL preview.
-- **`ddl.rs`**: Strict-validated `CREATE TABLE` and diff-based `ALTER TABLE` generator (safe `engine`/`charset`/`collation` identifiers, balanced/comment-free/backtick-free `column_type` with escape-aware quote tracking, safe allowlisted `DEFAULT` keywords and finite numeric literals, foreign-key drop-before-alter ordering).
-- **`manager.rs`**: Per-connection isolated pools (enforcing `connect_timeout_secs` during initial ping) and running query tracking for `KILL QUERY <thread_id>` cancellation.
-- **`transfer.rs`**: Streaming import/export engine supporting CSV (`csv`), JSON/NDJSON (`serde_json`), Excel `.xlsx` (`rust_xlsxwriter` / `calamine`), and SQL dump/restore (`StreamingSqlSplitter` with `DELIMITER` directives and UTF-8 BOM/block-comment safety). CSV & NDJSON imports stream through a bounded `mpsc::channel(4)` in constant memory with dynamic MySQL placeholder batch clamping (`<= 60,000` params). Preserves full `BIGINT`/`DECIMAL`/binary precision, emits throttled `"transfer-progress"` events (with live `CountingWriter` byte counts for SQL dumps), and supports cooperative cancellation via `TransferManager`.
-- **`../navicat.rs`**: Pure-Rust Navicat `.ncx` XML parser (`quick-xml`, 16 MB size cap) and password decryptor (Navicat 12+ AES-128-CBC and Navicat 11 Blowfish). Plaintext secrets are decrypted, zeroized, and re-encrypted into `LocalVault` strictly inside Rust IPC handlers.
+- **`postgres.rs`**: Pure-Rust PostgreSQL driver (`PgRustlsConnect` with SNI override over tunnels, per-database cached `Arc<Client>` + dedicated sessions for transactions/queries/EXPLAIN, exact binary `NUMERIC` decoder `decode_pg_numeric` + `PgAnyValue`/`PgExportValue`, 3-level `Database → Schema → Objects` metadata, cast-safe filters/mutations, Table Designer `CREATE`/`ALTER`, maintenance, `simple_query` execution + `CancelToken`, `EXPLAIN (FORMAT TEXT/JSON)` with `Seq Scan`/disk-sort warnings, `pg_stat_activity` Processlist + `pg_cancel_backend`/`pg_terminate_backend`).
+- **`sqlite.rs`**: Local SQLite driver using bundled `rusqlite` via `spawn_blocking` (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` in read-only mode, `PRAGMA database_list` / `table_info` / `index_list` / `foreign_key_list`, tables/views/triggers/DDL, filtered/sorted pagination, transactional inline editing, Table Designer with direct `ALTER TABLE` and transactional table-rebuild fallback, maintenance, `execute_statements`, `EXPLAIN QUERY PLAN` with scan/temp B-tree warnings).
+- **`mutate.rs`**: Parameterized transactional batch editor for MySQL/MariaDB (`INSERT` / `UPDATE` / `DELETE` with atomic commit/rollback) and human-readable SQL preview.
+- **`ddl.rs`**: Strict-validated MySQL/MariaDB `CREATE TABLE` and diff-based `ALTER TABLE` generator (safe `engine`/`charset`/`collation` identifiers, balanced/comment-free/backtick-free `column_type` with escape-aware quote tracking, safe allowlisted `DEFAULT` keywords and finite numeric literals, foreign-key drop-before-alter ordering).
+- **`manager.rs`**: Multi-engine `ConnectionManager` storing `ActiveConnection` (`DriverBackend::Mysql | Postgres | Sqlite`) with `connect_timeout_secs` enforcement and unified `CancelHandle` (`Mysql` `KILL QUERY <thread_id>` + `Postgres` `CancelToken::cancel_query`).
+- **`transfer.rs` & `transfer_multi.rs`**: Streaming import/export engine supporting CSV (`csv`), JSON/NDJSON (`serde_json`), Excel `.xlsx` (`rust_xlsxwriter` / `calamine`), and SQL dump/restore (`StreamingSqlSplitter` with `DELIMITER`, dollar-quote, and UTF-8 BOM/block-comment safety) across MySQL/MariaDB, PostgreSQL, and SQLite. CSV & NDJSON imports stream through a bounded `mpsc::channel(4)` in constant memory with dynamic placeholder batch clamping. Preserves full `BIGINT`/`DECIMAL`/binary precision, emits throttled `"transfer-progress"` events (with live `CountingWriter` byte counts for SQL dumps), and supports cooperative cancellation via `TransferManager`.
+- **`../navicat.rs`**: Pure-Rust Navicat `.ncx` XML parser (`quick-xml`, 16 MB size cap) and password decryptor (Navicat 12+ AES-128-CBC and Navicat 11 Blowfish) supporting `MySQL`, `MariaDB`, `PostgreSQL`, and `SQLite` (`DatabaseFileName`). Plaintext secrets are decrypted, zeroized, and re-encrypted into `LocalVault` strictly inside Rust IPC handlers.
 
 ### Precision & Wire-Protocol Safety
 
@@ -97,16 +103,14 @@ UI shortcuts use a `Mod` abstraction mapped to `⌘` on macOS and `Ctrl` on Wind
 
 ## 5. Live E2E Verification (No Committed Credentials)
 
-An env-driven `#[ignore]` integration test (`driver::mysql::tests::live_e2e_suite`) verifies plain/TLS ping, metadata, DDL, filtered/sorted pagination, precision-safe decoding, read-only guard, `KILL QUERY`, transactional mutations & rollback, Table Designer create/alter, and table maintenance against live servers, always dropping its temporary database afterward.
+Env-driven `#[ignore]` integration tests verify plain/TLS ping, metadata, DDL, filtered/sorted pagination, precision-safe decoding, read-only guard, query cancellation, transactional mutations & rollback, Table Designer create/alter, import/export, and table maintenance against live servers, always dropping temporary databases/schemas afterward:
+
+- MySQL / MariaDB (`driver::mysql::tests::live_e2e_suite`): `DBCAT_TEST_HOST`, `DBCAT_TEST_PORT`, `DBCAT_TEST_TYPE` (`mysql` or `mariadb`), `DBCAT_TEST_USER`, `DBCAT_TEST_PASS`.
+- PostgreSQL (`driver::postgres::tests::live_pg_e2e_suite`): `DBCAT_PG_HOST`, `DBCAT_PG_PORT`, `DBCAT_PG_USER`, `DBCAT_PG_PASS`.
 
 Pass target credentials strictly via per-command environment variables (never store them in the repo):
 
-- `DBCAT_TEST_HOST`
-- `DBCAT_TEST_PORT`
-- `DBCAT_TEST_TYPE` (`mysql` or `mariadb`)
-- `DBCAT_TEST_USER`
-- `DBCAT_TEST_PASS`
-
 ```powershell
 cargo test --manifest-path src-tauri/Cargo.toml live_e2e_suite -- --ignored --nocapture
+cargo test --manifest-path src-tauri/Cargo.toml live_pg_e2e_suite -- --ignored --nocapture
 ```

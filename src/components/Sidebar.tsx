@@ -10,6 +10,7 @@ import {
   Folder,
   FolderInput,
   KeyRound,
+  Layers,
   Loader2,
   Pencil,
   Plus,
@@ -26,11 +27,38 @@ import { dbCacheKey, tableCacheKey, useWorkbenchStore } from "@/store/workbench"
 
 type PendingDialog =
   | { kind: "delete_conn"; connId: string; name: string }
-  | { kind: "rename"; connId: string; db: string; table: string }
-  | { kind: "duplicate"; connId: string; db: string; table: string }
-  | { kind: "truncate"; connId: string; db: string; table: string }
-  | { kind: "drop_table"; connId: string; db: string; table: string }
-  | { kind: "drop_view"; connId: string; db: string; table: string };
+  | { kind: "rename"; connId: string; db: string; schema?: string; table: string }
+  | { kind: "duplicate"; connId: string; db: string; schema?: string; table: string }
+  | { kind: "truncate"; connId: string; db: string; schema?: string; table: string }
+  | { kind: "drop_table"; connId: string; db: string; schema?: string; table: string }
+  | { kind: "drop_view"; connId: string; db: string; schema?: string; table: string };
+
+function engineBadge(dbType: string): string {
+  switch (dbType) {
+    case "postgres":
+      return "PG";
+    case "sqlite":
+      return "SQLite";
+    case "mariadb":
+      return "Maria";
+    default:
+      return "MySQL";
+  }
+}
+
+function buildSelectTopSql(dbType: string, table: string, schema?: string): string {
+  if (dbType === "postgres") {
+    const sEsc = (schema ?? "public").replaceAll('"', '""');
+    const tEsc = table.replaceAll('"', '""');
+    return `SELECT * FROM "${sEsc}"."${tEsc}" LIMIT 100;\n`;
+  }
+  if (dbType === "sqlite") {
+    const tEsc = table.replaceAll('"', '""');
+    return `SELECT * FROM "${tEsc}" LIMIT 100;\n`;
+  }
+  const escaped = table.replaceAll("`", "``");
+  return `SELECT * FROM \`${escaped}\` LIMIT 100;\n`;
+}
 
 export function Sidebar() {
   const { t } = useI18n();
@@ -39,6 +67,7 @@ export function Sidebar() {
   const connections = useWorkbenchStore((s) => s.connections);
   const connectedIds = useWorkbenchStore((s) => s.connectedIds);
   const databasesByConn = useWorkbenchStore((s) => s.databasesByConn);
+  const schemasByDb = useWorkbenchStore((s) => s.schemasByDb);
   const objectsByDb = useWorkbenchStore((s) => s.objectsByDb);
   const columnsByTable = useWorkbenchStore((s) => s.columnsByTable);
   const indexesByTable = useWorkbenchStore((s) => s.indexesByTable);
@@ -49,6 +78,7 @@ export function Sidebar() {
   const connectAction = useWorkbenchStore((s) => s.connectAction);
   const disconnectAction = useWorkbenchStore((s) => s.disconnectAction);
   const loadDatabases = useWorkbenchStore((s) => s.loadDatabases);
+  const loadSchemas = useWorkbenchStore((s) => s.loadSchemas);
   const loadDatabaseObjects = useWorkbenchStore((s) => s.loadDatabaseObjects);
   const loadTableSchema = useWorkbenchStore((s) => s.loadTableSchema);
   const openQueryTab = useWorkbenchStore((s) => s.openQueryTab);
@@ -141,25 +171,58 @@ export function Sidebar() {
     }
   };
 
-  const handleToggleDb = async (connId: string, db: string) => {
-    const nodeKey = `db:${dbCacheKey(connId, db)}`;
+  const handleToggleDb = async (connId: string, db: string, isPostgres: boolean) => {
+    const dKey = dbCacheKey(connId, db);
+    const nodeKey = `db:${dKey}`;
     const isOpen = !!expanded[nodeKey];
     toggleNode(nodeKey);
-    if (!isOpen && !objectsByDb[dbCacheKey(connId, db)]) {
+    if (!isOpen) {
+      if (isPostgres) {
+        if (!schemasByDb[dKey]) {
+          await withLoading(nodeKey, async () => {
+            const schemas = await loadSchemas(connId, db);
+            if (schemas.includes("public")) {
+              const pubKey = dbCacheKey(connId, db, "public");
+              setExpanded((prev) => ({ ...prev, [`sch:${pubKey}`]: true }));
+              if (!objectsByDb[pubKey]) {
+                await loadDatabaseObjects(connId, db, "public");
+              }
+            }
+          });
+        }
+      } else if (!objectsByDb[dKey]) {
+        await withLoading(nodeKey, async () => {
+          await loadDatabaseObjects(connId, db);
+        });
+      }
+    }
+  };
+
+  const handleToggleSchema = async (connId: string, db: string, schema: string) => {
+    const sKey = dbCacheKey(connId, db, schema);
+    const nodeKey = `sch:${sKey}`;
+    const isOpen = !!expanded[nodeKey];
+    toggleNode(nodeKey);
+    if (!isOpen && !objectsByDb[sKey]) {
       await withLoading(nodeKey, async () => {
-        await loadDatabaseObjects(connId, db);
+        await loadDatabaseObjects(connId, db, schema);
       });
     }
   };
 
-  const handleToggleTable = async (connId: string, db: string, table: string) => {
-    const key = tableCacheKey(connId, db, table);
+  const handleToggleTable = async (
+    connId: string,
+    db: string,
+    table: string,
+    schema?: string,
+  ) => {
+    const key = tableCacheKey(connId, db, table, schema);
     const nodeKey = `tbl:${key}`;
     const isOpen = !!expanded[nodeKey];
     toggleNode(nodeKey);
     if (!isOpen && !columnsByTable[key]) {
       await withLoading(nodeKey, async () => {
-        await loadTableSchema(connId, db, table);
+        await loadTableSchema(connId, db, table, schema);
       });
     }
   };
@@ -206,7 +269,7 @@ export function Sidebar() {
         label: t("sidebar.actionNewQuery"),
         onClick: () => openQueryTab({ connectionId: conn.id }),
       },
-      ...(isConnected
+      ...(isConnected && conn.db_type !== "sqlite"
         ? [
             {
               label: t("sidebar.actionProcesslist"),
@@ -228,53 +291,80 @@ export function Sidebar() {
     setCtxMenu({ x: e.clientX, y: e.clientY, items });
   };
 
-  const openDbContextMenu = (e: React.MouseEvent, connId: string, db: string) => {
+  const openDbContextMenu = (
+    e: React.MouseEvent,
+    connId: string,
+    db: string,
+    isPostgres: boolean,
+    schema?: string,
+  ) => {
     e.preventDefault();
     e.stopPropagation();
-    const dbNodeKey = `db:${dbCacheKey(connId, db)}`;
+    const cacheKey = dbCacheKey(connId, db, schema);
+    const nodeKey = schema ? `sch:${cacheKey}` : `db:${cacheKey}`;
     setCtxMenu({
       x: e.clientX,
       y: e.clientY,
       items: [
-        {
-          label: t("sidebar.ctxNewTable"),
-          onClick: () => openCreateTableTab(connId, db),
-        },
-        {
-          label: t("sidebar.actionNewQuery"),
-          onClick: () => openQueryTab({ connectionId: connId, database: db }),
-        },
-        {
-          label: t("sidebar.ctxExportSqlDump"),
-          dividerBefore: true,
-          onClick: () => {
-            const objs = objectsByDb[dbCacheKey(connId, db)];
-            openExportModal({
-              kind: "database",
-              connectionId: connId,
-              database: db,
-              tables: objs ? objs.tables.map((tbl) => tbl.name) : [],
-            });
-          },
-        },
-        {
-          label: t("sidebar.ctxImportSqlFile"),
-          onClick: () =>
-            openImportModal({
-              kind: "sql_file",
-              connectionId: connId,
-              database: db,
-            }),
-        },
-        {
-          label: t("sidebar.actionRefresh"),
-          dividerBefore: true,
-          onClick: () => {
-            void withLoading(dbNodeKey, async () => {
-              await loadDatabaseObjects(connId, db);
-            });
-          },
-        },
+        ...(isPostgres && !schema
+          ? [
+              {
+                label: t("sidebar.actionNewQuery"),
+                onClick: () => openQueryTab({ connectionId: connId, database: db }),
+              },
+              {
+                label: t("sidebar.actionRefresh"),
+                dividerBefore: true,
+                onClick: () => {
+                  void withLoading(nodeKey, async () => {
+                    await loadSchemas(connId, db);
+                  });
+                },
+              },
+            ]
+          : [
+              {
+                label: t("sidebar.ctxNewTable"),
+                onClick: () => openCreateTableTab(connId, db, schema),
+              },
+              {
+                label: t("sidebar.actionNewQuery"),
+                onClick: () => openQueryTab({ connectionId: connId, database: db, schema }),
+              },
+              {
+                label: t("sidebar.ctxExportSqlDump"),
+                dividerBefore: true,
+                onClick: () => {
+                  const objs = objectsByDb[cacheKey];
+                  openExportModal({
+                    kind: "database",
+                    connectionId: connId,
+                    database: db,
+                    schema,
+                    tables: objs ? objs.tables.map((tbl) => tbl.name) : [],
+                  });
+                },
+              },
+              {
+                label: t("sidebar.ctxImportSqlFile"),
+                onClick: () =>
+                  openImportModal({
+                    kind: "sql_file",
+                    connectionId: connId,
+                    database: db,
+                    schema,
+                  }),
+              },
+              {
+                label: t("sidebar.actionRefresh"),
+                dividerBefore: true,
+                onClick: () => {
+                  void withLoading(nodeKey, async () => {
+                    await loadDatabaseObjects(connId, db, schema);
+                  });
+                },
+              },
+            ]),
       ],
     });
   };
@@ -282,9 +372,11 @@ export function Sidebar() {
   const openTableContextMenu = (
     e: React.MouseEvent,
     connId: string,
+    dbType: string,
     db: string,
     table: string,
     isView: boolean,
+    schema?: string,
   ) => {
     e.preventDefault();
     e.stopPropagation();
@@ -292,7 +384,7 @@ export function Sidebar() {
       {
         label: t("sidebar.ctxOpenData"),
         onClick: () => {
-          void openTableTab(connId, db, table);
+          void openTableTab(connId, db, table, schema);
         },
       },
       ...(!isView
@@ -300,7 +392,7 @@ export function Sidebar() {
             {
               label: t("sidebar.ctxDesignTable"),
               onClick: () => {
-                void openDesignTableTab(connId, db, table);
+                void openDesignTableTab(connId, db, table, schema);
               },
             },
           ]
@@ -308,17 +400,17 @@ export function Sidebar() {
       {
         label: t("sidebar.actionShowDdl"),
         onClick: () => {
-          void openDdlTab(connId, db, table);
+          void openDdlTab(connId, db, table, schema);
         },
       },
       {
         label: t("sidebar.actionNewQuery"),
         onClick: () => {
-          const escaped = table.replaceAll("`", "``");
           openQueryTab({
             connectionId: connId,
             database: db,
-            initialSql: `SELECT * FROM \`${escaped}\` LIMIT 100;\n`,
+            schema,
+            initialSql: buildSelectTopSql(dbType, table, schema),
           });
         },
       },
@@ -330,6 +422,7 @@ export function Sidebar() {
             kind: "table",
             connectionId: connId,
             database: db,
+            schema,
             table,
           }),
       },
@@ -342,6 +435,7 @@ export function Sidebar() {
                   kind: "table",
                   connectionId: connId,
                   database: db,
+                  schema,
                   table,
                 }),
             },
@@ -354,22 +448,22 @@ export function Sidebar() {
         {
           label: t("sidebar.ctxDuplicate"),
           dividerBefore: true,
-          onClick: () => setPendingDialog({ kind: "duplicate", connId, db, table }),
+          onClick: () => setPendingDialog({ kind: "duplicate", connId, db, schema, table }),
         },
         {
           label: t("sidebar.ctxRename"),
-          onClick: () => setPendingDialog({ kind: "rename", connId, db, table }),
+          onClick: () => setPendingDialog({ kind: "rename", connId, db, schema, table }),
         },
         {
           label: t("sidebar.ctxTruncate"),
           danger: true,
           dividerBefore: true,
-          onClick: () => setPendingDialog({ kind: "truncate", connId, db, table }),
+          onClick: () => setPendingDialog({ kind: "truncate", connId, db, schema, table }),
         },
         {
           label: t("sidebar.ctxDropTable"),
           danger: true,
-          onClick: () => setPendingDialog({ kind: "drop_table", connId, db, table }),
+          onClick: () => setPendingDialog({ kind: "drop_table", connId, db, schema, table }),
         },
       );
     } else {
@@ -377,11 +471,248 @@ export function Sidebar() {
         label: t("sidebar.ctxDropView"),
         danger: true,
         dividerBefore: true,
-        onClick: () => setPendingDialog({ kind: "drop_view", connId, db, table }),
+        onClick: () => setPendingDialog({ kind: "drop_view", connId, db, schema, table }),
       });
     }
 
     setCtxMenu({ x: e.clientX, y: e.clientY, items });
+  };
+
+  const renderObjectFolders = (
+    connId: string,
+    dbType: string,
+    db: string,
+    schema?: string,
+  ) => {
+    const scopeKey = dbCacheKey(connId, db, schema);
+    const objs = objectsByDb[scopeKey];
+    if (!objs) return null;
+    const isPostgres = dbType === "postgres";
+    const isSqlite = dbType === "sqlite";
+    const tablesFolderKey = `folder:t:${scopeKey}`;
+    const viewsFolderKey = `folder:v:${scopeKey}`;
+    const routinesFolderKey = `folder:r:${scopeKey}`;
+    const isTablesOpen = expanded[tablesFolderKey] ?? true;
+    const isViewsOpen = expanded[viewsFolderKey] ?? false;
+    const isRoutinesOpen = expanded[routinesFolderKey] ?? false;
+
+    return (
+      <div
+        className="ml-3.5 space-y-0.5 border-l pl-1.5"
+        style={{ borderColor: "var(--border-subtle)" }}
+      >
+        {/* Tables Folder */}
+        <div
+          className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
+          style={{ color: "var(--text-secondary)" }}
+          onClick={() => toggleNode(tablesFolderKey)}
+          onContextMenu={(e) => openDbContextMenu(e, connId, db, isPostgres, schema)}
+        >
+          {isTablesOpen ? (
+            <ChevronDown className="h-3 w-3 opacity-60" />
+          ) : (
+            <ChevronRight className="h-3 w-3 opacity-60" />
+          )}
+          <Folder className="h-3.5 w-3.5 opacity-70" />
+          <span>{t("sidebar.tables")}</span>
+          <span className="ml-auto font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+            {objs.tables.length}
+          </span>
+        </div>
+        {isTablesOpen && (
+          <ul className="ml-3 space-y-0.5">
+            {objs.tables.length === 0 ? (
+              <li className="px-2 py-0.5 text-[11px]" style={{ color: "var(--text-muted)" }}>
+                {t("sidebar.none")}
+              </li>
+            ) : (
+              objs.tables.map((tbl) => {
+                const tKey = tableCacheKey(connId, db, tbl.name, schema);
+                const tNodeKey = `tbl:${tKey}`;
+                const isTOpen = !!expanded[tNodeKey];
+                const isTLoading = !!loadingNodes[tNodeKey];
+                const cols = columnsByTable[tKey];
+                const idxs = indexesByTable[tKey];
+                return (
+                  <li key={tbl.name}>
+                    <div
+                      className="group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
+                      onClick={() => {
+                        void openTableTab(connId, db, tbl.name, schema);
+                      }}
+                      onContextMenu={(e) =>
+                        openTableContextMenu(e, connId, dbType, db, tbl.name, false, schema)
+                      }
+                    >
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleToggleTable(connId, db, tbl.name, schema);
+                        }}
+                        className="flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center opacity-70 hover:opacity-100"
+                      >
+                        {isTLoading ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : isTOpen ? (
+                          <ChevronDown className="h-3 w-3" />
+                        ) : (
+                          <ChevronRight className="h-3 w-3" />
+                        )}
+                      </button>
+                      <Table2 className="h-3.5 w-3.5 shrink-0 opacity-80" />
+                      <span className="truncate font-mono">{tbl.name}</span>
+                      <button
+                        type="button"
+                        title={t("sidebar.actionShowDdl")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void openDdlTab(connId, db, tbl.name, schema);
+                        }}
+                        className={`ml-auto hidden group-hover:flex ${iconBtnClass}`}
+                      >
+                        <FileCode2 className="h-3 w-3" />
+                      </button>
+                    </div>
+                    {isTOpen && (cols || idxs) && (
+                      <div className="ml-5 space-y-0.5 py-0.5 font-mono text-[11px]">
+                        {cols && cols.length > 0 && (
+                          <>
+                            <div
+                              className="flex items-center gap-1 px-1 pt-0.5 font-sans text-[10px] uppercase"
+                              style={{ color: "var(--text-muted)" }}
+                            >
+                              <Columns3 className="h-3 w-3" />
+                              {t("sidebar.columns")}
+                            </div>
+                            {cols.map((col) => (
+                              <div key={col.name} className="flex items-center gap-1.5 px-1.5 py-0.5">
+                                {col.column_key === "PRI" && (
+                                  <KeyRound
+                                    className="h-3 w-3 shrink-0"
+                                    style={{ color: "var(--warning)" }}
+                                  />
+                                )}
+                                <span className="truncate">{col.name}</span>
+                                <span
+                                  className="ml-auto shrink-0 text-[10px]"
+                                  style={{ color: "var(--text-muted)" }}
+                                >
+                                  {col.data_type}
+                                </span>
+                              </div>
+                            ))}
+                          </>
+                        )}
+                        {idxs && idxs.length > 0 && (
+                          <>
+                            <div
+                              className="flex items-center gap-1 px-1 pt-1 font-sans text-[10px] uppercase"
+                              style={{ color: "var(--text-muted)" }}
+                            >
+                              {t("sidebar.indexes")}
+                            </div>
+                            {idxs.map((idx) => (
+                              <div key={idx.name} className="flex items-center gap-1.5 px-1.5 py-0.5">
+                                <span className="truncate">{idx.name}</span>
+                                <span
+                                  className="ml-auto shrink-0 text-[10px]"
+                                  style={{ color: "var(--text-muted)" }}
+                                >
+                                  {idx.non_unique ? "IDX" : "UNQ"}
+                                </span>
+                              </div>
+                            ))}
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </li>
+                );
+              })
+            )}
+          </ul>
+        )}
+
+        {/* Views Folder */}
+        {objs.views.length > 0 && (
+          <>
+            <div
+              className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
+              style={{ color: "var(--text-secondary)" }}
+              onClick={() => toggleNode(viewsFolderKey)}
+            >
+              {isViewsOpen ? (
+                <ChevronDown className="h-3 w-3 opacity-60" />
+              ) : (
+                <ChevronRight className="h-3 w-3 opacity-60" />
+              )}
+              <Eye className="h-3.5 w-3.5 opacity-70" />
+              <span>{t("sidebar.views")}</span>
+              <span className="ml-auto font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                {objs.views.length}
+              </span>
+            </div>
+            {isViewsOpen && (
+              <ul className="ml-5 space-y-0.5">
+                {objs.views.map((v) => (
+                  <li
+                    key={v.name}
+                    className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 font-mono text-xs hover:bg-white/5"
+                    onClick={() => {
+                      void openTableTab(connId, db, v.name, schema);
+                    }}
+                    onContextMenu={(e) =>
+                      openTableContextMenu(e, connId, dbType, db, v.name, true, schema)
+                    }
+                  >
+                    <Eye className="h-3 w-3 shrink-0 opacity-70" />
+                    <span className="truncate">{v.name}</span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
+        )}
+
+        {/* Routines / Triggers Folder */}
+        {objs.routines.length > 0 && (
+          <>
+            <div
+              className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
+              style={{ color: "var(--text-secondary)" }}
+              onClick={() => toggleNode(routinesFolderKey)}
+            >
+              {isRoutinesOpen ? (
+                <ChevronDown className="h-3 w-3 opacity-60" />
+              ) : (
+                <ChevronRight className="h-3 w-3 opacity-60" />
+              )}
+              <FileCode2 className="h-3.5 w-3.5 opacity-70" />
+              <span>{isSqlite ? t("sidebar.triggers") : t("sidebar.routines")}</span>
+              <span className="ml-auto font-mono text-[10px]" style={{ color: "var(--text-muted)" }}>
+                {objs.routines.length}
+              </span>
+            </div>
+            {isRoutinesOpen && (
+              <ul className="ml-5 space-y-0.5">
+                {objs.routines.map((r) => (
+                  <li
+                    key={`${r.routine_type}:${r.name}`}
+                    className="flex items-center gap-1.5 px-1.5 py-0.5 font-mono text-xs"
+                  >
+                    <span className="truncate">{r.name}</span>
+                    <span className="ml-auto text-[10px]" style={{ color: "var(--text-muted)" }}>
+                      {r.routine_type}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </>
+        )}
+      </div>
+    );
   };
 
   const iconBtnClass =
@@ -501,6 +832,15 @@ export function Sidebar() {
                       }}
                     />
                     <span className="truncate font-medium">{conn.name}</span>
+                    <span
+                      className="rounded px-1 font-mono text-[9px] font-medium opacity-70"
+                      style={{
+                        backgroundColor: "var(--bg-elevated)",
+                        color: "var(--text-muted)",
+                      }}
+                    >
+                      {engineBadge(conn.db_type)}
+                    </span>
                     {conn.read_only && (
                       <span
                         className="rounded px-1 text-[10px] font-medium"
@@ -548,14 +888,16 @@ export function Sidebar() {
                       </button>
                       {isConnected && (
                         <>
-                          <button
-                            type="button"
-                            title={t("sidebar.actionProcesslist")}
-                            onClick={() => openProcesslistModal(conn.id)}
-                            className={iconBtnClass}
-                          >
-                            <Activity className="h-3 w-3" />
-                          </button>
+                          {conn.db_type !== "sqlite" && (
+                            <button
+                              type="button"
+                              title={t("sidebar.actionProcesslist")}
+                              onClick={() => openProcesslistModal(conn.id)}
+                              className={iconBtnClass}
+                            >
+                              <Activity className="h-3 w-3" />
+                            </button>
+                          )}
                           <button
                             type="button"
                             title={t("sidebar.actionDisconnect")}
@@ -605,26 +947,21 @@ export function Sidebar() {
                       style={{ borderColor: "var(--border-subtle)" }}
                     >
                       {dbs.map((db) => {
+                        const isPostgres = conn.db_type === "postgres";
                         const dKey = dbCacheKey(conn.id, db);
                         const dbNodeKey = `db:${dKey}`;
                         const isDbOpen = !!expanded[dbNodeKey];
                         const isDbLoading = !!loadingNodes[dbNodeKey];
-                        const objs = objectsByDb[dKey];
-                        const tablesFolderKey = `folder:t:${dKey}`;
-                        const viewsFolderKey = `folder:v:${dKey}`;
-                        const routinesFolderKey = `folder:r:${dKey}`;
-                        const isTablesOpen = expanded[tablesFolderKey] ?? true;
-                        const isViewsOpen = expanded[viewsFolderKey] ?? false;
-                        const isRoutinesOpen = expanded[routinesFolderKey] ?? false;
+                        const schemas = schemasByDb[dKey] ?? [];
 
                         return (
                           <li key={db}>
                             <div
                               className="group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 hover:bg-white/5"
                               onClick={() => {
-                                void handleToggleDb(conn.id, db);
+                                void handleToggleDb(conn.id, db, isPostgres);
                               }}
-                              onContextMenu={(e) => openDbContextMenu(e, conn.id, db)}
+                              onContextMenu={(e) => openDbContextMenu(e, conn.id, db, isPostgres)}
                             >
                               {isDbLoading ? (
                                 <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
@@ -643,14 +980,16 @@ export function Sidebar() {
                                 className="ml-auto hidden items-center gap-0.5 group-hover:flex"
                                 onClick={(e) => e.stopPropagation()}
                               >
-                                <button
-                                  type="button"
-                                  title={t("sidebar.ctxNewTable")}
-                                  onClick={() => openCreateTableTab(conn.id, db)}
-                                  className={iconBtnClass}
-                                >
-                                  <Plus className="h-3 w-3" />
-                                </button>
+                                {!isPostgres && (
+                                  <button
+                                    type="button"
+                                    title={t("sidebar.ctxNewTable")}
+                                    onClick={() => openCreateTableTab(conn.id, db)}
+                                    className={iconBtnClass}
+                                  >
+                                    <Plus className="h-3 w-3" />
+                                  </button>
+                                )}
                                 <button
                                   type="button"
                                   title={t("sidebar.actionNewQuery")}
@@ -666,7 +1005,8 @@ export function Sidebar() {
                                   title={t("sidebar.actionRefresh")}
                                   onClick={() => {
                                     void withLoading(dbNodeKey, async () => {
-                                      await loadDatabaseObjects(conn.id, db);
+                                      if (isPostgres) await loadSchemas(conn.id, db);
+                                      else await loadDatabaseObjects(conn.id, db);
                                     });
                                   }}
                                   className={iconBtnClass}
@@ -676,244 +1016,90 @@ export function Sidebar() {
                               </div>
                             </div>
 
-                            {isDbOpen && objs && (
-                              <div
+                            {isDbOpen && isPostgres && (
+                              <ul
                                 className="ml-3.5 space-y-0.5 border-l pl-1.5"
                                 style={{ borderColor: "var(--border-subtle)" }}
                               >
-                                {/* Tables Folder */}
-                                <div
-                                  className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
-                                  style={{ color: "var(--text-secondary)" }}
-                                  onClick={() => toggleNode(tablesFolderKey)}
-                                  onContextMenu={(e) => openDbContextMenu(e, conn.id, db)}
-                                >
-                                  {isTablesOpen ? (
-                                    <ChevronDown className="h-3 w-3 opacity-60" />
-                                  ) : (
-                                    <ChevronRight className="h-3 w-3 opacity-60" />
-                                  )}
-                                  <Folder className="h-3.5 w-3.5 opacity-70" />
-                                  <span>{t("sidebar.tables")}</span>
-                                  <span
-                                    className="ml-auto font-mono text-[10px]"
-                                    style={{ color: "var(--text-muted)" }}
-                                  >
-                                    {objs.tables.length}
-                                  </span>
-                                </div>
-                                {isTablesOpen && (
-                                  <ul className="ml-3 space-y-0.5">
-                                    {objs.tables.length === 0 ? (
-                                      <li
-                                        className="px-2 py-0.5 text-[11px]"
-                                        style={{ color: "var(--text-muted)" }}
+                                {schemas.map((sch) => {
+                                  const sKey = dbCacheKey(conn.id, db, sch);
+                                  const schNodeKey = `sch:${sKey}`;
+                                  const isSchOpen = !!expanded[schNodeKey];
+                                  const isSchLoading = !!loadingNodes[schNodeKey];
+                                  return (
+                                    <li key={sch}>
+                                      <div
+                                        className="group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 hover:bg-white/5"
+                                        onClick={() => {
+                                          void handleToggleSchema(conn.id, db, sch);
+                                        }}
+                                        onContextMenu={(e) =>
+                                          openDbContextMenu(e, conn.id, db, true, sch)
+                                        }
                                       >
-                                        {t("sidebar.none")}
-                                      </li>
-                                    ) : (
-                                      objs.tables.map((tbl) => {
-                                        const tKey = tableCacheKey(conn.id, db, tbl.name);
-                                        const tNodeKey = `tbl:${tKey}`;
-                                        const isTOpen = !!expanded[tNodeKey];
-                                        const isTLoading = !!loadingNodes[tNodeKey];
-                                        const cols = columnsByTable[tKey];
-                                        const idxs = indexesByTable[tKey];
-                                        return (
-                                          <li key={tbl.name}>
-                                            <div
-                                              className="group flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
-                                              onClick={() => {
-                                                void openTableTab(conn.id, db, tbl.name);
-                                              }}
-                                              onContextMenu={(e) =>
-                                                openTableContextMenu(e, conn.id, db, tbl.name, false)
-                                              }
-                                            >
-                                              <button
-                                                type="button"
-                                                onClick={(e) => {
-                                                  e.stopPropagation();
-                                                  void handleToggleTable(conn.id, db, tbl.name);
-                                                }}
-                                                className="flex h-4 w-4 shrink-0 cursor-pointer items-center justify-center opacity-70 hover:opacity-100"
-                                              >
-                                                {isTLoading ? (
-                                                  <Loader2 className="h-3 w-3 animate-spin" />
-                                                ) : isTOpen ? (
-                                                  <ChevronDown className="h-3 w-3" />
-                                                ) : (
-                                                  <ChevronRight className="h-3 w-3" />
-                                                )}
-                                              </button>
-                                              <Table2 className="h-3.5 w-3.5 shrink-0 opacity-80" />
-                                              <span className="truncate font-mono">{tbl.name}</span>
-                                              <button
-                                                type="button"
-                                                title={t("sidebar.actionShowDdl")}
-                                                onClick={(e) => {
-                                                  e.stopPropagation();
-                                                  void openDdlTab(conn.id, db, tbl.name);
-                                                }}
-                                                className={`ml-auto hidden group-hover:flex ${iconBtnClass}`}
-                                              >
-                                                <FileCode2 className="h-3 w-3" />
-                                              </button>
-                                            </div>
-                                            {isTOpen && (cols || idxs) && (
-                                              <div className="ml-5 space-y-0.5 py-0.5 font-mono text-[11px]">
-                                                {cols && cols.length > 0 && (
-                                                  <>
-                                                    <div
-                                                      className="flex items-center gap-1 px-1 pt-0.5 font-sans text-[10px] uppercase"
-                                                      style={{ color: "var(--text-muted)" }}
-                                                    >
-                                                      <Columns3 className="h-3 w-3" />
-                                                      {t("sidebar.columns")}
-                                                    </div>
-                                                    {cols.map((col) => (
-                                                      <div
-                                                        key={col.name}
-                                                        className="flex items-center gap-1.5 px-1.5 py-0.5"
-                                                      >
-                                                        {col.column_key === "PRI" && (
-                                                          <KeyRound
-                                                            className="h-3 w-3 shrink-0"
-                                                            style={{ color: "var(--warning)" }}
-                                                          />
-                                                        )}
-                                                        <span className="truncate">{col.name}</span>
-                                                        <span
-                                                          className="ml-auto shrink-0 text-[10px]"
-                                                          style={{ color: "var(--text-muted)" }}
-                                                        >
-                                                          {col.data_type}
-                                                        </span>
-                                                      </div>
-                                                    ))}
-                                                  </>
-                                                )}
-                                                {idxs && idxs.length > 0 && (
-                                                  <>
-                                                    <div
-                                                      className="flex items-center gap-1 px-1 pt-1 font-sans text-[10px] uppercase"
-                                                      style={{ color: "var(--text-muted)" }}
-                                                    >
-                                                      {t("sidebar.indexes")}
-                                                    </div>
-                                                    {idxs.map((idx) => (
-                                                      <div
-                                                        key={idx.name}
-                                                        className="flex items-center gap-1.5 px-1.5 py-0.5"
-                                                      >
-                                                        <span className="truncate">{idx.name}</span>
-                                                        <span
-                                                          className="ml-auto shrink-0 text-[10px]"
-                                                          style={{ color: "var(--text-muted)" }}
-                                                        >
-                                                          {idx.non_unique ? "IDX" : "UNQ"}
-                                                        </span>
-                                                      </div>
-                                                    ))}
-                                                  </>
-                                                )}
-                                              </div>
-                                            )}
-                                          </li>
-                                        );
-                                      })
-                                    )}
-                                  </ul>
-                                )}
-
-                                {/* Views Folder */}
-                                {objs.views.length > 0 && (
-                                  <>
-                                    <div
-                                      className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
-                                      style={{ color: "var(--text-secondary)" }}
-                                      onClick={() => toggleNode(viewsFolderKey)}
-                                    >
-                                      {isViewsOpen ? (
-                                        <ChevronDown className="h-3 w-3 opacity-60" />
-                                      ) : (
-                                        <ChevronRight className="h-3 w-3 opacity-60" />
-                                      )}
-                                      <Eye className="h-3.5 w-3.5 opacity-70" />
-                                      <span>{t("sidebar.views")}</span>
-                                      <span
-                                        className="ml-auto font-mono text-[10px]"
-                                        style={{ color: "var(--text-muted)" }}
-                                      >
-                                        {objs.views.length}
-                                      </span>
-                                    </div>
-                                    {isViewsOpen && (
-                                      <ul className="ml-5 space-y-0.5">
-                                        {objs.views.map((v) => (
-                                          <li
-                                            key={v.name}
-                                            className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 font-mono text-xs hover:bg-white/5"
-                                            onClick={() => {
-                                              void openTableTab(conn.id, db, v.name);
-                                            }}
-                                            onContextMenu={(e) =>
-                                              openTableContextMenu(e, conn.id, db, v.name, true)
+                                        {isSchLoading ? (
+                                          <Loader2 className="h-3 w-3 shrink-0 animate-spin" />
+                                        ) : isSchOpen ? (
+                                          <ChevronDown className="h-3 w-3 shrink-0 opacity-70" />
+                                        ) : (
+                                          <ChevronRight className="h-3 w-3 shrink-0 opacity-70" />
+                                        )}
+                                        <Layers
+                                          className="h-3.5 w-3.5 shrink-0 opacity-80"
+                                          style={{ color: "var(--accent)" }}
+                                        />
+                                        <span className="truncate font-mono text-xs">{sch}</span>
+                                        <div
+                                          className="ml-auto hidden items-center gap-0.5 group-hover:flex"
+                                          onClick={(e) => e.stopPropagation()}
+                                        >
+                                          <button
+                                            type="button"
+                                            title={t("sidebar.ctxNewTable")}
+                                            onClick={() => openCreateTableTab(conn.id, db, sch)}
+                                            className={iconBtnClass}
+                                          >
+                                            <Plus className="h-3 w-3" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            title={t("sidebar.actionNewQuery")}
+                                            onClick={() =>
+                                              openQueryTab({
+                                                connectionId: conn.id,
+                                                database: db,
+                                                schema: sch,
+                                              })
                                             }
+                                            className={iconBtnClass}
                                           >
-                                            <Eye className="h-3 w-3 shrink-0 opacity-70" />
-                                            <span className="truncate">{v.name}</span>
-                                          </li>
-                                        ))}
-                                      </ul>
-                                    )}
-                                  </>
-                                )}
-
-                                {/* Routines Folder */}
-                                {objs.routines.length > 0 && (
-                                  <>
-                                    <div
-                                      className="flex cursor-pointer items-center gap-1.5 rounded px-1.5 py-1 text-xs hover:bg-white/5"
-                                      style={{ color: "var(--text-secondary)" }}
-                                      onClick={() => toggleNode(routinesFolderKey)}
-                                    >
-                                      {isRoutinesOpen ? (
-                                        <ChevronDown className="h-3 w-3 opacity-60" />
-                                      ) : (
-                                        <ChevronRight className="h-3 w-3 opacity-60" />
-                                      )}
-                                      <FileCode2 className="h-3.5 w-3.5 opacity-70" />
-                                      <span>{t("sidebar.routines")}</span>
-                                      <span
-                                        className="ml-auto font-mono text-[10px]"
-                                        style={{ color: "var(--text-muted)" }}
-                                      >
-                                        {objs.routines.length}
-                                      </span>
-                                    </div>
-                                    {isRoutinesOpen && (
-                                      <ul className="ml-5 space-y-0.5">
-                                        {objs.routines.map((r) => (
-                                          <li
-                                            key={`${r.routine_type}:${r.name}`}
-                                            className="flex items-center gap-1.5 px-1.5 py-0.5 font-mono text-xs"
+                                            <FileCode2 className="h-3 w-3" />
+                                          </button>
+                                          <button
+                                            type="button"
+                                            title={t("sidebar.actionRefresh")}
+                                            onClick={() => {
+                                              void withLoading(schNodeKey, async () => {
+                                                await loadDatabaseObjects(conn.id, db, sch);
+                                              });
+                                            }}
+                                            className={iconBtnClass}
                                           >
-                                            <span className="truncate">{r.name}</span>
-                                            <span
-                                              className="ml-auto text-[10px]"
-                                              style={{ color: "var(--text-muted)" }}
-                                            >
-                                              {r.routine_type}
-                                            </span>
-                                          </li>
-                                        ))}
-                                      </ul>
-                                    )}
-                                  </>
-                                )}
-                              </div>
+                                            <RefreshCw className="h-3 w-3" />
+                                          </button>
+                                        </div>
+                                      </div>
+                                      {isSchOpen &&
+                                        renderObjectFolders(conn.id, conn.db_type, db, sch)}
+                                    </li>
+                                  );
+                                })}
+                              </ul>
                             )}
+
+                            {isDbOpen &&
+                              !isPostgres &&
+                              renderObjectFolders(conn.id, conn.db_type, db)}
                           </li>
                         );
                       })}
@@ -968,6 +1154,7 @@ export function Sidebar() {
               pendingDialog.db,
               pendingDialog.table,
               { kind: "rename", new_name: newName },
+              pendingDialog.schema,
             );
             setPendingDialog(null);
           }}
@@ -988,6 +1175,7 @@ export function Sidebar() {
               pendingDialog.db,
               pendingDialog.table,
               { kind: "duplicate", new_name: newName, with_data: withData },
+              pendingDialog.schema,
             );
             setPendingDialog(null);
           }}
@@ -1006,6 +1194,7 @@ export function Sidebar() {
               pendingDialog.db,
               pendingDialog.table,
               { kind: "truncate" },
+              pendingDialog.schema,
             );
             setPendingDialog(null);
           }}
@@ -1024,6 +1213,7 @@ export function Sidebar() {
               pendingDialog.db,
               pendingDialog.table,
               { kind: "drop_table" },
+              pendingDialog.schema,
             );
             setPendingDialog(null);
           }}
@@ -1042,6 +1232,7 @@ export function Sidebar() {
               pendingDialog.db,
               pendingDialog.table,
               { kind: "drop_view" },
+              pendingDialog.schema,
             );
             setPendingDialog(null);
           }}

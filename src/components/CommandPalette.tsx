@@ -158,20 +158,22 @@ export function CommandPalette() {
     }
 
     for (const [cacheKey, objs] of Object.entries(objectsByDb)) {
-      const sepIdx = cacheKey.indexOf("::");
-      if (sepIdx === -1) continue;
-      const connId = cacheKey.slice(0, sepIdx);
-      const db = cacheKey.slice(sepIdx + 2);
+      const parts = cacheKey.split("::");
+      if (parts.length < 2) continue;
+      const connId = parts[0];
+      const db = parts[1];
+      const schema = parts.length >= 3 ? parts.slice(2).join("::") : undefined;
       const cName = connMap.get(connId)?.name ?? connId;
+      const scopeLabel = schema ? `${db}.${schema}` : db;
       for (const tbl of objs.tables) {
         out.push({
           id: `tbl-${cacheKey}-${tbl.name}`,
           category: t("palette.catTables"),
           label: tbl.name,
-          hint: `${cName} / ${db}`,
+          hint: `${cName} / ${scopeLabel}`,
           icon: <Table2 className="h-3.5 w-3.5" />,
           run: () => {
-            void openTableTab(connId, db, tbl.name);
+            void openTableTab(connId, db, tbl.name, schema);
           },
         });
       }
@@ -180,10 +182,10 @@ export function CommandPalette() {
           id: `view-${cacheKey}-${v.name}`,
           category: t("palette.catTables"),
           label: v.name,
-          hint: `${cName} / ${db} (VIEW)`,
+          hint: `${cName} / ${scopeLabel} (VIEW)`,
           icon: <Eye className="h-3.5 w-3.5" />,
           run: () => {
-            void openTableTab(connId, db, v.name);
+            void openTableTab(connId, db, v.name, schema);
           },
         });
       }

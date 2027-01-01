@@ -80,7 +80,7 @@ export function ExportModal() {
       } else {
         setDbTables([]);
         setSelectedTables({});
-        void listDatabaseObjects(target.connectionId, target.database)
+        void listDatabaseObjects(target.connectionId, target.database, target.schema ?? null)
           .then((objs) => {
             const names = objs.tables.map((tbl) => tbl.name);
             setDbTables(names);
@@ -184,6 +184,7 @@ export function ExportModal() {
         res = await exportTable({
           connectionId: target.connectionId,
           database: target.database,
+          schema: target.schema ?? null,
           table: target.table,
           filters: target.filters ?? null,
           sort: target.sort ?? null,
@@ -195,6 +196,7 @@ export function ExportModal() {
         res = await exportQuery({
           connectionId: target.connectionId,
           database: target.database ?? null,
+          schema: target.schema ?? null,
           sql: target.sql,
           options,
           outputPath: outputPath.trim(),
@@ -205,6 +207,7 @@ export function ExportModal() {
         res = await exportDatabaseSql({
           connectionId: target.connectionId,
           database: target.database,
+          schema: target.schema ?? null,
           tables: chosen,
           options,
           outputPath: outputPath.trim(),
