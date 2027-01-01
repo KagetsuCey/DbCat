@@ -61,7 +61,8 @@ export function TopBar() {
   const openSecurityModal = useWorkbenchStore((s) => s.openSecurityModal);
   const openMcpModal = useWorkbenchStore((s) => s.openMcpModal);
   const mcpRunning = useWorkbenchStore((s) => s.mcpRunning);
-  const openAiAssistantModal = useWorkbenchStore((s) => s.openAiAssistantModal);
+  const aiSidebarOpen = useWorkbenchStore((s) => s.aiSidebarOpen);
+  const toggleAiSidebar = useWorkbenchStore((s) => s.toggleAiSidebar);
   const openCommandPalette = useWorkbenchStore((s) => s.openCommandPalette);
   const openSnippetsModal = useWorkbenchStore((s) => s.openSnippetsModal);
   const openTaskProfilesModal = useWorkbenchStore((s) => s.openTaskProfilesModal);
@@ -283,12 +284,12 @@ export function TopBar() {
 
         <button
           type="button"
-          onClick={() => openAiAssistantModal({ task: "generate_sql" })}
-          title={t("topBar.aiAssistant")}
+          onClick={toggleAiSidebar}
+          title={t("topBar.aiCopilotSidebar")}
           className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md border"
           style={{
-            color: "var(--accent)",
-            backgroundColor: "var(--accent-soft)",
+            color: aiSidebarOpen ? "var(--accent-fg)" : "var(--accent)",
+            backgroundColor: aiSidebarOpen ? "var(--accent)" : "var(--accent-soft)",
             borderColor: "var(--accent-border)",
           }}
         >

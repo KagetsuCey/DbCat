@@ -52,11 +52,15 @@ const UsersPrivilegesModal = lazy(() =>
 const WorkspaceBundleModal = lazy(() =>
   import("@/components/WorkspaceBundleModal").then((m) => ({ default: m.WorkspaceBundleModal })),
 );
+const AiCopilotSidebar = lazy(() =>
+  import("@/components/AiCopilotSidebar").then((m) => ({ default: m.AiCopilotSidebar })),
+);
 
 export function App() {
   const hydrate = useWorkbenchStore((s) => s.hydrate);
   const sidebarCollapsed = useWorkbenchStore((s) => s.sidebarCollapsed);
   const bottomPanelOpen = useWorkbenchStore((s) => s.bottomPanelOpen);
+  const aiSidebarOpen = useWorkbenchStore((s) => s.aiSidebarOpen);
   const vaultStatus = useWorkbenchStore((s) => s.vaultStatus);
 
   useEffect(() => {
@@ -113,6 +117,11 @@ export function App() {
           <TabWorkspace />
           {bottomPanelOpen && <BottomPanel />}
         </div>
+        {aiSidebarOpen && (
+          <Suspense fallback={null}>
+            <AiCopilotSidebar />
+          </Suspense>
+        )}
       </main>
       <StatusBar />
       <ConnectionModal />

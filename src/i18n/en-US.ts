@@ -1005,6 +1005,18 @@ export const enUS = {
   "bundle.importSuccess": "Imported {conns} connections, {snippets} snippets, {tasks} tasks ({skipped} skipped).",
   "bundle.exportToast": "Workspace config exported.",
   "bundle.importToast": "Workspace config imported.",
+  "topBar.aiCopilotSidebar": "Toggle AI Copilot Sidebar",
+  "palette.actionAiCopilotSidebar": "Toggle AI Copilot Sidebar",
+  "ai.taskChat": "Multi-Turn Chat",
+  "ai.copilotTitle": "AI Copilot",
+  "ai.newChat": "New Chat",
+  "ai.includeActiveSql": "Include active SQL",
+  "ai.copilotEmptyHint": "Ask questions, generate queries (incl. ClickHouse, PostgreSQL, MySQL, SQL Server, MongoDB, Redis), and refine them across multiple turns.",
+  "ai.copilotPlaceholder": "Ask a follow-up question... (Enter to send, Shift+Enter for newline)",
+  "ai.thinking": "Thinking...",
+  "ai.sendBtn": "Send",
+  "ai.openInNewTab": "New Tab",
+  "ai.schemaTablesUsed": "{count} table(s) metadata",
 } as const;
 
 export type MessageKey = keyof typeof enUS;

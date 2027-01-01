@@ -112,9 +112,9 @@
 - [x] Users & Privileges management UI (`driver/users.rs` + `UsersPrivilegesModal` for MySQL / MariaDB / PostgreSQL / SQL Server with masked SQL preview, strict privilege allowlists, protected system account guards, and read-only enforcement).
 - [x] Sanitized / master-password-encrypted Workspace Config Export/Import bundle (`workspace_bundle.rs` + `WorkspaceBundleModal` using Argon2id + ChaCha20-Poly1305, strict settings allowlist excluding AI/MCP tokens & session drafts, preview, and `skip`/`overwrite` conflict resolution preserving local secrets on sanitized imports).
 
-### Milestone P6 — AI Copilot & MCP Expansion (Planned)
-- [ ] Multi-turn conversational AI sidebar with ClickHouse dialect & follow-up context.
-- [ ] Extended MCP read-only inspection tools (e.g., `list_table_indexes`).
+### Milestone P6 — AI Copilot & MCP Expansion (Completed)
+- [x] Multi-turn conversational AI sidebar (`AiCopilotSidebar`, `AiTaskKind::Chat`, rolling 20-turn history normalized across OpenAI/Ollama/Anthropic/Gemini) with ClickHouse dialect instructions & index (`PRIMARY KEY`/`ORDER BY`/`PARTITION BY`/skipping) metadata context.
+- [x] Extended MCP read-only inspection tools: `list_table_indexes` and `get_object_definition` (bringing total exposed MCP tools to **13**).
 
 ## Phase 5 — AI-Native Capabilities & MCP
 

@@ -133,6 +133,7 @@ pub struct SaveAiProfileInput {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AiTaskKind {
+    Chat,
     GenerateSql,
     ExplainOrRewrite,
     FixSqlError,
@@ -142,11 +143,19 @@ pub enum AiTaskKind {
     GenerateMongoQuery,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AiChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct AiAssistRequest {
     pub profile_id: Option<String>,
     pub task: AiTaskKind,
     pub prompt: String,
+    #[serde(default)]
+    pub history: Vec<AiChatMessage>,
     #[serde(default)]
     pub locale: Option<String>,
     #[serde(default)]
@@ -554,10 +563,73 @@ fn join_endpoint(base: &str, suffix: &str) -> String {
 
 type HttpRequestSpec = (String, Vec<(String, String)>, String);
 
+fn normalize_chat_history(raw: &[AiChatMessage]) -> Vec<AiChatMessage> {
+    const MAX_HISTORY_TURNS: usize = 20;
+    let filtered: Vec<AiChatMessage> = raw
+        .iter()
+        .filter_map(|m| {
+            let role = m.role.trim().to_ascii_lowercase();
+            if role != "user" && role != "assistant" {
+                return None;
+            }
+            let content = m.content.trim();
+            if content.is_empty() {
+                return None;
+            }
+            Some(AiChatMessage {
+                role,
+                content: content.to_string(),
+            })
+        })
+        .collect();
+    if filtered.len() > MAX_HISTORY_TURNS {
+        filtered[filtered.len() - MAX_HISTORY_TURNS..].to_vec()
+    } else {
+        filtered
+    }
+}
+
+fn normalize_alternating_turns(
+    history: &[AiChatMessage],
+    user_prompt: &str,
+) -> Vec<(&'static str, String)> {
+    let mut turns: Vec<(&'static str, String)> = Vec::new();
+    for msg in history {
+        let role = if msg.role == "assistant" {
+            "assistant"
+        } else {
+            "user"
+        };
+        if turns.is_empty() && role != "user" {
+            continue;
+        }
+        if let Some(last) = turns.last_mut() {
+            if last.0 == role {
+                last.1.push_str("\n\n");
+                last.1.push_str(&msg.content);
+                continue;
+            }
+        }
+        turns.push((role, msg.content.clone()));
+    }
+    if let Some(last) = turns.last_mut() {
+        if last.0 == "user" {
+            last.1.push_str("\n\n");
+            last.1.push_str(user_prompt);
+        } else {
+            turns.push(("user", user_prompt.to_string()));
+        }
+    } else {
+        turns.push(("user", user_prompt.to_string()));
+    }
+    turns
+}
+
 fn build_provider_request(
     profile: &StoredAiProfile,
     secrets: &AiProfileSecrets,
     system_prompt: &str,
+    history: &[AiChatMessage],
     user_prompt: &str,
     max_tokens: u32,
 ) -> Result<HttpRequestSpec, AppError> {
@@ -573,12 +645,14 @@ fn build_provider_request(
                 validate_header_value(key, "API key")?;
                 headers.push(("Authorization".into(), format!("Bearer {key}")));
             }
+            let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
+            for m in history {
+                messages.push(json!({ "role": m.role, "content": m.content }));
+            }
+            messages.push(json!({ "role": "user", "content": user_prompt }));
             let body = json!({
                 "model": profile.model,
-                "messages": [
-                    { "role": "system", "content": system_prompt },
-                    { "role": "user", "content": user_prompt }
-                ],
+                "messages": messages,
                 "temperature": profile.temperature,
                 "max_tokens": max_tokens,
                 "stream": true
@@ -596,12 +670,14 @@ fn build_provider_request(
                 validate_header_value(key, "API key")?;
                 headers.push(("Authorization".into(), format!("Bearer {key}")));
             }
+            let mut messages = vec![json!({ "role": "system", "content": system_prompt })];
+            for m in history {
+                messages.push(json!({ "role": m.role, "content": m.content }));
+            }
+            messages.push(json!({ "role": "user", "content": user_prompt }));
             let body = json!({
                 "model": profile.model,
-                "messages": [
-                    { "role": "system", "content": system_prompt },
-                    { "role": "user", "content": user_prompt }
-                ],
+                "messages": messages,
                 "options": {
                     "temperature": profile.temperature,
                     "num_predict": max_tokens
@@ -625,10 +701,14 @@ fn build_provider_request(
             validate_header_value(key, "API key")?;
             headers.push(("x-api-key".into(), key.to_string()));
             headers.push(("anthropic-version".into(), "2023-06-01".into()));
+            let messages: Vec<Value> = normalize_alternating_turns(history, user_prompt)
+                .into_iter()
+                .map(|(role, content)| json!({ "role": role, "content": content }))
+                .collect();
             let body = json!({
                 "model": profile.model,
                 "system": system_prompt,
-                "messages": [{ "role": "user", "content": user_prompt }],
+                "messages": messages,
                 "temperature": profile.temperature,
                 "max_tokens": max_tokens,
                 "stream": true
@@ -650,9 +730,16 @@ fn build_provider_request(
                 profile.base_url.trim_end_matches('/'),
                 profile.model.trim()
             );
+            let contents: Vec<Value> = normalize_alternating_turns(history, user_prompt)
+                .into_iter()
+                .map(|(role, content)| {
+                    let gem_role = if role == "assistant" { "model" } else { "user" };
+                    json!({ "role": gem_role, "parts": [{ "text": content }] })
+                })
+                .collect();
             let body = json!({
                 "systemInstruction": { "parts": [{ "text": system_prompt }] },
-                "contents": [{ "role": "user", "parts": [{ "text": user_prompt }] }],
+                "contents": contents,
                 "generationConfig": {
                     "temperature": profile.temperature,
                     "maxOutputTokens": max_tokens
@@ -725,10 +812,12 @@ fn parse_stream_line(provider: AiProviderKind, line: &str) -> Option<String> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_http_completion<F>(
     profile: &StoredAiProfile,
     secrets: &AiProfileSecrets,
     system_prompt: &str,
+    history: &[AiChatMessage],
     user_prompt: &str,
     max_tokens: u32,
     cancel_flag: &Arc<AtomicBool>,
@@ -738,7 +827,7 @@ where
     F: FnMut(&str),
 {
     let (url, extra_headers, body) =
-        build_provider_request(profile, secrets, system_prompt, user_prompt, max_tokens)?;
+        build_provider_request(profile, secrets, system_prompt, history, user_prompt, max_tokens)?;
     let parsed = parse_http_url(&url)?;
     let timeout = Duration::from_secs(profile.timeout_secs.clamp(5, 300));
     let mut stream = open_http_stream(&parsed, profile, secrets, timeout).await?;
@@ -1075,6 +1164,19 @@ pub async fn collect_schema_context(
                     DriverBackend::Sqlite(h) => sqlite::get_table_design(&h, &db, &tbl).await,
                     DriverBackend::ClickHouse(h) => {
                         let cols = clickhouse::list_table_columns(&h, &db, &tbl).await?;
+                        let raw_idxs = clickhouse::list_table_indexes(&h, &db, &tbl)
+                            .await
+                            .unwrap_or_default();
+                        let indexes = raw_idxs
+                            .into_iter()
+                            .map(|ix| crate::driver::IndexDesign {
+                                original_name: Some(ix.name.clone()),
+                                name: ix.name,
+                                unique: false,
+                                columns: ix.columns,
+                                index_type: ix.index_type,
+                            })
+                            .collect();
                         Ok(TableDesignDraft {
                             name: tbl,
                             engine: "ClickHouse".into(),
@@ -1094,7 +1196,7 @@ pub async fn collect_schema_context(
                                     comment: c.comment,
                                 })
                                 .collect(),
-                            indexes: vec![],
+                            indexes,
                             foreign_keys: vec![],
                         })
                     }
@@ -1212,15 +1314,25 @@ fn build_prompts(
         "Respond concisely in English."
     };
     let dialect = req.db_type.as_deref().unwrap_or("SQL");
+    let ch_note = if dialect.eq_ignore_ascii_case("clickhouse") {
+        " ClickHouse guidance: prefer filtering by ORDER BY/PARTITION BY keys for MergeTree pruning, \
+         use ClickHouse-native functions (e.g., toStartOfDay, uniqExact, quantile), warn before using FINAL \
+         on large tables, and warn clearly about heavyweight ALTER TABLE ... UPDATE/DELETE mutations."
+    } else {
+        ""
+    };
     let system = format!(
         "You are DbCat AI, an expert database engineer assistant for {dialect}. \
          {lang} Only metadata (table/column/index/FK definitions) is provided — never assume unseen row values. \
          Always wrap the primary executable SQL or Redis command in a single fenced ```sql (or ```redis) code block. \
-         Never recommend destructive commands without explicitly warning the user."
+         Never recommend destructive commands without explicitly warning the user.{ch_note}"
     );
 
     let mut user = String::new();
     match req.task {
+        AiTaskKind::Chat => {
+            user.push_str("Task: Answer the user's database question concisely using the conversation history and schema metadata. Include executable SQL/commands in a fenced block when helpful.\n");
+        }
         AiTaskKind::GenerateSql => {
             user.push_str("Task: Generate accurate, safe SQL for the user's request.\n");
         }
@@ -1277,6 +1389,7 @@ pub async fn test_ai_profile(
         &profile,
         &secrets,
         "Reply briefly with OK.",
+        &[],
         "Ping",
         32,
         &cancel,
@@ -1300,7 +1413,10 @@ pub async fn run_ai_assist<F>(
 where
     F: FnMut(&str),
 {
+    let history = normalize_chat_history(&request.history);
+    let history_bytes: usize = history.iter().map(|m| m.content.len()).sum();
     let req_bytes = request.prompt.len()
+        + history_bytes
         + request.sql.as_deref().map_or(0, str::len)
         + request.error_message.as_deref().map_or(0, str::len)
         + request.explain_text.as_deref().map_or(0, str::len);
@@ -1317,9 +1433,17 @@ where
         conn,
         request.database.as_deref().filter(|s| !s.trim().is_empty()),
     ) {
+        let hist_hint = history
+            .iter()
+            .rev()
+            .take(4)
+            .map(|m| m.content.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
         let hint = format!(
-            "{} {} {}",
+            "{} {} {} {}",
             request.prompt,
+            hist_hint,
             request.sql.as_deref().unwrap_or(""),
             request.error_message.as_deref().unwrap_or("")
         );
@@ -1335,6 +1459,7 @@ where
         &profile,
         &secrets,
         &system_prompt,
+        &history,
         &user_prompt,
         profile.max_tokens,
         cancel_flag,
@@ -1472,6 +1597,7 @@ mod tests {
                 proxy_password: None,
             },
             "sys",
+            &[],
             "usr",
             128,
             &cancel,
@@ -1508,6 +1634,7 @@ mod tests {
             &ollama_profile,
             &AiProfileSecrets::default(),
             "sys",
+            &[],
             "usr",
             128,
             &cancel,
@@ -1547,6 +1674,7 @@ mod tests {
             &p3,
             &AiProfileSecrets::default(),
             "sys",
+            &[],
             "usr",
             128,
             &cancel,
@@ -1555,5 +1683,73 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(text3, "查询结果: SELECT 3;");
+    }
+
+    #[test]
+    fn builds_multiturn_requests_and_clickhouse_prompt() {
+        let history = normalize_chat_history(&[
+            AiChatMessage { role: "assistant".into(), content: "orphan".into() },
+            AiChatMessage { role: "user".into(), content: "first q".into() },
+            AiChatMessage { role: "user".into(), content: "second q".into() },
+            AiChatMessage { role: "assistant".into(), content: "first a".into() },
+            AiChatMessage { role: "system".into(), content: "ignored".into() },
+        ]);
+        assert_eq!(history.len(), 4);
+
+        let base = StoredAiProfile {
+            id: "p".into(),
+            name: "n".into(),
+            provider: AiProviderKind::OpenaiCompatible,
+            base_url: "http://127.0.0.1:8080/v1".into(),
+            model: "m".into(),
+            temperature: 0.1,
+            max_tokens: 256,
+            timeout_secs: 30,
+            is_default: true,
+            proxy: ProxyConfig::default(),
+            accept_invalid_certs: false,
+        };
+        let sec = AiProfileSecrets { api_key: Some("k".into()), proxy_password: None };
+
+        let (_, _, oa_body) = build_provider_request(&base, &sec, "SYS", &history, "FINAL", 128).unwrap();
+        let oa_v: Value = serde_json::from_str(&oa_body).unwrap();
+        assert_eq!(oa_v["messages"].as_array().unwrap().len(), 6);
+
+        let ant = StoredAiProfile { provider: AiProviderKind::Anthropic, ..base.clone() };
+        let (_, _, ant_body) = build_provider_request(&ant, &sec, "SYS", &history, "FINAL", 128).unwrap();
+        let ant_v: Value = serde_json::from_str(&ant_body).unwrap();
+        let ant_msgs = ant_v["messages"].as_array().unwrap();
+        assert_eq!(ant_msgs[0]["role"], "user");
+        assert!(ant_msgs[0]["content"].as_str().unwrap().contains("first q"));
+        assert!(ant_msgs[0]["content"].as_str().unwrap().contains("second q"));
+        assert_eq!(ant_msgs[1]["role"], "assistant");
+        assert_eq!(ant_msgs[2]["role"], "user");
+
+        let gem = StoredAiProfile { provider: AiProviderKind::Gemini, ..base };
+        let (_, _, gem_body) = build_provider_request(&gem, &sec, "SYS", &history, "FINAL", 128).unwrap();
+        let gem_v: Value = serde_json::from_str(&gem_body).unwrap();
+        let gem_contents = gem_v["contents"].as_array().unwrap();
+        assert_eq!(gem_contents.len(), 3);
+        assert_eq!(gem_contents[0]["role"], "user");
+        assert_eq!(gem_contents[1]["role"], "model");
+        assert_eq!(gem_contents[2]["role"], "user");
+
+        let req = AiAssistRequest {
+            profile_id: None,
+            task: AiTaskKind::Chat,
+            prompt: "count events".into(),
+            history: vec![],
+            locale: Some("en-US".into()),
+            connection_id: None,
+            database: Some("analytics".into()),
+            schema: None,
+            db_type: Some("clickhouse".into()),
+            sql: None,
+            error_message: None,
+            explain_text: None,
+        };
+        let (sys, _) = build_prompts(&req, "");
+        assert!(sys.contains("MergeTree"));
+        assert!(sys.contains("ORDER BY/PARTITION BY"));
     }
 }

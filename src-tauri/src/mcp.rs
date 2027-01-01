@@ -1916,6 +1916,35 @@ fn mcp_tools_schema() -> Value {
                 },
                 "required": ["connection_id", "database", "collection", "action"]
             }
+        },
+        {
+            "name": "list_table_indexes",
+            "description": "List indexes (including primary/unique/skipping indexes) for a table or collection.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection_id": { "type": "string" },
+                    "database": { "type": "string" },
+                    "table": { "type": "string" },
+                    "schema": { "type": "string" }
+                },
+                "required": ["connection_id", "database", "table"]
+            }
+        },
+        {
+            "name": "get_object_definition",
+            "description": "Read the DDL or definition SQL of a table, view, procedure, function, or trigger.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection_id": { "type": "string" },
+                    "database": { "type": "string" },
+                    "object_type": { "type": "string", "enum": ["table", "view", "procedure", "function", "trigger"] },
+                    "name": { "type": "string" },
+                    "schema": { "type": "string" }
+                },
+                "required": ["connection_id", "database", "object_type", "name"]
+            }
         }
     ])
 }
@@ -2506,6 +2535,99 @@ async fn dispatch_tool(
                 ))),
             }
         }
+        "list_table_indexes" => {
+            let conn_id = req_str(args, "connection_id")?;
+            let db = req_str(args, "database")?;
+            let table = req_str(args, "table")?;
+            let schema = opt_str(args, "schema");
+            let conn = mgr.ensure_connection(conn_id).await?;
+            let indexes = match &conn.backend {
+                DriverBackend::Mysql(pool) => mysql::list_table_indexes(pool, db, table).await?,
+                DriverBackend::Postgres(h) => {
+                    postgres::list_table_indexes(h, db, schema, table).await?
+                }
+                DriverBackend::Sqlite(h) => sqlite::list_table_indexes(h, db, table).await?,
+                DriverBackend::ClickHouse(h) => {
+                    clickhouse::list_table_indexes(h, db, table).await?
+                }
+                DriverBackend::Mssql(h) => mssql::list_table_indexes(h, db, schema, table).await?,
+                DriverBackend::Mongo(h) => mongo::list_table_indexes(h, db, table).await?,
+                DriverBackend::Redis(_) => {
+                    return Err(AppError::InvalidInput(
+                        "list_table_indexes is not supported for Redis connections".into(),
+                    ))
+                }
+            };
+            let n = indexes.len();
+            Ok((
+                serde_json::to_value(indexes).unwrap_or(json!([])),
+                format!("{n} indexes on {table}"),
+            ))
+        }
+        "get_object_definition" => {
+            let conn_id = req_str(args, "connection_id")?;
+            let db = req_str(args, "database")?;
+            let obj_type = req_str(args, "object_type")?.to_ascii_lowercase();
+            let name = req_str(args, "name")?;
+            let schema = opt_str(args, "schema");
+            if !matches!(
+                obj_type.as_str(),
+                "table" | "view" | "procedure" | "function" | "trigger"
+            ) {
+                return Err(AppError::InvalidInput(format!(
+                    "Unsupported object_type: '{obj_type}'"
+                )));
+            }
+            let conn = mgr.ensure_connection(conn_id).await?;
+            let def = if obj_type == "table" {
+                match &conn.backend {
+                    DriverBackend::Mysql(pool) => mysql::get_table_ddl(pool, db, name).await?,
+                    DriverBackend::Postgres(h) => {
+                        postgres::get_table_ddl(h, db, schema, name).await?
+                    }
+                    DriverBackend::Sqlite(h) => sqlite::get_table_ddl(h, db, name).await?,
+                    DriverBackend::ClickHouse(h) => clickhouse::get_table_ddl(h, db, name).await?,
+                    DriverBackend::Mssql(h) => mssql::get_table_ddl(h, db, schema, name).await?,
+                    DriverBackend::Mongo(h) => mongo::get_table_ddl(h, db, name).await?,
+                    DriverBackend::Redis(_) => {
+                        return Err(AppError::InvalidInput(
+                            "get_object_definition is not supported for Redis connections".into(),
+                        ))
+                    }
+                }
+            } else {
+                match &conn.backend {
+                    DriverBackend::Mysql(pool) => {
+                        mysql::get_object_definition(pool, db, &obj_type, name).await?
+                    }
+                    DriverBackend::Postgres(h) => {
+                        postgres::get_object_definition(h, db, schema, &obj_type, name).await?
+                    }
+                    DriverBackend::Sqlite(h) => {
+                        sqlite::get_object_definition(h, db, &obj_type, name).await?
+                    }
+                    DriverBackend::ClickHouse(h) => {
+                        clickhouse::get_object_definition(h, db, &obj_type, name).await?
+                    }
+                    DriverBackend::Mssql(h) => {
+                        mssql::get_object_definition(h, db, schema, &obj_type, name).await?
+                    }
+                    _ => {
+                        return Err(AppError::InvalidInput(
+                            "get_object_definition for non-table objects is only supported for SQL engines".into(),
+                        ))
+                    }
+                }
+            };
+            Ok((
+                json!({
+                    "object_type": obj_type,
+                    "name": name,
+                    "definition": def,
+                }),
+                format!("definition {obj_type} {name}"),
+            ))
+        }
         other => Err(AppError::InvalidInput(format!("Unknown MCP tool: '{other}'"))),
     }
 }
@@ -2637,7 +2759,7 @@ mod tests {
         .await;
         assert_eq!(c_list, 200);
         let list_json: Value = serde_json::from_str(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 11);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 13);
 
         mgr.stop().await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -2965,8 +3087,22 @@ mod tests {
         .await;
         assert!(!e9 && t9.contains("1:N"));
 
+        let (e10, t10) = call(
+            "list_table_indexes",
+            json!({"connection_id":"conn-sq","database":"main","table":"orders"}),
+        )
+        .await;
+        assert!(!e10 && t10.starts_with('['));
+
+        let (e11, t11) = call(
+            "get_object_definition",
+            json!({"connection_id":"conn-sq","database":"main","object_type":"table","name":"orders"}),
+        )
+        .await;
+        assert!(!e11 && t11.contains("CREATE TABLE") && t11.contains("orders"));
+
         let logs = mgr.list_audit_logs().await;
-        assert!(logs.len() >= 9);
+        assert!(logs.len() >= 11);
 
         mgr.stop().await;
         let _ = std::fs::remove_dir_all(&dir);

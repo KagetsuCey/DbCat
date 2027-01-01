@@ -57,6 +57,7 @@ export function CommandPalette() {
   const openNcxModal = useWorkbenchStore((s) => s.openNcxModal);
   const openMcpModal = useWorkbenchStore((s) => s.openMcpModal);
   const openAiAssistantModal = useWorkbenchStore((s) => s.openAiAssistantModal);
+  const toggleAiSidebar = useWorkbenchStore((s) => s.toggleAiSidebar);
   const openAiSettingsModal = useWorkbenchStore((s) => s.openAiSettingsModal);
   const openSecurityModal = useWorkbenchStore((s) => s.openSecurityModal);
   const toggleTheme = useWorkbenchStore((s) => s.toggleTheme);
@@ -188,6 +189,13 @@ export function CommandPalette() {
         label: t("palette.actionImportNcx"),
         icon: <FolderInput className="h-3.5 w-3.5" />,
         run: () => openNcxModal(),
+      },
+      {
+        id: "act-ai-copilot-sidebar",
+        category: t("palette.catActions"),
+        label: t("palette.actionAiCopilotSidebar"),
+        icon: <Bot className="h-3.5 w-3.5" />,
+        run: () => toggleAiSidebar(),
       },
       {
         id: "act-ai-assistant",

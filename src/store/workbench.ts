@@ -444,6 +444,7 @@ interface WorkbenchState {
   mcpModalOpen: boolean;
   mcpRunning: boolean;
   aiSettingsModalOpen: boolean;
+  aiSidebarOpen: boolean;
   aiAssistantModal: AiAssistantContext | null;
   aiProfiles: AiProfileSummary[];
   ncxModalOpen: boolean;
@@ -506,6 +507,9 @@ interface WorkbenchState {
   refreshMcpStatus: () => Promise<void>;
   openAiSettingsModal: () => void;
   closeAiSettingsModal: () => void;
+  toggleAiSidebar: () => void;
+  openAiSidebar: () => void;
+  closeAiSidebar: () => void;
   openAiAssistantModal: (ctx: AiAssistantContext) => void;
   closeAiAssistantModal: () => void;
   setAiProfiles: (profiles: AiProfileSummary[]) => void;
@@ -675,6 +679,7 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   mcpModalOpen: false,
   mcpRunning: false,
   aiSettingsModalOpen: false,
+  aiSidebarOpen: false,
   aiAssistantModal: null,
   aiProfiles: [],
   ncxModalOpen: false,
@@ -1061,6 +1066,9 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   },
   openAiSettingsModal: () => set({ aiSettingsModalOpen: true }),
   closeAiSettingsModal: () => set({ aiSettingsModalOpen: false }),
+  toggleAiSidebar: () => set((s) => ({ aiSidebarOpen: !s.aiSidebarOpen })),
+  openAiSidebar: () => set({ aiSidebarOpen: true }),
+  closeAiSidebar: () => set({ aiSidebarOpen: false }),
   openAiAssistantModal: (ctx) => set({ aiAssistantModal: ctx }),
   closeAiAssistantModal: () => set({ aiAssistantModal: null }),
   setAiProfiles: (profiles) => set({ aiProfiles: profiles }),

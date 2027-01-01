@@ -1947,6 +1947,7 @@ export async function revokeAllMcpOAuthGrants(): Promise<void> {
 export type AiProviderKind = "openai_compatible" | "ollama" | "anthropic" | "gemini";
 
 export type AiTaskKind =
+  | "chat"
   | "generate_sql"
   | "explain_or_rewrite"
   | "fix_sql_error"
@@ -1954,6 +1955,11 @@ export type AiTaskKind =
   | "review_migration"
   | "generate_redis_cmd"
   | "generate_mongo_query";
+
+export interface AiChatMessage {
+  role: "user" | "assistant";
+  content: string;
+}
 
 export interface AiProfileSummary {
   id: string;
@@ -1991,6 +1997,7 @@ export interface AiAssistRequest {
   profile_id?: string | null;
   task: AiTaskKind;
   prompt: string;
+  history?: AiChatMessage[];
   locale?: string | null;
   connection_id?: string | null;
   database?: string | null;
