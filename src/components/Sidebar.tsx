@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  ArrowLeftRight,
   Bot,
   ChevronDown,
   ChevronRight,
@@ -184,6 +185,8 @@ export function Sidebar() {
   const openDataDiffTab = useWorkbenchStore((s) => s.openDataDiffTab);
   const openErDiagramTab = useWorkbenchStore((s) => s.openErDiagramTab);
   const openMockDataModal = useWorkbenchStore((s) => s.openMockDataModal);
+  const openDbSearchModal = useWorkbenchStore((s) => s.openDbSearchModal);
+  const openDataTransferModal = useWorkbenchStore((s) => s.openDataTransferModal);
   const openTableTab = useWorkbenchStore((s) => s.openTableTab);
   const openDdlTab = useWorkbenchStore((s) => s.openDdlTab);
   const openObjectDefinitionTab = useWorkbenchStore((s) => s.openObjectDefinitionTab);
@@ -838,6 +841,16 @@ export function Sidebar() {
                   ]
                 : []),
               {
+                label: t("sidebar.ctxFindInDb"),
+                icon: <Search className="h-3.5 w-3.5" />,
+                onClick: () =>
+                  openDbSearchModal({
+                    connectionId: connId,
+                    database: db,
+                    schema,
+                  }),
+              },
+              {
                 label: t("sidebar.ctxCopyName"),
                 icon: <Copy className="h-3.5 w-3.5" />,
                 dividerBefore: true,
@@ -1046,6 +1059,17 @@ export function Sidebar() {
                   database: db,
                   schema,
                   table,
+                }),
+            },
+            {
+              label: t("sidebar.ctxTransferTable"),
+              icon: <ArrowLeftRight className="h-3.5 w-3.5" />,
+              onClick: () =>
+                openDataTransferModal({
+                  sourceConnectionId: connId,
+                  sourceDatabase: db,
+                  sourceSchema: schema,
+                  sourceTable: table,
                 }),
             },
           ]

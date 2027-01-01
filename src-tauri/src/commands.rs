@@ -3711,3 +3711,132 @@ pub async fn import_workspace_bundle(
     state.mcp.reload_config().await;
     Ok(res)
 }
+
+const MAX_READ_SQL_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_WRITE_SQL_FILE_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SqlFileContent {
+    pub path: String,
+    pub content: String,
+    pub size_bytes: u64,
+}
+
+#[tauri::command]
+pub async fn read_sql_file(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<SqlFileContent, AppError> {
+    ensure_unlocked(&state)?;
+    ensure_path_outside_data_dir(&state, &path)?;
+    let trimmed = path.trim().to_string();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(AppError::InvalidInput("SQL file path cannot be empty".into()));
+    }
+    tokio::task::spawn_blocking(move || {
+        let p = std::path::Path::new(&trimmed);
+        let meta = std::fs::metadata(p)
+            .map_err(|e| AppError::InvalidInput(format!("Cannot access SQL file: {e}")))?;
+        if !meta.is_file() {
+            return Err(AppError::InvalidInput("Selected path is not a regular file".into()));
+        }
+        let size_bytes = meta.len();
+        if size_bytes > MAX_READ_SQL_FILE_BYTES {
+            return Err(AppError::InvalidInput(
+                "SQL file exceeds the 4 MB editor limit; use Import SQL File for large dumps".into(),
+            ));
+        }
+        let raw = std::fs::read(p)
+            .map_err(|e| AppError::Storage(format!("Failed to read SQL file: {e}")))?;
+        let text = String::from_utf8(raw)
+            .map_err(|_| AppError::InvalidInput("SQL file is not valid UTF-8 text".into()))?;
+        let content = text.strip_prefix('\u{FEFF}').unwrap_or(&text).to_string();
+        Ok(SqlFileContent {
+            path: trimmed,
+            content,
+            size_bytes,
+        })
+    })
+    .await
+    .map_err(|e| AppError::Storage(format!("SQL file read task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn write_sql_file(
+    state: State<'_, AppState>,
+    path: String,
+    content: String,
+) -> Result<u64, AppError> {
+    ensure_unlocked(&state)?;
+    ensure_path_outside_data_dir(&state, &path)?;
+    if content.len() > MAX_WRITE_SQL_FILE_BYTES {
+        return Err(AppError::InvalidInput(
+            "SQL content exceeds the 16 MB write limit".into(),
+        ));
+    }
+    let trimmed = path.trim().to_string();
+    tokio::task::spawn_blocking(move || {
+        let p = std::path::Path::new(&trimmed);
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() && !parent.exists() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| AppError::Storage(format!("Failed to create directory: {e}")))?;
+            }
+        }
+        let bytes = content.as_bytes();
+        std::fs::write(p, bytes)
+            .map_err(|e| AppError::Storage(format!("Failed to write SQL file: {e}")))?;
+        Ok(bytes.len() as u64)
+    })
+    .await
+    .map_err(|e| AppError::Storage(format!("SQL file write task failed: {e}")))?
+}
+
+#[tauri::command]
+pub async fn search_database_objects(
+    state: State<'_, AppState>,
+    connection_id: String,
+    options: crate::driver::db_search::DbSearchOptions,
+) -> Result<crate::driver::db_search::DbSearchResult, AppError> {
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    crate::driver::db_search::search_database_objects(&active, &options).await
+}
+
+#[tauri::command]
+pub async fn transfer_data_direct(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    request: crate::driver::data_transfer::DataTransferRequest,
+) -> Result<crate::driver::data_transfer::DataTransferResult, AppError> {
+    let source = ensure_active_connection(&state, &request.source_connection_id).await?;
+    let target = ensure_active_connection(&state, &request.target_connection_id).await?;
+    let task_id = request.task_id.clone();
+    let flag = state.transfers.register(task_id.clone()).await;
+    let app_cb = app.clone();
+    let res = crate::driver::data_transfer::transfer_data_direct(
+        &source,
+        &target,
+        &request,
+        &flag,
+        move |p| emit_progress(&app_cb, p),
+    )
+    .await;
+    state.transfers.unregister(&task_id).await;
+    if let Err(ref err) = res {
+        emit_progress(
+            &app,
+            crate::driver::transfer::TransferProgress {
+                task_id,
+                direction: "transfer".into(),
+                processed_rows: 0,
+                total_rows: None,
+                bytes_processed: 0,
+                current_item: Some(request.target_table.clone()),
+                done: true,
+                cancelled: false,
+                error: Some(err.to_string()),
+            },
+        );
+    }
+    res
+}

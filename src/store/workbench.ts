@@ -66,6 +66,10 @@ import {
   sanitizeSession,
   serializeSession,
 } from "@/lib/session";
+import type { PinnedResultSet } from "@/lib/resultDiff";
+import {
+  type QueryResultSet,
+} from "@/lib/ipc";
 import type { SqlParamValue } from "@/lib/sqlParams";
 
 export type ThemeMode = "dark" | "light";
@@ -118,6 +122,9 @@ export interface QueryTab {
   explainPlan?: ExplainPlanResponse;
   error?: string;
   activeResultIndex: number;
+  filePath?: string;
+  savedSql?: string;
+  pinnedResults?: PinnedResultSet[];
   objectMeta?: PersistedObjectMeta;
   paramValues?: Record<string, SqlParamValue>;
 }
@@ -205,6 +212,20 @@ export interface MockDataModalTarget {
   database: string;
   schema?: string;
   table: string;
+}
+
+export interface DbSearchModalTarget {
+  connectionId?: string;
+  database?: string;
+  schema?: string;
+}
+
+export interface DataTransferModalTarget {
+  sourceConnectionId?: string;
+  sourceDatabase?: string;
+  sourceSchema?: string;
+  sourceTable?: string;
+  sourceSql?: string;
 }
 
 export interface AiAssistantContext {
@@ -441,6 +462,8 @@ interface WorkbenchState {
   exportModal: ExportModalTarget | null;
   importModal: ImportModalTarget | null;
   mockDataModal: MockDataModalTarget | null;
+  dbSearchModal: DbSearchModalTarget | null;
+  dataTransferModal: DataTransferModalTarget | null;
   mcpModalOpen: boolean;
   mcpRunning: boolean;
   aiSettingsModalOpen: boolean;
@@ -469,6 +492,10 @@ interface WorkbenchState {
   closeUsersModal: () => void;
   openWorkspaceBundleModal: () => void;
   closeWorkspaceBundleModal: () => void;
+  openDbSearchModal: (target?: DbSearchModalTarget) => void;
+  closeDbSearchModal: () => void;
+  openDataTransferModal: (target?: DataTransferModalTarget) => void;
+  closeDataTransferModal: () => void;
   cancelPendingDestructive: () => void;
   confirmPendingDestructive: () => Promise<void>;
   setTheme: (theme: ThemeMode) => Promise<void>;
@@ -577,8 +604,14 @@ interface WorkbenchState {
     schema?: string;
     initialSql?: string;
     titleOverride?: string;
+    filePath?: string;
+    savedSql?: string;
     objectMeta?: PersistedObjectMeta;
   }) => void;
+  openSqlFileTab: (path: string, content: string) => void;
+  markQueryTabSaved: (tabId: string, path: string, savedSql: string) => void;
+  pinQueryResult: (tabId: string, result: QueryResultSet, sql?: string) => void;
+  unpinQueryResult: (tabId: string, pinId: string) => void;
   openObjectDefinitionTab: (
     connectionId: string,
     database: string,
@@ -676,6 +709,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   exportModal: null,
   importModal: null,
   mockDataModal: null,
+  dbSearchModal: null,
+  dataTransferModal: null,
   mcpModalOpen: false,
   mcpRunning: false,
   aiSettingsModalOpen: false,
@@ -867,6 +902,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
           exportModal: null,
           importModal: null,
           mockDataModal: null,
+          dbSearchModal: null,
+          dataTransferModal: null,
           aiAssistantModal: null,
           processlistConnId: null,
           usersModalConnectionId: null,
@@ -888,6 +925,10 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
   closeUsersModal: () => set({ usersModalConnectionId: null }),
   openWorkspaceBundleModal: () => set({ workspaceBundleModalOpen: true }),
   closeWorkspaceBundleModal: () => set({ workspaceBundleModalOpen: false }),
+  openDbSearchModal: (target = {}) => set({ dbSearchModal: target }),
+  closeDbSearchModal: () => set({ dbSearchModal: null }),
+  openDataTransferModal: (target = {}) => set({ dataTransferModal: target }),
+  closeDataTransferModal: () => set({ dataTransferModal: null }),
   cancelPendingDestructive: () => set({ pendingDestructive: null }),
   confirmPendingDestructive: async () => {
     const pending = get().pendingDestructive;
@@ -1534,6 +1575,8 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       maxRows: 1000,
       isRunning: false,
       activeResultIndex: 0,
+      filePath: opts?.filePath,
+      savedSql: opts?.savedSql,
       objectMeta: opts?.objectMeta,
     };
     set((state) => ({
@@ -1573,6 +1616,78 @@ export const useWorkbenchStore = create<WorkbenchState>((set, get) => ({
       tabs: state.tabs.map((t) =>
         t.id === tabId && t.type === "query" ? { ...t, paramValues: values } : t,
       ),
+    }));
+  },
+
+  openSqlFileTab: (path, content) => {
+    const existing = get().tabs.find(
+      (t): t is QueryTab => t.type === "query" && t.filePath === path,
+    );
+    if (existing) {
+      set((state) => ({
+        activeTabId: existing.id,
+        tabs: state.tabs.map((t) =>
+          t.id === existing.id && t.type === "query"
+            ? { ...t, sql: content, savedSql: content }
+            : t,
+        ),
+      }));
+      return;
+    }
+    const baseName = path.split(/[\\/]/).pop() || path;
+    get().openQueryTab({
+      initialSql: content,
+      titleOverride: baseName,
+      filePath: path,
+      savedSql: content,
+    });
+  },
+
+  markQueryTabSaved: (tabId, path, savedSql) => {
+    const baseName = path.split(/[\\/]/).pop() || path;
+    set((state) => ({
+      tabs: state.tabs.map((t) =>
+        t.id === tabId && t.type === "query"
+          ? { ...t, filePath: path, savedSql, titleOverride: baseName }
+          : t,
+      ),
+    }));
+  },
+
+  pinQueryResult: (tabId, result, sql) => {
+    set((state) => ({
+      tabs: state.tabs.map((t) => {
+        if (t.id !== tabId || t.type !== "query") return t;
+        const current = t.pinnedResults ?? [];
+        if (current.length >= 8) {
+          return t;
+        }
+        const nextNum =
+          current.reduce((max, p) => {
+            const m = /#(\d+)$/.exec(p.label);
+            return m ? Math.max(max, Number(m[1])) : max;
+          }, 0) + 1;
+        const nextPin: PinnedResultSet = {
+          id: `pin-${Date.now()}-${nextNum}`,
+          label: `Pin #${nextNum}`,
+          pinnedAt: Date.now(),
+          sql,
+          result,
+        };
+        return { ...t, pinnedResults: [...current, nextPin] };
+      }),
+    }));
+  },
+
+  unpinQueryResult: (tabId, pinId) => {
+    set((state) => ({
+      tabs: state.tabs.map((t) => {
+        if (t.id !== tabId || t.type !== "query") return t;
+        return {
+          ...t,
+          pinnedResults: (t.pinnedResults ?? []).filter((p) => p.id !== pinId),
+        };
+      }),
     }));
   },
 

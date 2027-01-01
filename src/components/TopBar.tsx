@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import {
   Activity,
+  ArrowLeftRight,
   BookMarked,
   Bot,
   Check,
   FilePlus2,
+  FolderOpen,
   GitCompareArrows,
   GitFork,
   Repeat2,
@@ -17,12 +19,14 @@ import {
   Plug,
   Plus,
   Search,
+  SearchCode,
   Shield,
   Sun,
 } from "lucide-react";
 import { DbCatLogo } from "@/components/DbCatLogo";
 import { useI18n } from "@/i18n";
 import { formatShortcut } from "@/lib/platform";
+import { openSqlFileDialog } from "@/lib/sqlFileActions";
 import { ACCENT_PRESETS, type AccentPreset, useWorkbenchStore } from "@/store/workbench";
 
 const ACCENT_LABEL_KEYS: Record<
@@ -70,6 +74,8 @@ export function TopBar() {
   const openSchemaDiffTab = useWorkbenchStore((s) => s.openSchemaDiffTab);
   const openDataDiffTab = useWorkbenchStore((s) => s.openDataDiffTab);
   const openErDiagramTab = useWorkbenchStore((s) => s.openErDiagramTab);
+  const openDbSearchModal = useWorkbenchStore((s) => s.openDbSearchModal);
+  const openDataTransferModal = useWorkbenchStore((s) => s.openDataTransferModal);
   const connectedIds = useWorkbenchStore((s) => s.connectedIds);
   const databasesByConn = useWorkbenchStore((s) => s.databasesByConn);
   const connections = useWorkbenchStore((s) => s.connections);
@@ -149,6 +155,20 @@ export function TopBar() {
           <FilePlus2 className="h-4 w-4" />
           {t("topBar.newQuery")}
         </button>
+
+        <button
+          type="button"
+          onClick={() => void openSqlFileDialog()}
+          title={`${t("topBar.openSqlFile")} (${formatShortcut("Mod+O")})`}
+          className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md border"
+          style={{
+            borderColor: "var(--border-subtle)",
+            backgroundColor: "var(--bg-elevated)",
+            color: "var(--text-secondary)",
+          }}
+        >
+          <FolderOpen className="h-4 w-4" />
+        </button>
       </div>
 
       <div className="flex items-center gap-1">
@@ -177,6 +197,26 @@ export function TopBar() {
           style={{ color: "var(--text-secondary)" }}
         >
           <BookMarked className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => openDbSearchModal()}
+          title={`${t("topBar.dbSearch")} (${formatShortcut("Mod+Shift+H")})`}
+          className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          <SearchCode className="h-4 w-4" />
+        </button>
+
+        <button
+          type="button"
+          onClick={() => openDataTransferModal()}
+          title={t("topBar.dataTransfer")}
+          className="dbcat-icon-btn flex h-8 w-8 cursor-pointer items-center justify-center rounded-md"
+          style={{ color: "var(--text-secondary)" }}
+        >
+          <ArrowLeftRight className="h-4 w-4" />
         </button>
 
         <button

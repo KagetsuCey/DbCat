@@ -150,3 +150,25 @@
   - **Session Persistence & Draft Recovery**: Debounced non-sensitive `workspace.session` persistence inside portable SQLite `app_settings` (tabs, unsaved SQL drafts, `connectionId`/`database`/`schema`, `activeTabId`, sidebar/bottom panel states, collapsed folders; strictly zero credentials/tokens/results, stripped while vault is locked), auto-restore on launch/unlock with stale-reference filtering and lazy table data loading.
   - **Object Definition Viewer / Editor**: Cross-engine `get_object_definition` (MySQL/MariaDB views/procedures/functions/triggers with `BEGIN ... END` compound splitting, PostgreSQL views/matviews/functions/procedures/triggers, SQLite views/triggers) wired to `Sidebar` double-click & context menu with read-only notice/guard and destructive SQL confirmation.
   - **SQL Parameterized Variable Prompt**: Pure lexical scanner (`src/lib/sqlParams.ts`) detecting `:param` and `${var}` strictly outside strings, comments, PostgreSQL `::type` casts, and dollar-quoted `$$...$$` / `$tag$...$tag$` blocks, launching `SqlParamsModal` with typed dialect-safe single-pass escaping (`string`/`number`/`boolean`/`NULL`) and per-tab input memory.
+
+## Phase 7 — Productivity Pro, Engine Parity & Server Diagnostics
+
+### Milestone P7A — Productivity Pro (Completed)
+- [x] **Local `.sql` Script File Workspace**: Native open/save/save-as IPC (`read_sql_file` / `write_sql_file`), dirty indicator (`●`), `Mod+O` / `Mod+S` shortcuts, BOM stripping, portable data-dir write guard, and `filePath` session persistence.
+- [x] **Cross-Database Object & Source Full-Text Search**: `search_database_objects` (`driver/db_search.rs`) across MySQL/MariaDB, PostgreSQL, SQLite, ClickHouse, and MSSQL with Rust-side keyword matching (zero `LIKE` injection) and lazy `DatabaseSearchModal` (`Mod+Shift+H`).
+- [x] **Direct Cross-Engine Data Transfer Wizard**: `transfer_data_direct` (`driver/data_transfer.rs`) streaming table or custom single read-only SQL rows directly between any two SQL connections with auto `CREATE TABLE`, optional `TRUNCATE`/`DELETE`, batched inserts, and cooperative progress/cancellation (`DataTransferModal`).
+- [x] **Query Result Pinning & Result Set Diff**: Pin up to 8 live result sets per query tab (`Pin #N`), compare any 2 live or pinned result sets by row index or key column (`src/lib/resultDiff.ts`), and inspect highlighted cell-level diffs (`ResultDiffView`).
+
+### Milestone P7B — Engine Parity & Security Visibility (Planned)
+- [ ] **MSSQL & ClickHouse Parity**: Complete remaining visual Table Designer (`CREATE`/`ALTER`) and cross-engine diff/ER parity edges for SQL Server and ClickHouse.
+- [ ] **Security & Vault Controls**: SSH `known_hosts` management UI (list/inspect/remove TOFU host keys) and manual Vault Lock button in `TopBar`/`StatusBar`.
+
+### Milestone P7C — Real-Time Server Diagnostics (Planned)
+- [ ] **Live Server Monitor**: Lightweight zero-dependency SVG real-time dashboards (QPS, connections, memory, replication/cache hit ratio) for MySQL/MariaDB, PostgreSQL, Redis, ClickHouse, MSSQL, and MongoDB.
+- [ ] **Slow Query & Lock Analyzers**: Dedicated lock-wait tree / blocking session viewer and slow-query digest inspector.
+
+### Milestone P7D — Task Automation 2.0 (Planned)
+- [ ] **Scheduled Pipelines**: Local cron/interval task scheduling, multi-step chained job pipelines, failure notifications, and log retention policies building on `task_profiles`.
+
+### Milestone P7E — Additional Database Engines (Planned)
+- [ ] **Next-Wave Engines**: Pure-Rust / embedded support roadmap for DuckDB, LibSQL, Oracle, and Elasticsearch.

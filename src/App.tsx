@@ -12,6 +12,7 @@ import { ToastContainer } from "@/components/ToastContainer";
 import { TopBar } from "@/components/TopBar";
 import { VaultUnlockScreen } from "@/components/VaultUnlockScreen";
 import { isModPressed } from "@/lib/platform";
+import { openSqlFileDialog, saveActiveQueryTab } from "@/lib/sqlFileActions";
 import { flushWorkspaceSession, useWorkbenchStore } from "@/store/workbench";
 
 const ExportModal = lazy(() =>
@@ -53,6 +54,12 @@ const UsersPrivilegesModal = lazy(() =>
 const WorkspaceBundleModal = lazy(() =>
   import("@/components/WorkspaceBundleModal").then((m) => ({ default: m.WorkspaceBundleModal })),
 );
+const DatabaseSearchModal = lazy(() =>
+  import("@/components/DatabaseSearchModal").then((m) => ({ default: m.DatabaseSearchModal })),
+);
+const DataTransferModal = lazy(() =>
+  import("@/components/DataTransferModal").then((m) => ({ default: m.DataTransferModal })),
+);
 const AiCopilotSidebar = lazy(() =>
   import("@/components/AiCopilotSidebar").then((m) => ({ default: m.AiCopilotSidebar })),
 );
@@ -76,6 +83,8 @@ export function App() {
   const taskProfilesModalOpen = useWorkbenchStore((s) => s.taskProfilesModalOpen);
   const usersModalOpen = useWorkbenchStore((s) => Boolean(s.usersModalConnectionId));
   const workspaceBundleModalOpen = useWorkbenchStore((s) => s.workspaceBundleModalOpen);
+  const dbSearchModalOpen = useWorkbenchStore((s) => Boolean(s.dbSearchModal));
+  const dataTransferModalOpen = useWorkbenchStore((s) => Boolean(s.dataTransferModal));
 
   useEffect(() => {
     void hydrate();
@@ -106,6 +115,17 @@ export function App() {
         const st = useWorkbenchStore.getState();
         if (st.commandPaletteOpen) st.closeCommandPalette();
         else st.openCommandPalette();
+      } else if (key === "o") {
+        event.preventDefault();
+        void openSqlFileDialog();
+      } else if (key === "s") {
+        event.preventDefault();
+        void saveActiveQueryTab();
+      } else if (key === "h" && event.shiftKey) {
+        event.preventDefault();
+        const st = useWorkbenchStore.getState();
+        if (st.dbSearchModal) st.closeDbSearchModal();
+        else st.openDbSearchModal();
       }
     };
 
@@ -160,6 +180,8 @@ export function App() {
           {taskProfilesModalOpen && <TaskProfilesModal />}
           {usersModalOpen && <UsersPrivilegesModal />}
           {workspaceBundleModalOpen && <WorkspaceBundleModal />}
+          {dbSearchModalOpen && <DatabaseSearchModal />}
+          {dataTransferModalOpen && <DataTransferModal />}
         </Suspense>
         <GlobalContextMenu />
         <ToastContainer />

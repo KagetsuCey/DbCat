@@ -15,10 +15,12 @@ import {
   GitFork,
   Loader2,
   Lock,
+  Pin,
   Play,
   Plus,
   RefreshCw,
   Repeat2,
+  Save,
   ShieldCheck,
   Sparkles,
   Square,
@@ -37,6 +39,7 @@ import { SqlParamsModal } from "@/components/SqlParamsModal";
 import { useI18n } from "@/i18n";
 import type { CopySqlDialect } from "@/lib/copyAsSql";
 import { type SqlParamDescriptor, scanSqlParams } from "@/lib/sqlParams";
+import { saveQueryTabToFile } from "@/lib/sqlFileActions";
 import { type StatementDialect, findStatementAtCursor } from "@/lib/sqlStatement";
 
 const SqlEditor = lazy(() =>
@@ -44,6 +47,9 @@ const SqlEditor = lazy(() =>
 );
 const ResultChartView = lazy(() =>
   import("@/components/ResultChartView").then((m) => ({ default: m.ResultChartView })),
+);
+const ResultDiffView = lazy(() =>
+  import("@/components/ResultDiffView").then((m) => ({ default: m.ResultDiffView })),
 );
 const TableDesigner = lazy(() =>
   import("@/components/TableDesigner").then((m) => ({ default: m.TableDesigner })),
@@ -386,6 +392,9 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
   const explainQueryInTab = useWorkbenchStore((s) => s.explainQueryInTab);
   const cancelQueryInTab = useWorkbenchStore((s) => s.cancelQueryInTab);
   const openSnippetsModal = useWorkbenchStore((s) => s.openSnippetsModal);
+  const pinQueryResult = useWorkbenchStore((s) => s.pinQueryResult);
+  const unpinQueryResult = useWorkbenchStore((s) => s.unpinQueryResult);
+  const pushToast = useWorkbenchStore((s) => s.pushToast);
   const loadDatabases = useWorkbenchStore((s) => s.loadDatabases);
   const loadSchemas = useWorkbenchStore((s) => s.loadSchemas);
   const loadDatabaseObjects = useWorkbenchStore((s) => s.loadDatabaseObjects);
@@ -398,6 +407,8 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
   } | null>(null);
   const [editorRatio, setEditorRatio] = useState(0.46);
   const [lastDataResultIdx, setLastDataResultIdx] = useState(0);
+  const [activePinId, setActivePinId] = useState<string | null>(null);
+  const [compareMode, setCompareMode] = useState(false);
   const cursorOffsetRef = useRef(0);
   const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const cleanupSplitRef = useRef<(() => void) | null>(null);
@@ -544,13 +555,40 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
   };
 
   const results = tab.response?.results ?? [];
+  const pinnedResults = tab.pinnedResults ?? [];
+  const activePinned = activePinId
+    ? pinnedResults.find((p) => p.id === activePinId) ?? null
+    : null;
   const activeResult = results[tab.activeResultIndex];
-  const showingMessages = tab.activeResultIndex === -1;
-  const showingPlan = tab.activeResultIndex === -2;
-  const showingChart = tab.activeResultIndex === -3;
+  const showingMessages = !activePinned && !compareMode && tab.activeResultIndex === -1;
+  const showingPlan = !activePinned && !compareMode && tab.activeResultIndex === -2;
+  const showingChart = !activePinned && !compareMode && tab.activeResultIndex === -3;
   const chartResultIdx = Math.min(lastDataResultIdx, Math.max(0, results.length - 1));
-  const chartResult = results[chartResultIdx];
-  const canShowChart = Boolean(chartResult && chartResult.columns.length > 0 && chartResult.rows.length > 0);
+  const chartResult = activePinned?.result ?? results[chartResultIdx];
+  const canShowChart = Boolean(
+    chartResult && chartResult.columns.length > 0 && chartResult.rows.length > 0,
+  );
+  const comparableOptions = useMemo(() => {
+    const opts: { id: string; label: string; result: (typeof results)[number] }[] = [];
+    results.forEach((r, idx) => {
+      if (r.columns.length > 0) {
+        opts.push({
+          id: `live-${idx}`,
+          label: `${t("resultPin.liveLabel")} #${idx + 1} (${r.rows.length})`,
+          result: r,
+        });
+      }
+    });
+    pinnedResults.forEach((p) => {
+      opts.push({
+        id: p.id,
+        label: `${p.label} (${p.result.rows.length})`,
+        result: p.result,
+      });
+    });
+    return opts;
+  }, [results, pinnedResults, t]);
+  const isDirtyFile = Boolean(tab.filePath && tab.sql !== tab.savedSql);
 
   return (
     <div className="flex h-full min-h-0 flex-col">
@@ -703,6 +741,37 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
           <BookMarked className="h-3.5 w-3.5" />
           {t("query.saveSnippet")}
         </button>
+
+        <button
+          type="button"
+          onClick={() => void saveQueryTabToFile(tab, false)}
+          title={`${t("query.saveSqlFile")} (${formatShortcut("Mod+S")})`}
+          className="flex cursor-pointer items-center gap-1 rounded border px-2 py-1 text-xs"
+          style={{
+            borderColor: isDirtyFile ? "var(--warning)" : "var(--border-subtle)",
+            backgroundColor: "var(--bg-elevated)",
+            color: isDirtyFile ? "var(--warning)" : "var(--text-primary)",
+          }}
+        >
+          <Save className="h-3.5 w-3.5" />
+          {t("query.saveSqlFile")}
+          {isDirtyFile && <span aria-label={t("query.unsavedChanges")}>●</span>}
+        </button>
+
+        {tab.filePath && (
+          <button
+            type="button"
+            onClick={() => void saveQueryTabToFile(tab, true)}
+            title={tab.filePath}
+            className="dbcat-icon-btn max-w-[160px] truncate rounded border px-2 py-1 font-mono text-[10px]"
+            style={{
+              borderColor: "var(--border-subtle)",
+              color: "var(--text-muted)",
+            }}
+          >
+            {tab.filePath.split(/[\\/]/).pop()}
+          </button>
+        )}
 
         <span className="h-4 w-px" style={{ backgroundColor: "var(--border-strong)" }} />
 
@@ -927,7 +996,7 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
                 {t("query.aiFixError")}
               </button>
             </div>
-          ) : !tab.response && !tab.explainPlan ? (
+          ) : !tab.response && !tab.explainPlan && pinnedResults.length === 0 ? (
             <div
               className="flex h-full items-center justify-center text-xs"
               style={{ color: "var(--text-muted)" }}
@@ -937,7 +1006,7 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
           ) : (
             <>
               <div
-                className="flex h-8 shrink-0 items-center gap-1 border-b px-2 text-xs"
+                className="flex h-8 shrink-0 items-center gap-1 overflow-x-auto border-b px-2 text-xs"
                 style={{
                   backgroundColor: "var(--bg-elevated)",
                   borderColor: "var(--border-subtle)",
@@ -947,13 +1016,19 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
                   <button
                     key={idx}
                     type="button"
-                    onClick={() => updateQueryTab(tab.id, { activeResultIndex: idx })}
-                    className="cursor-pointer rounded px-2.5 py-1 text-xs font-medium"
+                    onClick={() => {
+                      setActivePinId(null);
+                      setCompareMode(false);
+                      updateQueryTab(tab.id, { activeResultIndex: idx });
+                    }}
+                    className="cursor-pointer rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap"
                     style={{
                       backgroundColor:
-                        tab.activeResultIndex === idx ? "var(--bg-canvas)" : "transparent",
+                        !activePinned && !compareMode && tab.activeResultIndex === idx
+                          ? "var(--bg-canvas)"
+                          : "transparent",
                       color:
-                        tab.activeResultIndex === idx
+                        !activePinned && !compareMode && tab.activeResultIndex === idx
                           ? "var(--text-primary)"
                           : "var(--text-secondary)",
                     }}
@@ -961,11 +1036,49 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
                     {t("query.resultTab", { n: idx + 1 })} ({r.rows.length})
                   </button>
                 ))}
+                {pinnedResults.map((pin) => {
+                  const isActivePin = !compareMode && activePinned?.id === pin.id;
+                  return (
+                    <div
+                      key={pin.id}
+                      onClick={() => {
+                        setCompareMode(false);
+                        setActivePinId(pin.id);
+                      }}
+                      className="flex cursor-pointer items-center gap-1 rounded px-2 py-1 text-xs font-medium whitespace-nowrap"
+                      style={{
+                        backgroundColor: isActivePin ? "var(--bg-canvas)" : "transparent",
+                        color: isActivePin ? "var(--accent)" : "var(--text-secondary)",
+                      }}
+                    >
+                      <Pin className="h-3 w-3" />
+                      <span>
+                        {pin.label} ({pin.result.rows.length})
+                      </span>
+                      <button
+                        type="button"
+                        title={t("resultPin.unpin")}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (activePinId === pin.id) setActivePinId(null);
+                          unpinQueryResult(tab.id, pin.id);
+                        }}
+                        className="dbcat-icon-btn ml-0.5 rounded p-0.5 opacity-60 hover:opacity-100"
+                      >
+                        <X className="h-2.5 w-2.5" />
+                      </button>
+                    </div>
+                  );
+                })}
                 {tab.response && (
                   <button
                     type="button"
-                    onClick={() => updateQueryTab(tab.id, { activeResultIndex: -1 })}
-                    className="cursor-pointer rounded px-2.5 py-1 text-xs font-medium"
+                    onClick={() => {
+                      setActivePinId(null);
+                      setCompareMode(false);
+                      updateQueryTab(tab.id, { activeResultIndex: -1 });
+                    }}
+                    className="cursor-pointer rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap"
                     style={{
                       backgroundColor: showingMessages ? "var(--bg-canvas)" : "transparent",
                       color: showingMessages ? "var(--text-primary)" : "var(--text-secondary)",
@@ -977,8 +1090,12 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
                 {tab.explainPlan && (
                   <button
                     type="button"
-                    onClick={() => updateQueryTab(tab.id, { activeResultIndex: -2 })}
-                    className="cursor-pointer rounded px-2.5 py-1 text-xs font-medium"
+                    onClick={() => {
+                      setActivePinId(null);
+                      setCompareMode(false);
+                      updateQueryTab(tab.id, { activeResultIndex: -2 });
+                    }}
+                    className="cursor-pointer rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap"
                     style={{
                       backgroundColor: showingPlan ? "var(--bg-canvas)" : "transparent",
                       color: showingPlan ? "var(--accent)" : "var(--text-secondary)",
@@ -990,8 +1107,12 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
                 {canShowChart && (
                   <button
                     type="button"
-                    onClick={() => updateQueryTab(tab.id, { activeResultIndex: -3 })}
-                    className="flex cursor-pointer items-center gap-1 rounded px-2.5 py-1 text-xs font-medium"
+                    onClick={() => {
+                      setActivePinId(null);
+                      setCompareMode(false);
+                      updateQueryTab(tab.id, { activeResultIndex: -3 });
+                    }}
+                    className="flex cursor-pointer items-center gap-1 rounded px-2.5 py-1 text-xs font-medium whitespace-nowrap"
                     style={{
                       backgroundColor: showingChart ? "var(--bg-canvas)" : "transparent",
                       color: showingChart ? "var(--accent)" : "var(--text-secondary)",
@@ -1001,10 +1122,65 @@ function QueryTabView({ tab }: { tab: QueryTab }) {
                     {t("query.chartTab")}
                   </button>
                 )}
+
+                <div className="ml-auto flex shrink-0 items-center gap-1 pl-2">
+                  {activeResult && !activePinned && !compareMode && activeResult.columns.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={pinnedResults.length >= 8}
+                      onClick={() => {
+                        if (pinnedResults.length >= 8) {
+                          pushToast("info", t("resultPin.pinMaxReached"));
+                          return;
+                        }
+                        pinQueryResult(tab.id, activeResult, tab.sql);
+                      }}
+                      title={
+                        pinnedResults.length >= 8
+                          ? t("resultPin.pinMaxReached")
+                          : t("resultPin.pinBtn")
+                      }
+                      className="dbcat-icon-btn flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[11px] disabled:cursor-default disabled:opacity-40"
+                      style={{
+                        borderColor: "var(--border-subtle)",
+                        color: "var(--text-secondary)",
+                      }}
+                    >
+                      <Pin className="h-3 w-3" />
+                      {t("resultPin.pinBtn")}
+                    </button>
+                  )}
+                  {comparableOptions.length >= 2 && (
+                    <button
+                      type="button"
+                      onClick={() => setCompareMode((v) => !v)}
+                      className="flex cursor-pointer items-center gap-1 rounded border px-2 py-0.5 text-[11px] font-medium"
+                      style={{
+                        borderColor: compareMode ? "var(--accent)" : "var(--border-subtle)",
+                        backgroundColor: compareMode ? "var(--accent-soft)" : "transparent",
+                        color: compareMode ? "var(--accent)" : "var(--text-secondary)",
+                      }}
+                    >
+                      <GitCompareArrows className="h-3 w-3" />
+                      {compareMode ? t("resultPin.exitCompare") : t("resultPin.compareBtn")}
+                    </button>
+                  )}
+                </div>
               </div>
 
               <div className="min-h-0 flex-1 overflow-hidden">
-                {showingPlan && tab.explainPlan ? (
+                {compareMode ? (
+                  <Suspense fallback={null}>
+                    <ResultDiffView options={comparableOptions} />
+                  </Suspense>
+                ) : activePinned ? (
+                  <DataGrid
+                    result={activePinned.result}
+                    dialect={copySqlDialect}
+                    tableName={tab.objectMeta?.name}
+                    schemaName={activeSchema}
+                  />
+                ) : showingPlan && tab.explainPlan ? (
                   <Suspense fallback={null}>
                     <ExplainPanel
                       plan={tab.explainPlan}
@@ -1881,7 +2057,18 @@ export function TabWorkspace() {
               ) : (
                 <DbCatLogo size={15} withBackground={false} className="shrink-0" />
               )}
-              <span className="whitespace-nowrap">{title}</span>
+              <span className="whitespace-nowrap">
+                {title}
+                {tab.type === "query" && tab.filePath && tab.sql !== tab.savedSql && (
+                  <span
+                    className="ml-1 inline-block text-[10px]"
+                    style={{ color: "var(--warning)" }}
+                    title={t("query.unsavedChanges")}
+                  >
+                    ●
+                  </span>
+                )}
+              </span>
               <button
                 type="button"
                 aria-label={t("tabs.closeTab", { title })}

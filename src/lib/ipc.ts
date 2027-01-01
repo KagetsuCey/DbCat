@@ -2467,3 +2467,91 @@ export async function importWorkspaceBundle(
   requireTauri();
   return invoke<WorkspaceBundleImportResult>("import_workspace_bundle", { options });
 }
+
+export interface SqlFileContent {
+  path: string;
+  content: string;
+  size_bytes: number;
+}
+
+export async function readSqlFile(path: string): Promise<SqlFileContent> {
+  requireTauri();
+  return invoke<SqlFileContent>("read_sql_file", { path });
+}
+
+export async function writeSqlFile(path: string, content: string): Promise<number> {
+  requireTauri();
+  return invoke<number>("write_sql_file", { path, content });
+}
+
+export interface DbSearchOptions {
+  database?: string | null;
+  schema?: string | null;
+  query: string;
+  search_tables?: boolean;
+  search_views?: boolean;
+  search_columns?: boolean;
+  search_routines?: boolean;
+  search_triggers?: boolean;
+  case_sensitive?: boolean;
+  max_results?: number;
+}
+
+export interface DbSearchHit {
+  database: string;
+  schema?: string | null;
+  object_type: "table" | "view" | "column" | "procedure" | "function" | "trigger" | string;
+  object_name: string;
+  parent_name?: string | null;
+  matched_in: "name" | "definition" | "comment" | string;
+  snippet: string;
+}
+
+export interface DbSearchResult {
+  hits: DbSearchHit[];
+  truncated: boolean;
+  duration_ms: number;
+  scanned_objects: number;
+}
+
+export async function searchDatabaseObjects(
+  connectionId: string,
+  options: DbSearchOptions,
+): Promise<DbSearchResult> {
+  requireTauri();
+  return invoke<DbSearchResult>("search_database_objects", { connectionId, options });
+}
+
+export interface DataTransferRequest {
+  source_connection_id: string;
+  source_database?: string | null;
+  source_schema?: string | null;
+  source_table?: string | null;
+  source_sql?: string | null;
+  target_connection_id: string;
+  target_database?: string | null;
+  target_schema?: string | null;
+  target_table: string;
+  create_table: boolean;
+  truncate_target: boolean;
+  batch_size?: number;
+  max_rows?: number;
+  task_id: string;
+}
+
+export interface DataTransferResult {
+  transferred_rows: number;
+  batches: number;
+  table_created: boolean;
+  truncated_target: boolean;
+  source_truncated: boolean;
+  duration_ms: number;
+  cancelled: boolean;
+}
+
+export async function transferDataDirect(
+  request: DataTransferRequest,
+): Promise<DataTransferResult> {
+  requireTauri();
+  return invoke<DataTransferResult>("transfer_data_direct", { request });
+}

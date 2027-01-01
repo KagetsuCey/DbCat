@@ -210,6 +210,10 @@ pub fn run() {
             commands::export_workspace_bundle,
             commands::preview_workspace_bundle,
             commands::import_workspace_bundle,
+            commands::read_sql_file,
+            commands::write_sql_file,
+            commands::search_database_objects,
+            commands::transfer_data_direct,
         ])
         .setup(move |app| {
             // Programmatically create the main window so WebView2 user data is strictly

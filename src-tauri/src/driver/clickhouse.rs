@@ -113,7 +113,7 @@ fn url_encode_component(raw: &str) -> String {
     out
 }
 
-fn escape_ch_string_literal(s: &str) -> String {
+pub(crate) fn escape_ch_string_literal(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -547,7 +547,7 @@ impl ClickHouseHandle {
         }
     }
 
-    async fn query_json_compact(
+    pub(crate) async fn query_json_compact(
         &self,
         sql: &str,
         database: Option<&str>,

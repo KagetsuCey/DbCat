@@ -1,5 +1,7 @@
 pub mod clickhouse;
 pub mod data_diff;
+pub mod data_transfer;
+pub mod db_search;
 pub mod ddl;
 pub mod er_diagram;
 pub mod manager;

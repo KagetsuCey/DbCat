@@ -1,12 +1,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Activity,
+  ArrowLeftRight,
   BookMarked,
   Bot,
   Database,
   Eye,
   FilePlus2,
   FolderInput,
+  FolderOpen,
   GitCompareArrows,
   GitFork,
   Languages,
@@ -15,7 +17,9 @@ import {
   Plug,
   Plus,
   Repeat2,
+  Save,
   Search,
+  SearchCode,
   Shield,
   ShieldCheck,
   Table2,
@@ -23,6 +27,7 @@ import {
 } from "lucide-react";
 import { DbEngineIcon } from "@/components/DbEngineIcon";
 import { useI18n } from "@/i18n";
+import { openSqlFileDialog, saveActiveQueryTab } from "@/lib/sqlFileActions";
 import { useWorkbenchStore } from "@/store/workbench";
 
 interface PaletteItem {
@@ -54,6 +59,8 @@ export function CommandPalette() {
   const openSchemaDiffTab = useWorkbenchStore((s) => s.openSchemaDiffTab);
   const openDataDiffTab = useWorkbenchStore((s) => s.openDataDiffTab);
   const openErDiagramTab = useWorkbenchStore((s) => s.openErDiagramTab);
+  const openDbSearchModal = useWorkbenchStore((s) => s.openDbSearchModal);
+  const openDataTransferModal = useWorkbenchStore((s) => s.openDataTransferModal);
   const openNcxModal = useWorkbenchStore((s) => s.openNcxModal);
   const openMcpModal = useWorkbenchStore((s) => s.openMcpModal);
   const openAiAssistantModal = useWorkbenchStore((s) => s.openAiAssistantModal);
@@ -97,6 +104,38 @@ export function CommandPalette() {
         label: t("palette.actionNewQuery"),
         icon: <FilePlus2 className="h-3.5 w-3.5" />,
         run: () => openQueryTab(),
+      },
+      {
+        id: "act-open-sql-file",
+        category: t("palette.catActions"),
+        label: t("palette.actionOpenSqlFile"),
+        icon: <FolderOpen className="h-3.5 w-3.5" />,
+        run: () => {
+          void openSqlFileDialog();
+        },
+      },
+      {
+        id: "act-save-sql-file",
+        category: t("palette.catActions"),
+        label: t("palette.actionSaveSqlFile"),
+        icon: <Save className="h-3.5 w-3.5" />,
+        run: () => {
+          void saveActiveQueryTab();
+        },
+      },
+      {
+        id: "act-db-search",
+        category: t("palette.catActions"),
+        label: t("palette.actionDbSearch"),
+        icon: <SearchCode className="h-3.5 w-3.5" />,
+        run: () => openDbSearchModal(),
+      },
+      {
+        id: "act-data-transfer",
+        category: t("palette.catActions"),
+        label: t("palette.actionDataTransfer"),
+        icon: <ArrowLeftRight className="h-3.5 w-3.5" />,
+        run: () => openDataTransferModal(),
       },
       {
         id: "act-snippets",

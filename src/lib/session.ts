@@ -36,6 +36,7 @@ export type PersistedTab =
       schema?: string;
       sql: string;
       maxRows: number;
+      filePath?: string;
       objectMeta?: PersistedObjectMeta;
     }
   | {
@@ -139,6 +140,7 @@ export function buildPersistedSession(input: SessionSnapshotInput): PersistedWor
         schema: tab.schema,
         sql: tab.sql.length > MAX_SINGLE_SQL_CHARS ? tab.sql.slice(0, MAX_SINGLE_SQL_CHARS) : tab.sql,
         maxRows: clamp(tab.maxRows, 100, 10000, 1000),
+        filePath: tab.filePath,
         objectMeta: tab.objectMeta,
       });
     } else if (tab.type === "table") {
@@ -302,6 +304,9 @@ export function sanitizeSession(
           : maxQueryIndex + 1;
       maxQueryIndex = Math.max(maxQueryIndex, qIdx);
       seenIds.add(item.id);
+      const restoredFilePath =
+        typeof item.filePath === "string" && item.filePath.trim() ? item.filePath.trim() : undefined;
+      const restoredSql = typeof item.sql === "string" ? item.sql : "";
       restoredTabs.push({
         id: item.id,
         type: "query",
@@ -310,10 +315,12 @@ export function sanitizeSession(
         connectionId: connValid ? item.connectionId : undefined,
         database: connValid && typeof item.database === "string" ? item.database : undefined,
         schema: connValid && typeof item.schema === "string" ? item.schema : undefined,
-        sql: typeof item.sql === "string" ? item.sql : "",
+        sql: restoredSql,
         maxRows: clamp(item.maxRows ?? 1000, 100, 10000, 1000),
         isRunning: false,
         activeResultIndex: 0,
+        filePath: restoredFilePath,
+        savedSql: restoredFilePath ? restoredSql : undefined,
         objectMeta:
           connValid &&
           item.objectMeta &&
