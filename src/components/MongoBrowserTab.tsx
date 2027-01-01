@@ -1,10 +1,14 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { open as openFileDialog, save as saveFileDialog } from "@tauri-apps/plugin-dialog";
 import {
+  Bot,
   ChevronLeft,
   ChevronRight,
   Code2,
   Copy,
+  Download,
   FileJson,
+  KeyRound,
   Layers,
   Loader2,
   Pencil,
@@ -14,22 +18,30 @@ import {
   Table2,
   Terminal,
   Trash2,
+  Upload,
   X,
 } from "lucide-react";
 import { ActionDialog } from "@/components/ContextMenu";
 import { useI18n } from "@/i18n";
 import {
+  type IndexInfo,
   formatIpcError,
+  isTauriRuntime,
+  listTableIndexes,
   mongoAggregate,
+  mongoCreateIndex,
   mongoDeleteDocuments,
+  mongoDropIndex,
+  mongoExportCollection,
   mongoFindDocuments,
+  mongoImportCollection,
   mongoInsertDocument,
   mongoRunCommand,
   mongoUpdateDocument,
 } from "@/lib/ipc";
 import { type MongoTab, useWorkbenchStore } from "@/store/workbench";
 
-type MongoView = "documents" | "aggregate" | "console";
+type MongoView = "documents" | "aggregate" | "indexes" | "console";
 type DocDisplayMode = "json" | "table";
 
 const DESTRUCTIVE_MONGO_CMDS = new Set([
@@ -118,6 +130,123 @@ export function MongoBrowserTab({ tab }: { tab: MongoTab }) {
   const [cmdError, setCmdError] = useState<string | null>(null);
   const [isRunningCmd, setIsRunningCmd] = useState(false);
   const [pendingDestructiveCmd, setPendingDestructiveCmd] = useState<string | null>(null);
+
+  // Indexes view state
+  const [indexes, setIndexes] = useState<IndexInfo[]>([]);
+  const [idxLoading, setIdxLoading] = useState(false);
+  const [idxError, setIdxError] = useState<string | null>(null);
+  const [createIdxOpen, setCreateIdxOpen] = useState(false);
+  const [idxKeysJson, setIdxKeysJson] = useState('{ "created_at": -1 }');
+  const [idxName, setIdxName] = useState("");
+  const [idxUnique, setIdxUnique] = useState(false);
+  const [confirmDropIdx, setConfirmDropIdx] = useState<string | null>(null);
+
+  const openAiAssistantModal = useWorkbenchStore((s) => s.openAiAssistantModal);
+
+  const loadIndexes = useCallback(async () => {
+    if (!tab.collection) return;
+    setIdxLoading(true);
+    setIdxError(null);
+    try {
+      const list = await listTableIndexes(tab.connectionId, tab.database, tab.collection);
+      setIndexes(list);
+    } catch (err) {
+      setIdxError(formatIpcError(err));
+    } finally {
+      setIdxLoading(false);
+    }
+  }, [tab.connectionId, tab.database, tab.collection]);
+
+  useEffect(() => {
+    if (view === "indexes" && tab.collection) {
+      void loadIndexes();
+    }
+  }, [view, tab.collection, loadIndexes]);
+
+  const handleExport = async () => {
+    if (!tab.collection || !isTauriRuntime()) return;
+    const selected = await saveFileDialog({
+      defaultPath: `${tab.collection}.ndjson`,
+      filters: [
+        { name: "NDJSON", extensions: ["ndjson"] },
+        { name: "JSON Array", extensions: ["json"] },
+      ],
+    });
+    if (typeof selected !== "string") return;
+    const fmt = selected.toLowerCase().endsWith(".json") ? "json" : "ndjson";
+    try {
+      const res = await mongoExportCollection(
+        tab.connectionId,
+        tab.database,
+        tab.collection,
+        selected,
+        fmt,
+        filterJson,
+      );
+      pushToast("success", t("mongo.exportedToast", { count: res.row_count, ms: res.duration_ms }));
+    } catch (err) {
+      pushToast("error", formatIpcError(err));
+    }
+  };
+
+  const handleImport = async () => {
+    if (!tab.collection || !isTauriRuntime()) return;
+    const selected = await openFileDialog({
+      multiple: false,
+      directory: false,
+      filters: [{ name: "JSON / NDJSON", extensions: ["json", "ndjson"] }],
+    });
+    if (typeof selected !== "string") return;
+    const fmt = selected.toLowerCase().endsWith(".ndjson") ? "ndjson" : "json";
+    try {
+      const res = await mongoImportCollection(
+        tab.connectionId,
+        tab.database,
+        tab.collection,
+        selected,
+        fmt,
+      );
+      pushToast("success", t("mongo.importedToast", { count: res.row_count, ms: res.duration_ms }));
+      await loadDocuments(0);
+    } catch (err) {
+      pushToast("error", formatIpcError(err));
+    }
+  };
+
+  const handleCreateIndex = async () => {
+    if (!tab.collection) return;
+    setIdxError(null);
+    try {
+      const created = await mongoCreateIndex(
+        tab.connectionId,
+        tab.database,
+        tab.collection,
+        idxKeysJson,
+        idxUnique,
+        idxName.trim() || null,
+      );
+      pushToast("success", t("mongo.indexCreatedToast", { name: created }));
+      setCreateIdxOpen(false);
+      setIdxName("");
+      setIdxUnique(false);
+      await loadIndexes();
+    } catch (err) {
+      setIdxError(formatIpcError(err));
+    }
+  };
+
+  const handleDropIndex = async (name: string) => {
+    if (!tab.collection) return;
+    try {
+      await mongoDropIndex(tab.connectionId, tab.database, tab.collection, name);
+      pushToast("success", t("mongo.indexDroppedToast", { name }));
+      setConfirmDropIdx(null);
+      await loadIndexes();
+    } catch (err) {
+      pushToast("error", formatIpcError(err));
+      setConfirmDropIdx(null);
+    }
+  };
 
   const loadDocuments = useCallback(
     async (nextSkip = skip) => {
@@ -289,7 +418,7 @@ export function MongoBrowserTab({ tab }: { tab: MongoTab }) {
             className="ml-2 flex items-center rounded-md border p-0.5"
             style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-panel)" }}
           >
-            {(["documents", "aggregate", "console"] as MongoView[]).map((v) => {
+            {(["documents", "aggregate", "indexes", "console"] as MongoView[]).map((v) => {
               const active = view === v;
               const disabled = v !== "console" && !tab.collection;
               return (
@@ -306,6 +435,7 @@ export function MongoBrowserTab({ tab }: { tab: MongoTab }) {
                 >
                   {v === "documents" && <Code2 className="h-3 w-3" />}
                   {v === "aggregate" && <Layers className="h-3 w-3" />}
+                  {v === "indexes" && <KeyRound className="h-3 w-3" />}
                   {v === "console" && <Terminal className="h-3 w-3" />}
                   {t(`mongo.view.${v}`)}
                 </button>
@@ -313,11 +443,54 @@ export function MongoBrowserTab({ tab }: { tab: MongoTab }) {
             })}
           </div>
         </div>
-        {readOnly && (
-          <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-400">
-            {t("mongo.readOnlyBadge")}
-          </span>
-        )}
+        <div className="flex items-center gap-1.5">
+          {tab.collection && (
+            <>
+              <button
+                type="button"
+                onClick={() => void handleExport()}
+                className="flex cursor-pointer items-center gap-1 rounded border px-2 py-1 text-[11px] dbcat-row-hover"
+                style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+              >
+                <Download className="h-3 w-3" />
+                {t("mongo.exportBtn")}
+              </button>
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={() => void handleImport()}
+                  className="flex cursor-pointer items-center gap-1 rounded border px-2 py-1 text-[11px] dbcat-row-hover"
+                  style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+                >
+                  <Upload className="h-3 w-3" />
+                  {t("mongo.importBtn")}
+                </button>
+              )}
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() =>
+              openAiAssistantModal({
+                task: "generate_mongo_query",
+                connectionId: tab.connectionId,
+                database: tab.database,
+                dbType: "mongodb",
+                defaultPrompt: tab.collection ? `Collection: ${tab.collection} ` : "",
+              })
+            }
+            className="flex cursor-pointer items-center gap-1 rounded border px-2 py-1 text-[11px] dbcat-row-hover"
+            style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+          >
+            <Bot className="h-3 w-3" />
+            {t("mongo.aiAssist")}
+          </button>
+          {readOnly && (
+            <span className="rounded bg-amber-500/15 px-2 py-0.5 text-[11px] text-amber-400">
+              {t("mongo.readOnlyBadge")}
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Documents View */}
@@ -729,6 +902,184 @@ export function MongoBrowserTab({ tab }: { tab: MongoTab }) {
           danger
           onCancel={() => setConfirmDeleteId(null)}
           onConfirm={() => void handleDeleteDoc(confirmDeleteId)}
+        />
+      )}
+
+      {/* Indexes View */}
+      {view === "indexes" && tab.collection && (
+        <div className="flex min-h-0 flex-1 flex-col gap-2 p-3">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-medium" style={{ color: "var(--text-secondary)" }}>
+              {tab.database}.{tab.collection} — {t("mongo.view.indexes")}
+            </span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => void loadIndexes()}
+                className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs dbcat-row-hover"
+                style={{ borderColor: "var(--border-subtle)", color: "var(--text-primary)" }}
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${idxLoading ? "animate-spin" : ""}`} />
+              </button>
+              {!readOnly && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setIdxError(null);
+                    setCreateIdxOpen(true);
+                  }}
+                  className="flex cursor-pointer items-center gap-1 rounded px-2.5 py-1 text-xs font-medium"
+                  style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  {t("mongo.createIndexBtn")}
+                </button>
+              )}
+            </div>
+          </div>
+          {idxError && (
+            <div className="rounded border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-400">
+              {idxError}
+            </div>
+          )}
+          <div
+            className="min-h-0 flex-1 overflow-auto rounded-lg border"
+            style={{ borderColor: "var(--border-subtle)", backgroundColor: "var(--bg-surface)" }}
+          >
+            <table className="w-full border-collapse text-left font-mono text-xs">
+              <thead>
+                <tr>
+                  <th className="border-b px-3 py-2" style={{ borderColor: "var(--border-subtle)" }}>
+                    Name
+                  </th>
+                  <th className="border-b px-3 py-2" style={{ borderColor: "var(--border-subtle)" }}>
+                    Keys
+                  </th>
+                  <th className="border-b px-3 py-2" style={{ borderColor: "var(--border-subtle)" }}>
+                    Unique
+                  </th>
+                  <th className="border-b px-3 py-2 text-right" style={{ borderColor: "var(--border-subtle)" }}>
+                    Actions
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                {indexes.length === 0 ? (
+                  <tr>
+                    <td colSpan={4} className="px-3 py-6 text-center" style={{ color: "var(--text-muted)" }}>
+                      {t("mongo.noIndexes")}
+                    </td>
+                  </tr>
+                ) : (
+                  indexes.map((idx) => (
+                    <tr key={idx.name} className="dbcat-row-hover">
+                      <td className="border-b px-3 py-2" style={{ borderColor: "var(--border-subtle)" }}>
+                        {idx.name}
+                      </td>
+                      <td className="border-b px-3 py-2" style={{ borderColor: "var(--border-subtle)" }}>
+                        {idx.columns.join(", ")}
+                      </td>
+                      <td className="border-b px-3 py-2" style={{ borderColor: "var(--border-subtle)" }}>
+                        {idx.non_unique ? "NO" : "YES"}
+                      </td>
+                      <td className="border-b px-3 py-2 text-right" style={{ borderColor: "var(--border-subtle)" }}>
+                        {!readOnly && idx.name !== "_id_" && (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDropIdx(idx.name)}
+                            className="dbcat-icon-btn rounded p-1 text-red-400"
+                            title={t("mongo.dropIndexTitle")}
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {createIdxOpen && (
+        <div className="dbcat-backdrop fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="dbcat-modal flex w-full max-w-md flex-col gap-3 rounded-xl border p-4">
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
+                {t("mongo.createIndexTitle")}
+              </h3>
+              <button type="button" onClick={() => setCreateIdxOpen(false)} className="dbcat-icon-btn rounded p-1">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <label className="text-xs">
+              <span className="mb-1 block" style={{ color: "var(--text-secondary)" }}>
+                {t("mongo.indexKeysLabel")}
+              </span>
+              <input
+                type="text"
+                value={idxKeysJson}
+                onChange={(e) => setIdxKeysJson(e.target.value)}
+                className="w-full rounded border px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: "var(--border-subtle)",
+                  color: "var(--text-primary)",
+                }}
+              />
+            </label>
+            <label className="text-xs">
+              <span className="mb-1 block" style={{ color: "var(--text-secondary)" }}>
+                {t("mongo.indexNameLabel")}
+              </span>
+              <input
+                type="text"
+                value={idxName}
+                onChange={(e) => setIdxName(e.target.value)}
+                className="w-full rounded border px-2.5 py-1.5 font-mono text-xs outline-none focus:border-[var(--accent)]"
+                style={{
+                  backgroundColor: "var(--bg-surface)",
+                  borderColor: "var(--border-subtle)",
+                  color: "var(--text-primary)",
+                }}
+              />
+            </label>
+            <label className="flex cursor-pointer items-center gap-2 text-xs">
+              <input type="checkbox" checked={idxUnique} onChange={(e) => setIdxUnique(e.target.checked)} />
+              <span style={{ color: "var(--text-secondary)" }}>{t("mongo.indexUniqueLabel")}</span>
+            </label>
+            {idxError && <div className="text-xs text-red-400">{idxError}</div>}
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setCreateIdxOpen(false)}
+                className="cursor-pointer rounded border px-3 py-1.5 text-xs dbcat-row-hover"
+                style={{ borderColor: "var(--border-subtle)", color: "var(--text-secondary)" }}
+              >
+                {t("mongo.cancelBtn")}
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCreateIndex()}
+                className="cursor-pointer rounded px-3 py-1.5 text-xs font-medium"
+                style={{ backgroundColor: "var(--accent)", color: "var(--accent-fg)" }}
+              >
+                {t("mongo.saveBtn")}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {confirmDropIdx && (
+        <ActionDialog
+          title={t("mongo.dropIndexTitle")}
+          description={`${t("mongo.dropIndexDesc")} ${confirmDropIdx}`}
+          danger
+          onCancel={() => setConfirmDropIdx(null)}
+          onConfirm={() => void handleDropIndex(confirmDropIdx)}
         />
       )}
 

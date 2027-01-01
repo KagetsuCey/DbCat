@@ -130,7 +130,6 @@ export function CommandPalette() {
             return (
               dt !== "redis" &&
               dt !== "clickhouse" &&
-              dt !== "mssql" &&
               dt !== "mongodb" &&
               (databasesByConn[id]?.length ?? 0) > 0
             );
@@ -138,7 +137,13 @@ export function CommandPalette() {
           if (!cid) return;
           const c = connections.find((x) => x.id === cid);
           const db = databasesByConn[cid]?.[0];
-          if (db) openErDiagramTab(cid, db, c?.db_type === "postgres" ? "public" : undefined);
+          if (db) {
+            openErDiagramTab(
+              cid,
+              db,
+              c?.db_type === "postgres" ? "public" : c?.db_type === "mssql" ? "dbo" : undefined,
+            );
+          }
         },
       },
       {

@@ -9,9 +9,12 @@ use std::time::Instant;
 use rusqlite::types::Value as SqliteValue;
 use rust_xlsxwriter::{Format, Workbook};
 
+use crate::driver::clickhouse::{self, ClickHouseHandle};
+use crate::driver::mssql::{self, MssqlHandle};
 use crate::driver::postgres::{self, PgExportValue, PostgresHandle};
 use crate::driver::sql_split::{
-    is_read_only_statement, quote_double_ident, split_sql_statements_with_options,
+    is_read_only_statement, quote_double_ident, quote_mysql_ident,
+    split_sql_statements_with_options,
 };
 use crate::driver::sqlite::{self, SqliteHandle};
 use crate::driver::transfer::{
@@ -21,7 +24,7 @@ use crate::driver::transfer::{
     StreamingSqlSplitter, TransferProgress, TransferResult, MAX_COLLECTED_ERRORS,
     PROGRESS_INTERVAL, PROGRESS_ROW_STEP,
 };
-use crate::driver::{TableFilter, TableSort};
+use crate::driver::{CellValue, TableFilter, TableSort};
 use crate::error::AppError;
 
 const JS_MAX_SAFE_INT: i128 = 9_007_199_254_740_991;
@@ -1812,6 +1815,498 @@ where
     })
 }
 
+fn cell_to_export_val(cell: CellValue) -> ExportVal {
+    match cell {
+        CellValue::Null => ExportVal::Null,
+        CellValue::Bool(b) => ExportVal::Int(if b { "1" } else { "0" }.into()),
+        CellValue::Int(s) => ExportVal::Int(s),
+        CellValue::Decimal(s) => ExportVal::Decimal(s),
+        CellValue::Float(f) => ExportVal::Float(f),
+        CellValue::DateTime(s) => ExportVal::DateTime(s),
+        CellValue::Bytes(hex_s) => ExportVal::Binary(hex::decode(&hex_s).unwrap_or_default()),
+        CellValue::Text(s) | CellValue::Json(s) => ExportVal::Text(s),
+    }
+}
+
+enum GenericSqlDialect {
+    Mssql,
+    ClickHouse,
+}
+
+fn format_clickhouse_sql_literal(val: &ExportVal) -> String {
+    match val {
+        ExportVal::Null => "NULL".into(),
+        ExportVal::Int(s) | ExportVal::Decimal(s) => {
+            if !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E'))
+            {
+                s.clone()
+            } else {
+                escape_clickhouse_string(s)
+            }
+        }
+        ExportVal::Float(n) => {
+            if n.is_finite() {
+                n.to_string()
+            } else {
+                "NULL".into()
+            }
+        }
+        ExportVal::Binary(bytes) => format!("unhex('{}')", hex::encode_upper(bytes)),
+        ExportVal::Text(s) | ExportVal::DateTime(s) => escape_clickhouse_string(s),
+    }
+}
+
+fn escape_clickhouse_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\0' => out.push_str("\\0"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn format_mssql_sql_literal(val: &ExportVal) -> String {
+    match val {
+        ExportVal::Null => "NULL".into(),
+        ExportVal::Int(s) | ExportVal::Decimal(s) => {
+            if !s.is_empty()
+                && s.bytes()
+                    .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b'e' | b'E'))
+            {
+                s.clone()
+            } else {
+                format!("N'{}'", s.replace('\'', "''"))
+            }
+        }
+        ExportVal::Float(n) => {
+            if n.is_finite() {
+                n.to_string()
+            } else {
+                "NULL".into()
+            }
+        }
+        ExportVal::Binary(bytes) => format!("0x{}", hex::encode_upper(bytes)),
+        ExportVal::Text(s) | ExportVal::DateTime(s) => format!("N'{}'", s.replace('\'', "''")),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn write_generic_sql_inserts<F>(
+    target_table: &str,
+    quoted_cols: &[String],
+    rows: Vec<Vec<ExportVal>>,
+    ddl: Option<&str>,
+    dialect: GenericSqlDialect,
+    options: &ExportOptions,
+    output_path: &Path,
+    task_id: &str,
+    cancel_flag: &AtomicBool,
+    progress_cb: &mut F,
+) -> Result<(u64, bool), AppError>
+where
+    F: FnMut(TransferProgress),
+{
+    let file = File::create(output_path)?;
+    let mut writer = CountingWriter::new(BufWriter::new(file));
+    if let Some(d) = ddl {
+        if options.include_ddl {
+            if options.drop_table {
+                writeln!(writer, "DROP TABLE IF EXISTS {target_table};")?;
+            }
+            writeln!(writer, "{d}\n")?;
+        }
+    }
+    let col_list = quoted_cols.join(", ");
+    let mut processed = 0u64;
+    let mut cancelled = false;
+    if options.include_data {
+        for row in rows {
+            if cancel_flag.load(Ordering::Relaxed) {
+                cancelled = true;
+                break;
+            }
+            let lits: Vec<String> = row
+                .iter()
+                .map(|v| match dialect {
+                    GenericSqlDialect::Mssql => format_mssql_sql_literal(v),
+                    GenericSqlDialect::ClickHouse => format_clickhouse_sql_literal(v),
+                })
+                .collect();
+            writeln!(
+                writer,
+                "INSERT INTO {target_table} ({col_list}) VALUES ({});",
+                lits.join(", ")
+            )?;
+            processed += 1;
+            if processed.is_multiple_of(PROGRESS_ROW_STEP) {
+                progress_cb(TransferProgress {
+                    task_id: task_id.to_string(),
+                    direction: "export".into(),
+                    processed_rows: processed,
+                    total_rows: None,
+                    bytes_processed: file_size_or_zero(output_path),
+                    current_item: Some(target_table.to_string()),
+                    done: false,
+                    cancelled: false,
+                    error: None,
+                });
+            }
+        }
+    }
+    writer.flush()?;
+    Ok((processed, cancelled))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn export_table_mssql<F>(
+    handle: &MssqlHandle,
+    database: &str,
+    schema: Option<&str>,
+    table: &str,
+    filters: &[TableFilter],
+    sort: Option<&TableSort>,
+    options: &ExportOptions,
+    output_path: &Path,
+    task_id: &str,
+    cancel_flag: &AtomicBool,
+    mut progress_cb: F,
+) -> Result<TransferResult, AppError>
+where
+    F: FnMut(TransferProgress),
+{
+    validate_output_path(output_path)?;
+    let started = Instant::now();
+    let ddl_only_sql = options.format == ExportFormat::Sql && !options.include_data;
+    let (col_names, rows) = if ddl_only_sql {
+        (Vec::new(), Vec::new())
+    } else {
+        let (names, raw_rows) =
+            mssql::fetch_export_table_rows(handle, database, schema, table, filters, sort).await?;
+        let converted = raw_rows
+            .into_iter()
+            .map(|r| r.into_iter().map(cell_to_export_val).collect())
+            .collect();
+        (names, converted)
+    };
+
+    let (processed, cancelled) = if options.format == ExportFormat::Sql {
+        let sch = schema.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("dbo");
+        let tbl_q = format!(
+            "{}.{}",
+            mssql::quote_mssql_ident(sch)?,
+            mssql::quote_mssql_ident(table)?
+        );
+        let qcols = col_names
+            .iter()
+            .map(|c| mssql::quote_mssql_ident(c))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ddl = if options.include_ddl {
+            mssql::get_table_ddl(handle, database, Some(sch), table)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        write_generic_sql_inserts(
+            &tbl_q,
+            &qcols,
+            rows,
+            ddl.as_deref(),
+            GenericSqlDialect::Mssql,
+            options,
+            output_path,
+            task_id,
+            cancel_flag,
+            &mut progress_cb,
+        )
+        .await?
+    } else {
+        write_export_rows_async(
+            &col_names,
+            rows,
+            options,
+            output_path,
+            task_id,
+            Some(table),
+            cancel_flag,
+            &mut progress_cb,
+        )
+        .await?
+    };
+
+    let bytes = file_size_or_zero(output_path);
+    progress_cb(TransferProgress {
+        task_id: task_id.to_string(),
+        direction: "export".into(),
+        processed_rows: processed,
+        total_rows: Some(processed),
+        bytes_processed: bytes,
+        current_item: Some(table.to_string()),
+        done: true,
+        cancelled,
+        error: None,
+    });
+    Ok(TransferResult {
+        processed_rows: processed,
+        bytes_written: bytes,
+        cancelled,
+        output_path: output_path.to_string_lossy().into_owned(),
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn export_query_mssql<F>(
+    handle: &MssqlHandle,
+    read_only: bool,
+    database: Option<&str>,
+    sql: &str,
+    options: &ExportOptions,
+    output_path: &Path,
+    task_id: &str,
+    cancel_flag: &AtomicBool,
+    mut progress_cb: F,
+) -> Result<TransferResult, AppError>
+where
+    F: FnMut(TransferProgress),
+{
+    validate_output_path(output_path)?;
+    let started = Instant::now();
+    let (col_names, raw_rows) =
+        mssql::fetch_export_query_rows(handle, read_only, database, sql).await?;
+    let rows: Vec<Vec<ExportVal>> = raw_rows
+        .into_iter()
+        .map(|r| r.into_iter().map(cell_to_export_val).collect())
+        .collect();
+    let (processed, cancelled) = if options.format == ExportFormat::Sql {
+        let qcols = col_names
+            .iter()
+            .map(|c| mssql::quote_mssql_ident(c))
+            .collect::<Result<Vec<_>, _>>()?;
+        write_generic_sql_inserts(
+            "[query_result]",
+            &qcols,
+            rows,
+            None,
+            GenericSqlDialect::Mssql,
+            options,
+            output_path,
+            task_id,
+            cancel_flag,
+            &mut progress_cb,
+        )
+        .await?
+    } else {
+        write_export_rows_async(
+            &col_names,
+            rows,
+            options,
+            output_path,
+            task_id,
+            None,
+            cancel_flag,
+            &mut progress_cb,
+        )
+        .await?
+    };
+    let bytes = file_size_or_zero(output_path);
+    progress_cb(TransferProgress {
+        task_id: task_id.to_string(),
+        direction: "export".into(),
+        processed_rows: processed,
+        total_rows: Some(processed),
+        bytes_processed: bytes,
+        current_item: None,
+        done: true,
+        cancelled,
+        error: None,
+    });
+    Ok(TransferResult {
+        processed_rows: processed,
+        bytes_written: bytes,
+        cancelled,
+        output_path: output_path.to_string_lossy().into_owned(),
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn export_table_clickhouse<F>(
+    handle: &ClickHouseHandle,
+    database: &str,
+    table: &str,
+    filters: &[TableFilter],
+    sort: Option<&TableSort>,
+    options: &ExportOptions,
+    output_path: &Path,
+    task_id: &str,
+    cancel_flag: &AtomicBool,
+    mut progress_cb: F,
+) -> Result<TransferResult, AppError>
+where
+    F: FnMut(TransferProgress),
+{
+    validate_output_path(output_path)?;
+    let started = Instant::now();
+    let ddl_only_sql = options.format == ExportFormat::Sql && !options.include_data;
+    let (col_names, rows) = if ddl_only_sql {
+        (Vec::new(), Vec::new())
+    } else {
+        let (names, raw_rows) =
+            clickhouse::fetch_export_table_rows(handle, database, table, filters, sort).await?;
+        let converted = raw_rows
+            .into_iter()
+            .map(|r| r.into_iter().map(cell_to_export_val).collect())
+            .collect();
+        (names, converted)
+    };
+
+    let (processed, cancelled) = if options.format == ExportFormat::Sql {
+        let tbl_q = format!("{}.{}", quote_mysql_ident(database)?, quote_mysql_ident(table)?);
+        let qcols = col_names
+            .iter()
+            .map(|c| quote_mysql_ident(c))
+            .collect::<Result<Vec<_>, _>>()?;
+        let ddl = if options.include_ddl {
+            clickhouse::get_table_ddl(handle, database, table)
+                .await
+                .ok()
+        } else {
+            None
+        };
+        write_generic_sql_inserts(
+            &tbl_q,
+            &qcols,
+            rows,
+            ddl.as_deref(),
+            GenericSqlDialect::ClickHouse,
+            options,
+            output_path,
+            task_id,
+            cancel_flag,
+            &mut progress_cb,
+        )
+        .await?
+    } else {
+        write_export_rows_async(
+            &col_names,
+            rows,
+            options,
+            output_path,
+            task_id,
+            Some(table),
+            cancel_flag,
+            &mut progress_cb,
+        )
+        .await?
+    };
+
+    let bytes = file_size_or_zero(output_path);
+    progress_cb(TransferProgress {
+        task_id: task_id.to_string(),
+        direction: "export".into(),
+        processed_rows: processed,
+        total_rows: Some(processed),
+        bytes_processed: bytes,
+        current_item: Some(table.to_string()),
+        done: true,
+        cancelled,
+        error: None,
+    });
+    Ok(TransferResult {
+        processed_rows: processed,
+        bytes_written: bytes,
+        cancelled,
+        output_path: output_path.to_string_lossy().into_owned(),
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn export_query_clickhouse<F>(
+    handle: &ClickHouseHandle,
+    read_only: bool,
+    database: Option<&str>,
+    sql: &str,
+    options: &ExportOptions,
+    output_path: &Path,
+    task_id: &str,
+    cancel_flag: &AtomicBool,
+    mut progress_cb: F,
+) -> Result<TransferResult, AppError>
+where
+    F: FnMut(TransferProgress),
+{
+    validate_output_path(output_path)?;
+    let started = Instant::now();
+    let (col_names, raw_rows) =
+        clickhouse::fetch_export_query_rows(handle, read_only, database, sql).await?;
+    let rows: Vec<Vec<ExportVal>> = raw_rows
+        .into_iter()
+        .map(|r| r.into_iter().map(cell_to_export_val).collect())
+        .collect();
+    let (processed, cancelled) = if options.format == ExportFormat::Sql {
+        let qcols = col_names
+            .iter()
+            .map(|c| quote_mysql_ident(c))
+            .collect::<Result<Vec<_>, _>>()?;
+        write_generic_sql_inserts(
+            "`query_result`",
+            &qcols,
+            rows,
+            None,
+            GenericSqlDialect::ClickHouse,
+            options,
+            output_path,
+            task_id,
+            cancel_flag,
+            &mut progress_cb,
+        )
+        .await?
+    } else {
+        write_export_rows_async(
+            &col_names,
+            rows,
+            options,
+            output_path,
+            task_id,
+            None,
+            cancel_flag,
+            &mut progress_cb,
+        )
+        .await?
+    };
+    let bytes = file_size_or_zero(output_path);
+    progress_cb(TransferProgress {
+        task_id: task_id.to_string(),
+        direction: "export".into(),
+        processed_rows: processed,
+        total_rows: Some(processed),
+        bytes_processed: bytes,
+        current_item: None,
+        done: true,
+        cancelled,
+        error: None,
+    });
+    Ok(TransferResult {
+        processed_rows: processed,
+        bytes_written: bytes,
+        cancelled,
+        output_path: output_path.to_string_lossy().into_owned(),
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1973,5 +2468,37 @@ mod tests {
 
         drop(handle);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn formats_clickhouse_and_mssql_sql_literals_safely() {
+        assert_eq!(
+            format_clickhouse_sql_literal(&ExportVal::Null),
+            "NULL"
+        );
+        assert_eq!(
+            format_clickhouse_sql_literal(&ExportVal::Text("a\\b'c\nd\re\0f".into())),
+            "'a\\\\b\\'c\\nd\\re\\0f'"
+        );
+        assert_eq!(
+            format_clickhouse_sql_literal(&ExportVal::Binary(vec![0x0A, 0xFF])),
+            "unhex('0AFF')"
+        );
+        assert_eq!(
+            format_clickhouse_sql_literal(&ExportVal::Float(f64::NAN)),
+            "NULL"
+        );
+        assert_eq!(
+            format_mssql_sql_literal(&ExportVal::Text("O'Brien".into())),
+            "N'O''Brien'"
+        );
+        assert_eq!(
+            format_mssql_sql_literal(&ExportVal::Binary(vec![0xDE, 0xAD])),
+            "0xDEAD"
+        );
+        assert_eq!(
+            format_mssql_sql_literal(&ExportVal::Decimal("123.45".into())),
+            "123.45"
+        );
     }
 }

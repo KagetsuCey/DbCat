@@ -94,13 +94,35 @@
 ### Upcoming Milestones
 - All Phase P2 engines (ClickHouse, SQL Server, MongoDB) completed.
 
+## Phase 6 — Deep Engine Parity, Workbench Pro & Automation
+
+### Milestone P3 — New Engine Deep Capabilities (Completed)
+- [x] **SQL Server (MSSQL)**: Transactional inline row editing (`preview_mutations_sql` / `apply_mutations` with `XACT_ABORT` rollback), `get_table_design` with FK metadata for ER Diagrams, streaming table & query export (CSV/JSON/NDJSON/XLSX/SQL).
+- [x] **ClickHouse**: Streaming table & query export (CSV/JSON/NDJSON/XLSX/SQL), `system.parts` partition & compression storage statistics viewer (`clickhouse_table_stats`).
+- [x] **MongoDB**: Visual index management (`createIndexes` / `dropIndexes` protecting `_id_`), JSON/NDJSON collection import & export, AI filter/aggregation generation (`generate_mongo_query`), and read-only MCP `mongo_inspect` tool (`find`/`count`/`aggregate`/`list_indexes`).
+
+### Milestone P4 — SQL Editor & Result Grid Pro (Planned)
+- [ ] Run Current Statement (execute only the statement under cursor).
+- [ ] Single-record vertical Form View (Navicat-style row inspection & editing).
+- [ ] Local result-grid filter/search & copy-as-SQL (`INSERT` / `UPDATE` / `IN (...)`).
+- [ ] Zero-dependency lightweight SVG Chart View (Bar / Line / Pie) directly inside query results.
+
+### Milestone P5 — Data Operations & Administration (Planned)
+- [ ] Saved Task Profiles / Batch Jobs (reusable export/dump/diff/sync runs with history).
+- [ ] Users & Privileges management UI (MySQL / MariaDB / PostgreSQL / SQL Server) with SQL preview.
+- [ ] Sanitized / master-password-encrypted Workspace Config Export/Import bundle.
+
+### Milestone P6 — AI Copilot & MCP Expansion (Planned)
+- [ ] Multi-turn conversational AI sidebar with ClickHouse dialect & follow-up context.
+- [ ] Extended MCP read-only inspection tools (e.g., `list_table_indexes`).
+
 ## Phase 5 — AI-Native Capabilities & MCP
 
 ### Milestone 5A — Local MCP Server (Completed)
 - [x] Zero-extra-crate pure-Rust loopback Streamable HTTP (`2025-03-26`) JSON-RPC 2.0 MCP Server (`mcp.rs`) bound strictly to `127.0.0.1:<port>`.
 - [x] Dual authentication: **OAuth 2.1 + PKCE (`S256`) + Dynamic Client Registration** (browser consent page with CSRF & `Origin` protection, RFC 9728 / RFC 8414 discovery, loopback & desktop IDE redirect URI allowlist, encrypted grant persistence & instant revocation) and static `Bearer` token.
 - [x] Security hardening: `Origin` CSRF rejection on `/mcp`, `Host` DNS-rebinding validation on all endpoints, constant-time token comparison, `LocalVault` lock check, connection allowlist, forced read-only toggle (default ON), and unconditional destructive SQL blocking.
-- [x] 10 exposed MCP tools: `list_connections`, `list_databases`, `list_schemas`, `list_objects`, `get_table_schema`, `execute_sql`, `explain_sql`, `compare_schemas`, `get_er_diagram`, `redis_inspect`.
+- [x] 11 exposed MCP tools: `list_connections`, `list_databases`, `list_schemas`, `list_objects`, `get_table_schema`, `execute_sql`, `explain_sql`, `compare_schemas`, `get_er_diagram`, `redis_inspect`, `mongo_inspect`.
 - [x] Lazy-loaded `McpModal` UI with Start/Stop, config persistence, auto-start on launch, token reveal/copy/rotate, **OAuth 2.1 URL-only / Claude Code / Bearer** client snippets, authorized OAuth client revocation, and live call audit logs.
 
 ### Milestone 5B — AI Provider Foundation (Completed)

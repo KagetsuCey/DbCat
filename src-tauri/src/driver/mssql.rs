@@ -22,9 +22,11 @@ use uuid::Uuid;
 use zeroize::Zeroize;
 
 use crate::driver::{
-    CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, DatabaseObjects, ExplainPlanResponse,
-    FilterOp, IndexInfo, PingResult, ProcessInfo, QueryResultSet, RoutineInfo, SortDirection,
-    TableFilter, TableInfo, TableMaintenanceAction, TablePageResponse, TableSort, TlsMode,
+    CellValue, ColumnDesign, ColumnInfo, ColumnMeta, ColumnValueInput, ConnectionConfig,
+    DatabaseObjects, ExplainPlanResponse, FilterOp, ForeignKeyDesign, IndexDesign, IndexInfo,
+    MutationResult, PingResult, ProcessInfo, QueryResultSet, RoutineInfo, SortDirection,
+    TableDesignDraft, TableFilter, TableInfo, TableMaintenanceAction, TableMutation,
+    TablePageResponse, TableSort, TlsMode,
 };
 use crate::error::AppError;
 
@@ -943,13 +945,13 @@ fn encode_login7(
     payload
 }
 
-fn encode_sql_batch(sql: &str) -> Vec<u8> {
+fn encode_sql_batch(sql: &str, txn_descriptor: u64) -> Vec<u8> {
     let mut payload = Vec::with_capacity(22 + sql.len() * 2);
     // ALL_HEADERS with Transaction Descriptor (TDS 7.2+)
     payload.extend_from_slice(&22u32.to_le_bytes()); // TotalLength
     payload.extend_from_slice(&18u32.to_le_bytes()); // HeaderLength
     payload.extend_from_slice(&0x0002u16.to_le_bytes()); // TransactionDescriptor header type
-    payload.extend_from_slice(&0u64.to_le_bytes()); // TransactionDescriptor
+    payload.extend_from_slice(&txn_descriptor.to_le_bytes()); // TransactionDescriptor
     payload.extend_from_slice(&1u32.to_le_bytes()); // OutstandingRequestCount
     push_utf16le(&mut payload, sql);
     payload
@@ -1724,6 +1726,7 @@ struct TokenResponse {
     errors: Vec<String>,
     env_packet_size: Option<usize>,
     env_database: Option<String>,
+    env_txn_descriptor: Option<u64>,
 }
 
 struct TdsClient {
@@ -1733,6 +1736,7 @@ struct TdsClient {
     current_db: Option<String>,
     server_version: String,
     spid: i32,
+    txn_descriptor: u64,
 }
 
 impl TdsClient {
@@ -1803,6 +1807,7 @@ impl TdsClient {
             errors: Vec::new(),
             env_packet_size: None,
             env_database: None,
+            env_txn_descriptor: None,
         };
         let mut active_cols: Option<Vec<ColDesc>> = None;
         let mut active_rows: Vec<Vec<CellValue>> = Vec::new();
@@ -1948,6 +1953,17 @@ impl TdsClient {
                                 resp.env_packet_size = Some(sz.clamp(512, 32_767));
                             }
                         }
+                        8 => {
+                            // BeginTransaction
+                            let vlen = cur.read_u8()? as usize;
+                            if vlen == 8 {
+                                resp.env_txn_descriptor = Some(cur.read_u64_le()?);
+                            }
+                        }
+                        9 | 10 | 17 => {
+                            // Commit / Rollback / DefectTransaction
+                            resp.env_txn_descriptor = Some(0);
+                        }
                         _ => {}
                     }
                     cur.pos = end;
@@ -2010,6 +2026,9 @@ impl TdsClient {
         if let Some(ref db) = resp.env_database {
             self.current_db = Some(db.clone());
         }
+        if let Some(desc) = resp.env_txn_descriptor {
+            self.txn_descriptor = desc;
+        }
         Ok(resp)
     }
 
@@ -2018,7 +2037,7 @@ impl TdsClient {
         sql: &str,
         max_rows: Option<usize>,
     ) -> Result<Vec<RawResultSet>, AppError> {
-        let payload = encode_sql_batch(sql);
+        let payload = encode_sql_batch(sql, self.txn_descriptor);
         self.send_packet(PKT_SQL_BATCH, &payload).await?;
         let (pkt_type, body) = self.read_message().await?;
         if pkt_type != PKT_TABULAR_RESULT {
@@ -2083,6 +2102,7 @@ async fn open_tds_client(
         current_db: None,
         server_version: "SQL Server".into(),
         spid: 0,
+        txn_descriptor: 0,
     };
 
     // 1. Pre-Login
@@ -2144,6 +2164,7 @@ async fn open_tds_client(
         current_db: None,
         server_version: "SQL Server".into(),
         spid: 0,
+        txn_descriptor: 0,
     };
 
     // 2. LOGIN7
@@ -3223,6 +3244,298 @@ pub async fn table_maintenance(
     Ok(sql)
 }
 
+fn format_mssql_mutation_val(input: &ColumnValueInput) -> Result<String, AppError> {
+    if input.is_null {
+        return Ok("NULL".into());
+    }
+    let raw = input.value.as_deref().unwrap_or("");
+    if raw.contains('\0') {
+        return Err(AppError::InvalidInput("Value contains NUL byte".into()));
+    }
+    Ok(quote_mssql_string(raw))
+}
+
+fn build_mssql_pk_where(pk: &[ColumnValueInput]) -> Result<String, AppError> {
+    if pk.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Primary key values are required for SQL Server update/delete".into(),
+        ));
+    }
+    let mut parts = Vec::with_capacity(pk.len());
+    for item in pk {
+        let col = quote_mssql_ident(&item.column)?;
+        if item.is_null {
+            parts.push(format!("{col} IS NULL"));
+        } else {
+            parts.push(format!("{col} = {}", format_mssql_mutation_val(item)?));
+        }
+    }
+    Ok(parts.join(" AND "))
+}
+
+pub fn preview_mutations_sql(
+    schema: Option<&str>,
+    table: &str,
+    mutations: &[TableMutation],
+) -> Result<Vec<String>, AppError> {
+    let sch = normalize_schema(schema);
+    let fq = format!("{}.{}", quote_mssql_ident(sch)?, quote_mssql_ident(table)?);
+    let mut sqls = Vec::with_capacity(mutations.len());
+
+    for mutation in mutations {
+        match mutation {
+            TableMutation::Insert { values } => {
+                if values.is_empty() {
+                    return Err(AppError::InvalidInput(
+                        "Insert mutation must specify at least one column".into(),
+                    ));
+                }
+                let cols: Vec<String> = values
+                    .iter()
+                    .map(|v| quote_mssql_ident(&v.column))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let vals: Vec<String> = values
+                    .iter()
+                    .map(format_mssql_mutation_val)
+                    .collect::<Result<Vec<_>, _>>()?;
+                sqls.push(format!(
+                    "INSERT INTO {fq} ({}) VALUES ({});",
+                    cols.join(", "),
+                    vals.join(", ")
+                ));
+            }
+            TableMutation::Update { pk, changes } => {
+                if changes.is_empty() {
+                    return Err(AppError::InvalidInput(
+                        "Update mutation must specify at least one changed column".into(),
+                    ));
+                }
+                let mut assignments = Vec::with_capacity(changes.len());
+                for ch in changes {
+                    assignments.push(format!(
+                        "{} = {}",
+                        quote_mssql_ident(&ch.column)?,
+                        format_mssql_mutation_val(ch)?
+                    ));
+                }
+                let where_clause = build_mssql_pk_where(pk)?;
+                sqls.push(format!(
+                    "UPDATE {fq} SET {} WHERE {where_clause};",
+                    assignments.join(", ")
+                ));
+            }
+            TableMutation::Delete { pk } => {
+                let where_clause = build_mssql_pk_where(pk)?;
+                sqls.push(format!("DELETE FROM {fq} WHERE {where_clause};"));
+            }
+        }
+    }
+
+    Ok(sqls)
+}
+
+pub async fn apply_mutations(
+    handle: &MssqlHandle,
+    read_only: bool,
+    database: &str,
+    schema: Option<&str>,
+    table: &str,
+    mutations: &[TableMutation],
+) -> Result<MutationResult, AppError> {
+    if read_only {
+        return Err(AppError::InvalidInput(
+            "Row mutations are blocked on read-only SQL Server connections".into(),
+        ));
+    }
+    if mutations.is_empty() {
+        return Ok(MutationResult {
+            inserted: 0,
+            updated: 0,
+            deleted: 0,
+            duration_ms: 0,
+        });
+    }
+    let sqls = preview_mutations_sql(schema, table, mutations)?;
+    let started = Instant::now();
+    let mut inserted = 0usize;
+    let mut updated = 0usize;
+    let mut deleted = 0usize;
+    for mutation in mutations {
+        match mutation {
+            TableMutation::Insert { .. } => inserted += 1,
+            TableMutation::Update { .. } => updated += 1,
+            TableMutation::Delete { .. } => deleted += 1,
+        }
+    }
+
+    let batch = format!(
+        "SET XACT_ABORT ON;\nBEGIN TRY\n  BEGIN TRANSACTION;\n  {}\n  COMMIT TRANSACTION;\nEND TRY\nBEGIN CATCH\n  IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;\n  THROW;\nEND CATCH;",
+        sqls.join("\n  ")
+    );
+
+    let mut client = open_tds_client(&handle.config, handle.local_port, Some(database)).await?;
+    let res = client.query_raw(&batch, Some(0)).await;
+    client.close().await;
+    res?;
+
+    Ok(MutationResult {
+        inserted,
+        updated,
+        deleted,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+pub async fn get_table_design(
+    handle: &MssqlHandle,
+    database: &str,
+    schema: Option<&str>,
+    table: &str,
+) -> Result<TableDesignDraft, AppError> {
+    let sch = normalize_schema(schema);
+    let cols = list_table_columns(handle, database, Some(sch), table).await?;
+    let idxs = list_table_indexes(handle, database, Some(sch), table).await?;
+    let obj_ref = quote_mssql_string(&format!("{}.{}", quote_mssql_ident(sch)?, quote_mssql_ident(table)?));
+
+    let fk_sql = format!(
+        "SELECT fk.name, pc.name AS col_name, rt.name AS ref_table, rc.name AS ref_col, \
+                fk.delete_referential_action_desc, fk.update_referential_action_desc, fkc.constraint_column_id \
+         FROM sys.foreign_keys fk \
+         JOIN sys.foreign_key_columns fkc ON fk.object_id = fkc.constraint_object_id \
+         JOIN sys.columns pc ON fkc.parent_object_id = pc.object_id AND fkc.parent_column_id = pc.column_id \
+         JOIN sys.tables rt ON fkc.referenced_object_id = rt.object_id \
+         JOIN sys.columns rc ON fkc.referenced_object_id = rc.object_id AND fkc.referenced_column_id = rc.column_id \
+         WHERE fk.parent_object_id = OBJECT_ID({obj_ref}) \
+         ORDER BY fk.name, fkc.constraint_column_id"
+    );
+    let client = handle.client_for_db(Some(database)).await?;
+    let mut c = client.lock().await;
+    c.ensure_database(database).await?;
+    let fk_rs = c.query_raw(&fk_sql, Some(2000)).await.unwrap_or_default();
+
+    let mut fk_order: Vec<String> = Vec::new();
+    let mut fk_map: HashMap<String, ForeignKeyDesign> = HashMap::new();
+    if let Some(r) = fk_rs.first() {
+        for row in &r.rows {
+            let name = cell_to_string(row.first());
+            let col = cell_to_string(row.get(1));
+            let ref_table = cell_to_string(row.get(2));
+            let ref_col = cell_to_string(row.get(3));
+            let on_del = cell_to_string(row.get(4)).replace('_', " ");
+            let on_upd = cell_to_string(row.get(5)).replace('_', " ");
+            if !fk_map.contains_key(&name) {
+                fk_order.push(name.clone());
+                fk_map.insert(
+                    name.clone(),
+                    ForeignKeyDesign {
+                        original_name: Some(name.clone()),
+                        name: name.clone(),
+                        columns: Vec::new(),
+                        ref_table,
+                        ref_columns: Vec::new(),
+                        on_delete: if on_del.is_empty() { "NO ACTION".into() } else { on_del },
+                        on_update: if on_upd.is_empty() { "NO ACTION".into() } else { on_upd },
+                    },
+                );
+            }
+            if let Some(entry) = fk_map.get_mut(&name) {
+                entry.columns.push(col);
+                entry.ref_columns.push(ref_col);
+            }
+        }
+    }
+
+    Ok(TableDesignDraft {
+        name: table.to_string(),
+        engine: "SQL Server".into(),
+        charset: String::new(),
+        collation: String::new(),
+        comment: String::new(),
+        columns: cols
+            .into_iter()
+            .map(|col| ColumnDesign {
+                original_name: Some(col.name.clone()),
+                name: col.name,
+                column_type: col.column_type,
+                nullable: col.nullable,
+                primary_key: col.column_key == "PRI",
+                auto_increment: col.extra == "IDENTITY",
+                default_value: col.default_value,
+                comment: col.comment,
+            })
+            .collect(),
+        indexes: idxs
+            .into_iter()
+            .map(|idx| IndexDesign {
+                original_name: Some(idx.name.clone()),
+                name: idx.name,
+                columns: idx.columns,
+                unique: !idx.non_unique,
+                index_type: idx.index_type,
+            })
+            .collect(),
+        foreign_keys: fk_order.into_iter().filter_map(|k| fk_map.remove(&k)).collect(),
+    })
+}
+
+pub async fn fetch_export_table_rows(
+    handle: &MssqlHandle,
+    database: &str,
+    schema: Option<&str>,
+    table: &str,
+    filters: &[TableFilter],
+    sort: Option<&TableSort>,
+) -> Result<(Vec<String>, Vec<Vec<CellValue>>), AppError> {
+    let sch = normalize_schema(schema);
+    let qtable = format!("{}.{}", quote_mssql_ident(sch)?, quote_mssql_ident(table)?);
+    let where_sql = build_where_clause(filters)?;
+    let order_sql = if let Some(s) = sort {
+        let dir = match s.direction {
+            SortDirection::Asc => "ASC",
+            SortDirection::Desc => "DESC",
+        };
+        format!(" ORDER BY {} {dir}", quote_mssql_ident(&s.column)?)
+    } else {
+        String::new()
+    };
+    let sql = format!("SELECT * FROM {qtable}{where_sql}{order_sql}");
+    let mut client = open_tds_client(&handle.config, handle.local_port, Some(database)).await?;
+    let rs = client.query_raw(&sql, None).await;
+    client.close().await;
+    let first = rs?
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::Driver("SQL Server export returned no result set".into()))?;
+    Ok((first.columns.into_iter().map(|c| c.name).collect(), first.rows))
+}
+
+pub async fn fetch_export_query_rows(
+    handle: &MssqlHandle,
+    read_only: bool,
+    database: Option<&str>,
+    sql: &str,
+) -> Result<(Vec<String>, Vec<Vec<CellValue>>), AppError> {
+    if read_only && !is_read_only_tsql(sql) {
+        return Err(AppError::InvalidInput(
+            "Write or administrative SQL export is blocked on read-only SQL Server connections"
+                .into(),
+        ));
+    }
+    let mut client = open_tds_client(
+        &handle.config,
+        handle.local_port,
+        database.filter(|s| !s.trim().is_empty()),
+    )
+    .await?;
+    let rs = client.query_raw(sql, None).await;
+    client.close().await;
+    let first = rs?
+        .into_iter()
+        .next()
+        .ok_or_else(|| AppError::Driver("SQL Server query export returned no rows".into()))?;
+    Ok((first.columns.into_iter().map(|c| c.name).collect(), first.rows))
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -3320,6 +3633,59 @@ mod tests {
         assert!(!is_read_only_tsql("SELECT * FROM OPENROWSET('x','y','z')"));
         let rename_arg = format!("{}.{}", quote_mssql_ident("my.sch").unwrap(), quote_mssql_ident("my]tbl").unwrap());
         assert_eq!(rename_arg, "[my.sch].[my]]tbl]");
+    }
+
+    #[test]
+    fn previews_mssql_insert_update_delete_and_guards() {
+        let sqls = preview_mutations_sql(
+            Some("app"),
+            "items",
+            &[
+                TableMutation::Insert {
+                    values: vec![
+                        ColumnValueInput {
+                            column: "id".into(),
+                            value: Some("1".into()),
+                            is_null: false,
+                        },
+                        ColumnValueInput {
+                            column: "label".into(),
+                            value: Some("o'brien".into()),
+                            is_null: false,
+                        },
+                    ],
+                },
+                TableMutation::Update {
+                    pk: vec![ColumnValueInput {
+                        column: "id".into(),
+                        value: Some("1".into()),
+                        is_null: false,
+                    }],
+                    changes: vec![ColumnValueInput {
+                        column: "label".into(),
+                        value: None,
+                        is_null: true,
+                    }],
+                },
+                TableMutation::Delete {
+                    pk: vec![ColumnValueInput {
+                        column: "id".into(),
+                        value: Some("1".into()),
+                        is_null: false,
+                    }],
+                },
+            ],
+        )
+        .unwrap();
+        assert_eq!(sqls[0], "INSERT INTO [app].[items] ([id], [label]) VALUES (N'1', N'o''brien');");
+        assert_eq!(sqls[1], "UPDATE [app].[items] SET [label] = NULL WHERE [id] = N'1';");
+        assert_eq!(sqls[2], "DELETE FROM [app].[items] WHERE [id] = N'1';");
+        assert!(preview_mutations_sql(
+            Some("app"),
+            "items",
+            &[TableMutation::Delete { pk: vec![] }]
+        )
+        .is_err());
     }
 
     #[tokio::test]
@@ -3509,6 +3875,39 @@ mod tests {
             assert_eq!(page.result.rows.len(), 2);
             assert_eq!(page.result.rows[0][0], CellValue::Int("9007199254740993".into()));
             assert_eq!(page.result.rows[0][1], CellValue::Decimal("1234.5678".into()));
+
+            // P3: table design (ER metadata) + transactional row mutations + export fetch
+            let design = get_table_design(&handle, &temp_db, Some("app"), "items").await?;
+            assert_eq!(design.columns.len(), 4);
+            let mres = apply_mutations(
+                &handle,
+                false,
+                &temp_db,
+                Some("app"),
+                "items",
+                &[
+                    TableMutation::Insert {
+                        values: vec![
+                            ColumnValueInput { column: "id".into(), value: Some("3".into()), is_null: false },
+                            ColumnValueInput { column: "amount".into(), value: Some("9.99".into()), is_null: false },
+                            ColumnValueInput { column: "label".into(), value: Some("gamma".into()), is_null: false },
+                            ColumnValueInput { column: "created_at".into(), value: Some("2027-01-03 00:00:00".into()), is_null: false },
+                        ],
+                    },
+                    TableMutation::Update {
+                        pk: vec![ColumnValueInput { column: "id".into(), value: Some("3".into()), is_null: false }],
+                        changes: vec![ColumnValueInput { column: "label".into(), value: Some("gamma2".into()), is_null: false }],
+                    },
+                    TableMutation::Delete {
+                        pk: vec![ColumnValueInput { column: "id".into(), value: Some("3".into()), is_null: false }],
+                    },
+                ],
+            )
+            .await?;
+            assert_eq!((mres.inserted, mres.updated, mres.deleted), (1, 1, 1));
+            let (ecols, erows) = fetch_export_table_rows(&handle, &temp_db, Some("app"), "items", &[], None).await?;
+            assert_eq!(ecols.len(), 4);
+            assert_eq!(erows.len(), 2);
 
             // Read-only guard
             let ro_err = execute_statements(

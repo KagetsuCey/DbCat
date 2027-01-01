@@ -25,10 +25,12 @@ use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroize;
 
+use crate::driver::transfer::validate_output_path;
 use crate::driver::{
     CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, DatabaseObjects, FilterOp, IndexInfo,
-    MongoCommandResponse, MongoFindResponse, PingResult, ProcessInfo, QueryResultSet, TableFilter,
-    TableInfo, TableMaintenanceAction, TablePageResponse, TableSort, TlsMode, SortDirection,
+    MongoCommandResponse, MongoFindResponse, MongoTransferResult, PingResult, ProcessInfo,
+    QueryResultSet, SortDirection, TableFilter, TableInfo, TableMaintenanceAction,
+    TablePageResponse, TableSort, TlsMode,
 };
 use crate::error::AppError;
 
@@ -854,58 +856,120 @@ fn encode_decimal128_str(s: &str) -> Result<[u8; 16], AppError> {
     Ok(out)
 }
 
-/// Extracts the exact first top-level JSON object key from raw text before `serde_json`
+/// Extracts all top-level JSON object keys in exact source order before `serde_json`
 /// reorders keys inside its default `BTreeMap`.
-pub fn extract_top_level_json_first_key(raw: &str) -> Option<String> {
-    let s = raw.trim_start();
-    let rest = s.strip_prefix('{')?.trim_start();
-    if !rest.starts_with('"') {
-        return None;
+pub fn extract_top_level_json_keys(raw: &str) -> Vec<String> {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
     }
-    let mut chars = rest[1..].chars();
-    let mut key = String::new();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => {
-                // Verify it's followed by optional whitespace and ':'
-                let after: String = chars.collect();
-                return after.trim_start().starts_with(':').then_some(key);
-            }
-            '\\' => {
-                let esc = chars.next()?;
-                match esc {
-                    '"' => key.push('"'),
-                    '\\' => key.push('\\'),
-                    '/' => key.push('/'),
-                    'b' => key.push('\x08'),
-                    'f' => key.push('\x0C'),
-                    'n' => key.push('\n'),
-                    'r' => key.push('\r'),
-                    't' => key.push('\t'),
-                    'u' => {
-                        let hex_s: String = chars.by_ref().take(4).collect();
-                        let code = u32::from_str_radix(&hex_s, 16).ok()?;
-                        key.push(char::from_u32(code)?);
+    if i >= bytes.len() || bytes[i] != b'{' {
+        return Vec::new();
+    }
+    i += 1;
+
+    fn read_json_string(raw: &str, start: usize) -> Option<(String, usize)> {
+        let mut chars = raw[start..].char_indices();
+        let (_, first) = chars.next()?;
+        if first != '"' {
+            return None;
+        }
+        let mut out = String::new();
+        while let Some((rel, ch)) = chars.next() {
+            match ch {
+                '"' => return Some((out, start + rel + 1)),
+                '\\' => {
+                    let (_, esc) = chars.next()?;
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        '/' => out.push('/'),
+                        'b' => out.push('\x08'),
+                        'f' => out.push('\x0C'),
+                        'n' => out.push('\n'),
+                        'r' => out.push('\r'),
+                        't' => out.push('\t'),
+                        'u' => {
+                            let mut hex_s = String::with_capacity(4);
+                            for _ in 0..4 {
+                                let (_, h) = chars.next()?;
+                                hex_s.push(h);
+                            }
+                            let code = u32::from_str_radix(&hex_s, 16).ok()?;
+                            out.push(char::from_u32(code)?);
+                        }
+                        other => out.push(other),
                     }
-                    other => key.push(other),
+                }
+                other => out.push(other),
+            }
+        }
+        None
+    }
+
+    let mut keys = Vec::new();
+    let mut depth = 0usize;
+    let mut expecting_key = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if depth == 0 && b == b'}' {
+            break;
+        }
+        if b == b'"' {
+            let Some((s, next_i)) = read_json_string(raw, i) else {
+                break;
+            };
+            i = next_i;
+            if depth == 0 && expecting_key {
+                let mut j = i;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b':' {
+                    keys.push(s);
+                    expecting_key = false;
+                    i = j + 1;
+                } else {
+                    break;
                 }
             }
-            other => key.push(other),
+            continue;
         }
+        match b {
+            b'{' | b'[' => depth += 1,
+            b'}' | b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => expecting_key = true,
+            _ => {}
+        }
+        i += 1;
     }
-    None
+    keys
+}
+
+/// Extracts the exact first top-level JSON object key from raw text before `serde_json`
+/// reorders keys inside its default `BTreeMap`.
+#[cfg(test)]
+pub fn extract_top_level_json_first_key(raw: &str) -> Option<String> {
+    extract_top_level_json_keys(raw).into_iter().next()
 }
 
 fn parse_command_doc(raw: &str) -> Result<Vec<(String, BsonValue)>, AppError> {
-    let first_key = extract_top_level_json_first_key(raw);
+    let ordered_keys = extract_top_level_json_keys(raw);
     let mut entries = parse_json_doc(raw, "command")?;
-    if let Some(fk) = first_key {
-        if let Some(pos) = entries.iter().position(|(k, _)| k == &fk) {
-            if pos > 0 {
-                let item = entries.remove(pos);
-                entries.insert(0, item);
+    if !ordered_keys.is_empty() {
+        let mut reordered = Vec::with_capacity(entries.len());
+        for key in ordered_keys {
+            if let Some(pos) = entries.iter().position(|(k, _)| k == &key) {
+                reordered.push(entries.remove(pos));
             }
         }
+        reordered.extend(entries);
+        entries = reordered;
     }
     Ok(entries)
 }
@@ -2490,6 +2554,339 @@ pub async fn kill_session(
     Ok(())
 }
 
+pub async fn create_index(
+    handle: &MongoHandle,
+    read_only: bool,
+    database: &str,
+    collection: &str,
+    keys_json: &str,
+    unique: bool,
+    name: Option<&str>,
+) -> Result<String, AppError> {
+    if read_only {
+        return Err(AppError::InvalidInput(
+            "Create index is blocked on read-only MongoDB connection".into(),
+        ));
+    }
+    let db = validate_mongo_db_name(database)?;
+    let coll = validate_mongo_name(collection, "collection name")?;
+    let key_entries = parse_command_doc(keys_json)?;
+    if key_entries.is_empty() {
+        return Err(AppError::InvalidInput(
+            "Index keys document cannot be empty".into(),
+        ));
+    }
+    let idx_name = name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(|| {
+            key_entries
+                .iter()
+                .map(|(k, v)| format!("{k}_{}", v.as_i64().unwrap_or(1)))
+                .collect::<Vec<_>>()
+                .join("_")
+        });
+    let mut spec = vec![
+        ("key".into(), BsonValue::Document(key_entries)),
+        ("name".into(), BsonValue::String(idx_name.clone())),
+    ];
+    if unique {
+        spec.push(("unique".into(), BsonValue::Bool(true)));
+    }
+    handle
+        .run_checked(
+            &db,
+            vec![
+                ("createIndexes".into(), BsonValue::String(coll)),
+                ("indexes".into(), BsonValue::Array(vec![BsonValue::Document(spec)])),
+            ],
+        )
+        .await?;
+    Ok(idx_name)
+}
+
+pub async fn drop_index(
+    handle: &MongoHandle,
+    read_only: bool,
+    database: &str,
+    collection: &str,
+    index_name: &str,
+) -> Result<(), AppError> {
+    if read_only {
+        return Err(AppError::InvalidInput(
+            "Drop index is blocked on read-only MongoDB connection".into(),
+        ));
+    }
+    let db = validate_mongo_db_name(database)?;
+    let coll = validate_mongo_name(collection, "collection name")?;
+    let idx = validate_mongo_name(index_name, "index name")?;
+    if idx == "_id_" || idx == "*" {
+        return Err(AppError::InvalidInput(format!(
+            "Refusing to drop protected MongoDB index: {idx}"
+        )));
+    }
+    handle
+        .run_checked(
+            &db,
+            vec![
+                ("dropIndexes".into(), BsonValue::String(coll)),
+                ("index".into(), BsonValue::String(idx)),
+            ],
+        )
+        .await?;
+    Ok(())
+}
+
+pub async fn export_collection(
+    handle: &MongoHandle,
+    database: &str,
+    collection: &str,
+    output_path: &Path,
+    format: &str,
+    filter_json: Option<&str>,
+) -> Result<MongoTransferResult, AppError> {
+    use std::io::Write;
+    validate_output_path(output_path)?;
+    let out_str = output_path.to_string_lossy();
+    if out_str.is_empty() || out_str.contains('\0') {
+        return Err(AppError::InvalidInput("Invalid export output path".into()));
+    }
+    let db = validate_mongo_db_name(database)?;
+    let coll = validate_mongo_name(collection, "collection name")?;
+    let fmt = format.trim().to_ascii_lowercase();
+    if fmt != "json" && fmt != "ndjson" {
+        return Err(AppError::InvalidInput(format!(
+            "Unsupported MongoDB export format: {format} (expected json or ndjson)"
+        )));
+    }
+    let filter_doc = parse_json_doc(filter_json.unwrap_or(""), "filter")?;
+    let started = Instant::now();
+    let file = std::fs::File::create(output_path)?;
+    let mut writer = std::io::BufWriter::new(file);
+    let mut skip = 0i64;
+    let mut row_count = 0u64;
+    let batch_size = 500i32;
+
+    if fmt == "json" {
+        writer.write_all(b"[\n")?;
+    }
+    loop {
+        let resp = handle
+            .run_checked(
+                &db,
+                vec![
+                    ("find".into(), BsonValue::String(coll.clone())),
+                    ("filter".into(), BsonValue::Document(filter_doc.clone())),
+                    (
+                        "sort".into(),
+                        BsonValue::Document(vec![("_id".into(), BsonValue::Int32(1))]),
+                    ),
+                    ("skip".into(), BsonValue::Int64(skip)),
+                    ("limit".into(), BsonValue::Int32(batch_size)),
+                ],
+            )
+            .await?;
+        let batch = match resp.get("cursor").and_then(|c| c.get("firstBatch")) {
+            Some(BsonValue::Array(arr)) => arr,
+            _ => break,
+        };
+        if batch.is_empty() {
+            break;
+        }
+        for d in batch {
+            let ext = bson_to_extjson(d);
+            let line = serde_json::to_string(&ext).unwrap_or_default();
+            if fmt == "json" {
+                if row_count > 0 {
+                    writer.write_all(b",\n")?;
+                }
+                writer.write_all(line.as_bytes())?;
+            } else {
+                writer.write_all(line.as_bytes())?;
+                writer.write_all(b"\n")?;
+            }
+            row_count += 1;
+        }
+        if batch.len() < batch_size as usize {
+            break;
+        }
+        skip += batch.len() as i64;
+    }
+    if fmt == "json" {
+        writer.write_all(b"\n]\n")?;
+    }
+    writer.flush()?;
+    let bytes_processed = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+    Ok(MongoTransferResult {
+        row_count,
+        bytes_processed,
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
+pub async fn import_collection(
+    handle: &MongoHandle,
+    read_only: bool,
+    database: &str,
+    collection: &str,
+    input_path: &Path,
+    format: &str,
+) -> Result<MongoTransferResult, AppError> {
+    if read_only {
+        return Err(AppError::InvalidInput(
+            "Import is blocked on read-only MongoDB connection".into(),
+        ));
+    }
+    let db = validate_mongo_db_name(database)?;
+    let coll = validate_mongo_name(collection, "collection name")?;
+    let meta = std::fs::metadata(input_path)
+        .map_err(|e| AppError::InvalidInput(format!("Failed to read import file: {e}")))?;
+    if !meta.is_file() {
+        return Err(AppError::InvalidInput(
+            "Import path must be a regular file".into(),
+        ));
+    }
+    if meta.len() > 64 * 1024 * 1024 {
+        return Err(AppError::InvalidInput(
+            "MongoDB import file exceeds 64 MB limit".into(),
+        ));
+    }
+    let fmt = format.trim().to_ascii_lowercase();
+    let raw = std::fs::read_to_string(input_path)?;
+    let started = Instant::now();
+    let mut docs: Vec<BsonValue> = Vec::new();
+    match fmt.as_str() {
+        "json" => {
+            let val: Value = serde_json::from_str(raw.trim())
+                .map_err(|e| AppError::InvalidInput(format!("Invalid JSON array file: {e}")))?;
+            match val {
+                Value::Array(items) => {
+                    for item in items {
+                        let b = extjson_to_bson(&item)?;
+                        if !matches!(b, BsonValue::Document(_)) {
+                            return Err(AppError::InvalidInput(
+                                "Every item in JSON array must be an object".into(),
+                            ));
+                        }
+                        docs.push(b);
+                    }
+                }
+                Value::Object(_) => {
+                    docs.push(extjson_to_bson(&val)?);
+                }
+                _ => {
+                    return Err(AppError::InvalidInput(
+                        "JSON import file must contain an object or array of objects".into(),
+                    ));
+                }
+            }
+        }
+        "ndjson" => {
+            for (idx, line) in raw.lines().enumerate() {
+                let t = line.trim();
+                if t.is_empty() {
+                    continue;
+                }
+                let val: Value = serde_json::from_str(t).map_err(|e| {
+                    AppError::InvalidInput(format!("Invalid NDJSON line {}: {e}", idx + 1))
+                })?;
+                let b = extjson_to_bson(&val)?;
+                if !matches!(b, BsonValue::Document(_)) {
+                    return Err(AppError::InvalidInput(format!(
+                        "NDJSON line {} must be a JSON object",
+                        idx + 1
+                    )));
+                }
+                docs.push(b);
+            }
+        }
+        _ => {
+            return Err(AppError::InvalidInput(format!(
+                "Unsupported MongoDB import format: {format} (expected json or ndjson)"
+            )));
+        }
+    }
+
+    fn estimate_bson_size(val: &BsonValue) -> usize {
+        match val {
+            BsonValue::Double(_)
+            | BsonValue::Int64(_)
+            | BsonValue::DateTime(_)
+            | BsonValue::Timestamp { .. } => 8,
+            BsonValue::Int32(_) => 4,
+            BsonValue::Bool(_) => 1,
+            BsonValue::Null | BsonValue::MinKey | BsonValue::MaxKey => 0,
+            BsonValue::ObjectId(_) => 12,
+            BsonValue::Decimal128(_) => 16,
+            BsonValue::String(s) => 5 + s.len(),
+            BsonValue::Binary { data: b, .. } => 5 + b.len(),
+            BsonValue::Regex {
+                pattern: p,
+                options: o,
+            } => p.len() + o.len() + 2,
+            BsonValue::Document(entries) => {
+                5 + entries
+                    .iter()
+                    .map(|(k, v)| k.len() + 2 + estimate_bson_size(v))
+                    .sum::<usize>()
+            }
+            BsonValue::Array(items) => {
+                5 + items
+                    .iter()
+                    .map(|v| 6 + estimate_bson_size(v))
+                    .sum::<usize>()
+            }
+        }
+    }
+
+    const MAX_BATCH_DOCS: usize = 500;
+    const MAX_BATCH_BYTES: usize = 4 * 1024 * 1024;
+    let mut row_count = 0u64;
+    let mut batch: Vec<BsonValue> = Vec::new();
+    let mut batch_bytes = 0usize;
+    for doc in docs {
+        let doc_bytes = estimate_bson_size(&doc);
+        if !batch.is_empty()
+            && (batch.len() >= MAX_BATCH_DOCS || batch_bytes + doc_bytes > MAX_BATCH_BYTES)
+        {
+            let count = batch.len() as u64;
+            handle
+                .run_checked(
+                    &db,
+                    vec![
+                        ("insert".into(), BsonValue::String(coll.clone())),
+                        ("documents".into(), BsonValue::Array(std::mem::take(&mut batch))),
+                    ],
+                )
+                .await?;
+            row_count += count;
+            batch_bytes = 0;
+        }
+        batch_bytes += doc_bytes;
+        batch.push(doc);
+    }
+    if !batch.is_empty() {
+        let count = batch.len() as u64;
+        handle
+            .run_checked(
+                &db,
+                vec![
+                    ("insert".into(), BsonValue::String(coll.clone())),
+                    ("documents".into(), BsonValue::Array(batch)),
+                ],
+            )
+            .await?;
+        row_count += count;
+    }
+
+    Ok(MongoTransferResult {
+        row_count,
+        bytes_processed: meta.len(),
+        duration_ms: started.elapsed().as_millis() as u64,
+    })
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -2600,6 +2997,18 @@ mod tests {
         assert!(encode_decimal128_str("9".repeat(35).as_str()).is_err());
         assert!(encode_decimal128_str("1e9999").is_err());
         assert!(encode_decimal128_str("not_a_num").is_err());
+
+        // Compound index key ordering preservation (2-key and 3+ key with nested objects)
+        let idx_keys = parse_command_doc(r#"{ "z_field": -1, "a_field": 1 }"#).unwrap();
+        assert_eq!(idx_keys[0].0, "z_field");
+        assert_eq!(idx_keys[1].0, "a_field");
+
+        let idx3 = parse_command_doc(
+            r#"{ "z": -1, "m": { "inner_b": 1, "inner_a": 2 }, "a": [1, {"x": 3}], "b": 1 }"#,
+        )
+        .unwrap();
+        let keys3: Vec<&str> = idx3.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys3, vec!["z", "m", "a", "b"]);
     }
 
     #[tokio::test]
@@ -2759,6 +3168,31 @@ mod tests {
             assert!(cols.iter().any(|c| c.name == "_id" && c.column_key == "PRI"));
             let idxs = list_table_indexes(&handle, &temp_db, "items").await?;
             assert!(idxs.iter().any(|i| i.name == "_id_"));
+
+            // P3: index CRUD + JSON export/import round-trip
+            let created_idx = create_index(
+                &handle,
+                false,
+                &temp_db,
+                "items",
+                r#"{ "name": 1, "qty": -1 }"#,
+                false,
+                Some("idx_name_qty"),
+            )
+            .await?;
+            assert_eq!(created_idx, "idx_name_qty");
+            assert!(drop_index(&handle, false, &temp_db, "items", "_id_").await.is_err());
+            drop_index(&handle, false, &temp_db, "items", "idx_name_qty").await?;
+
+            let xfer_path = std::env::temp_dir().join(format!(
+                "dbcat_mongo_e2e_{}.ndjson",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let exp_res = export_collection(&handle, &temp_db, "items", &xfer_path, "ndjson", None).await?;
+            assert_eq!(exp_res.row_count, 2);
+            let imp_res = import_collection(&handle, false, &temp_db, "items_copy", &xfer_path, "ndjson").await?;
+            assert_eq!(imp_res.row_count, 2);
+            let _ = std::fs::remove_file(&xfer_path);
 
             // Read-only & destructive guards
             assert!(insert_document(&handle, true, &temp_db, "items", r#"{"x":1}"#)

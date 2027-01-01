@@ -1487,6 +1487,117 @@ export async function mongoRunCommand(
   });
 }
 
+// ---------- ClickHouse Stats & MongoDB Deep Capabilities ----------
+
+export interface ClickHousePartStat {
+  partition: string;
+  parts: number;
+  rows: number;
+  bytes_on_disk: number;
+  data_uncompressed_bytes: number;
+}
+
+export interface ClickHouseTableStats {
+  database: string;
+  table: string;
+  engine: string;
+  total_parts: number;
+  total_rows: number;
+  total_bytes_on_disk: number;
+  total_uncompressed_bytes: number;
+  compression_ratio: number;
+  partitions: ClickHousePartStat[];
+}
+
+export interface MongoTransferResult {
+  row_count: number;
+  bytes_processed: number;
+  duration_ms: number;
+}
+
+export async function clickhouseTableStats(
+  connectionId: string,
+  database: string,
+  table: string,
+): Promise<ClickHouseTableStats> {
+  requireTauri();
+  return invoke<ClickHouseTableStats>("clickhouse_table_stats", {
+    connectionId,
+    database,
+    table,
+  });
+}
+
+export async function mongoCreateIndex(
+  connectionId: string,
+  database: string,
+  collection: string,
+  keysJson: string,
+  unique = false,
+  name?: string | null,
+): Promise<string> {
+  requireTauri();
+  return invoke<string>("mongo_create_index", {
+    connectionId,
+    database,
+    collection,
+    keysJson,
+    unique,
+    name: name ?? null,
+  });
+}
+
+export async function mongoDropIndex(
+  connectionId: string,
+  database: string,
+  collection: string,
+  indexName: string,
+): Promise<void> {
+  requireTauri();
+  await invoke<void>("mongo_drop_index", {
+    connectionId,
+    database,
+    collection,
+    indexName,
+  });
+}
+
+export async function mongoExportCollection(
+  connectionId: string,
+  database: string,
+  collection: string,
+  outputPath: string,
+  format: "json" | "ndjson",
+  filterJson?: string | null,
+): Promise<MongoTransferResult> {
+  requireTauri();
+  return invoke<MongoTransferResult>("mongo_export_collection", {
+    connectionId,
+    database,
+    collection,
+    outputPath,
+    format,
+    filterJson: filterJson ?? null,
+  });
+}
+
+export async function mongoImportCollection(
+  connectionId: string,
+  database: string,
+  collection: string,
+  inputPath: string,
+  format: "json" | "ndjson",
+): Promise<MongoTransferResult> {
+  requireTauri();
+  return invoke<MongoTransferResult>("mongo_import_collection", {
+    connectionId,
+    database,
+    collection,
+    inputPath,
+    format,
+  });
+}
+
 export async function redisExecuteCommand(
   connectionId: string,
   db: number,
@@ -1841,7 +1952,8 @@ export type AiTaskKind =
   | "fix_sql_error"
   | "analyze_explain"
   | "review_migration"
-  | "generate_redis_cmd";
+  | "generate_redis_cmd"
+  | "generate_mongo_query";
 
 export interface AiProfileSummary {
   id: string;

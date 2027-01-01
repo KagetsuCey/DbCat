@@ -6,7 +6,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::driver::manager::{ActiveConnection, DriverBackend};
-use crate::driver::{mysql, postgres, sqlite, DbType, TableDesignDraft};
+use crate::driver::{mssql, mysql, postgres, sqlite, DbType, TableDesignDraft};
 use crate::error::AppError;
 
 const MAX_EXPORT_BYTES: usize = 32 * 1024 * 1024;
@@ -181,7 +181,7 @@ pub async fn load_er_diagram(
 ) -> Result<ErDiagramResponse, AppError> {
     if matches!(
         conn.db_type,
-        DbType::Redis | DbType::Clickhouse | DbType::Mssql | DbType::Mongo
+        DbType::Redis | DbType::Clickhouse | DbType::Mongo
     ) {
         return Err(AppError::InvalidInput(format!(
             "ER diagram is not yet supported for {} connections",
@@ -195,9 +195,11 @@ pub async fn load_er_diagram(
             postgres::list_database_objects(handle, database, schema).await?
         }
         DriverBackend::Sqlite(handle) => sqlite::list_database_objects(handle, database).await?,
+        DriverBackend::Mssql(handle) => {
+            mssql::list_database_objects(handle, database, schema).await?
+        }
         DriverBackend::Redis(_)
         | DriverBackend::ClickHouse(_)
-        | DriverBackend::Mssql(_)
         | DriverBackend::Mongo(_) => unreachable!(),
     };
 
@@ -218,10 +220,12 @@ pub async fn load_er_diagram(
                     DriverBackend::Sqlite(handle) => {
                         sqlite::get_table_design(&handle, &db, &name).await
                     }
+                    DriverBackend::Mssql(handle) => {
+                        mssql::get_table_design(&handle, &db, sch.as_deref(), &name).await
+                    }
                     DriverBackend::Redis(_)
-        | DriverBackend::ClickHouse(_)
-        | DriverBackend::Mssql(_)
-        | DriverBackend::Mongo(_) => unreachable!(),
+                    | DriverBackend::ClickHouse(_)
+                    | DriverBackend::Mongo(_) => unreachable!(),
                 }
             });
         }

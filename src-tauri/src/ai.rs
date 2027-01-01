@@ -139,6 +139,7 @@ pub enum AiTaskKind {
     AnalyzeExplain,
     ReviewMigration,
     GenerateRedisCmd,
+    GenerateMongoQuery,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1176,7 +1177,19 @@ pub fn extract_primary_sql_block(markdown: &str) -> Option<String> {
         if !code.is_empty() {
             if matches!(
                 lang.as_str(),
-                "sql" | "mysql" | "mariadb" | "postgresql" | "postgres" | "pgsql" | "sqlite" | "redis"
+                "sql"
+                    | "mysql"
+                    | "mariadb"
+                    | "postgresql"
+                    | "postgres"
+                    | "pgsql"
+                    | "sqlite"
+                    | "tsql"
+                    | "mssql"
+                    | "clickhouse"
+                    | "redis"
+                    | "json"
+                    | "mongodb"
             ) {
                 return Some(code);
             }
@@ -1225,6 +1238,9 @@ fn build_prompts(
         }
         AiTaskKind::GenerateRedisCmd => {
             user.push_str("Task: Translate the request into safe, accurate Redis commands (prefer SCAN over KEYS).\n");
+        }
+        AiTaskKind::GenerateMongoQuery => {
+            user.push_str("Task: Generate a valid MongoDB Extended JSON filter object or aggregation pipeline JSON array wrapped in a ```json code block. Never use $out or $merge without warning.\n");
         }
     }
 
@@ -1410,6 +1426,10 @@ mod tests {
         assert!(s.contains("TABLE orders -- Customer orders"));
         assert!(s.contains("id bigint [PK,AI]"));
         assert!(s.contains("-> FK (user_id) REFERENCES users (id)"));
+        assert_eq!(
+            extract_primary_sql_block("Here:\n```json\n[{\"$limit\":5}]\n```").as_deref(),
+            Some("[{\"$limit\":5}]")
+        );
     }
 
     #[tokio::test]

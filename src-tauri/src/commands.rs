@@ -29,11 +29,11 @@ use crate::driver::transfer::{
 };
 use crate::driver::transfer_multi;
 use crate::driver::{
-    ColumnInfo, ConnectionConfig, ConnectionOptions, DatabaseObjects, DbType, DestructiveWarning,
-    ExplainPlanResponse, IndexInfo, MongoCommandResponse, MongoFindResponse, MutationResult,
-    ObjectDefinitionResponse, PingResult, ProcessInfo, ProxyConfig, QueryExecutionResponse,
-    SshConfig, TableDesignDraft, TableFilter, TableMaintenanceAction, TableMutation,
-    TablePageResponse, TableSort, TlsMode,
+    ClickHouseTableStats, ColumnInfo, ConnectionConfig, ConnectionOptions, DatabaseObjects,
+    DbType, DestructiveWarning, ExplainPlanResponse, IndexInfo, MongoCommandResponse,
+    MongoFindResponse, MongoTransferResult, MutationResult, ObjectDefinitionResponse, PingResult,
+    ProcessInfo, ProxyConfig, QueryExecutionResponse, SshConfig, TableDesignDraft, TableFilter,
+    TableMaintenanceAction, TableMutation, TablePageResponse, TableSort, TlsMode,
 };
 use crate::error::AppError;
 use crate::navicat::{self, NcxConnectionPreview};
@@ -943,7 +943,8 @@ pub fn preview_table_mutations(
         }
         DbType::Postgres => postgres::preview_mutations_sql(schema.as_deref(), &table, &mutations),
         DbType::Sqlite => sqlite::preview_mutations_sql(&database, &table, &mutations),
-        DbType::Redis | DbType::Clickhouse | DbType::Mssql | DbType::Mongo => Err(AppError::InvalidInput(
+        DbType::Mssql => mssql::preview_mutations_sql(schema.as_deref(), &table, &mutations),
+        DbType::Redis | DbType::Clickhouse | DbType::Mongo => Err(AppError::InvalidInput(
             "SQL mutation preview is not supported for this connection type".into(),
         )),
     }
@@ -977,12 +978,22 @@ pub async fn apply_table_mutations(
         DriverBackend::Sqlite(handle) => {
             sqlite::apply_mutations(handle, active.read_only, &database, &table, &mutations).await
         }
-        DriverBackend::Redis(_)
-        | DriverBackend::ClickHouse(_)
-        | DriverBackend::Mssql(_)
-        | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
-            "Row mutations are not supported for this connection type".into(),
-        )),
+        DriverBackend::Mssql(handle) => {
+            mssql::apply_mutations(
+                handle,
+                active.read_only,
+                &database,
+                schema.as_deref(),
+                &table,
+                &mutations,
+            )
+            .await
+        }
+        DriverBackend::Redis(_) | DriverBackend::ClickHouse(_) | DriverBackend::Mongo(_) => {
+            Err(AppError::InvalidInput(
+                "Row mutations are not supported for this connection type".into(),
+            ))
+        }
     }
 }
 
@@ -1454,10 +1465,38 @@ pub async fn export_table(
             )
             .await
         }
-        DriverBackend::Redis(_)
-        | DriverBackend::ClickHouse(_)
-        | DriverBackend::Mssql(_)
-        | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
+        DriverBackend::Mssql(handle) => {
+            transfer_multi::export_table_mssql(
+                handle,
+                &database,
+                schema.as_deref(),
+                &table,
+                filters.as_deref().unwrap_or(&[]),
+                sort.as_ref(),
+                &options,
+                &path,
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+        DriverBackend::ClickHouse(handle) => {
+            transfer_multi::export_table_clickhouse(
+                handle,
+                &database,
+                &table,
+                filters.as_deref().unwrap_or(&[]),
+                sort.as_ref(),
+                &options,
+                &path,
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+        DriverBackend::Redis(_) | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
             "Table export is not yet supported for this connection type".into(),
         )),
     };
@@ -1546,10 +1585,35 @@ pub async fn export_query(
             )
             .await
         }
-        DriverBackend::Redis(_)
-        | DriverBackend::ClickHouse(_)
-        | DriverBackend::Mssql(_)
-        | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
+        DriverBackend::Mssql(handle) => {
+            transfer_multi::export_query_mssql(
+                handle,
+                active.read_only,
+                database.as_deref(),
+                &sql,
+                &options,
+                &path,
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+        DriverBackend::ClickHouse(handle) => {
+            transfer_multi::export_query_clickhouse(
+                handle,
+                active.read_only,
+                database.as_deref(),
+                &sql,
+                &options,
+                &path,
+                &task_id,
+                &flag,
+                move |p| emit_progress(&app_cb, p),
+            )
+            .await
+        }
+        DriverBackend::Redis(_) | DriverBackend::Mongo(_) => Err(AppError::InvalidInput(
             "SQL query export is not yet supported for this connection type".into(),
         )),
     };
@@ -2990,4 +3054,92 @@ pub async fn mongo_run_command(
         confirm_destructive.unwrap_or(false),
     )
     .await
+}
+
+#[tauri::command]
+pub async fn clickhouse_table_stats(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    table: String,
+) -> Result<ClickHouseTableStats, AppError> {
+    let active = ensure_active_connection(&state, &connection_id).await?;
+    match &active.backend {
+        DriverBackend::ClickHouse(handle) => clickhouse::get_table_stats(handle, &database, &table).await,
+        _ => Err(AppError::InvalidInput(
+            "Connection is not a ClickHouse instance".into(),
+        )),
+    }
+}
+
+#[tauri::command]
+pub async fn mongo_create_index(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    collection: String,
+    keys_json: String,
+    unique: Option<bool>,
+    name: Option<String>,
+) -> Result<String, AppError> {
+    let (handle, read_only) = ensure_mongo_handle(&state, &connection_id).await?;
+    mongo::create_index(
+        &handle,
+        read_only,
+        &database,
+        &collection,
+        &keys_json,
+        unique.unwrap_or(false),
+        name.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn mongo_drop_index(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    collection: String,
+    index_name: String,
+) -> Result<(), AppError> {
+    let (handle, read_only) = ensure_mongo_handle(&state, &connection_id).await?;
+    mongo::drop_index(&handle, read_only, &database, &collection, &index_name).await
+}
+
+#[tauri::command]
+pub async fn mongo_export_collection(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    collection: String,
+    output_path: String,
+    format: String,
+    filter_json: Option<String>,
+) -> Result<MongoTransferResult, AppError> {
+    let (handle, _) = ensure_mongo_handle(&state, &connection_id).await?;
+    let path = std::path::PathBuf::from(output_path.trim());
+    mongo::export_collection(
+        &handle,
+        &database,
+        &collection,
+        &path,
+        &format,
+        filter_json.as_deref(),
+    )
+    .await
+}
+
+#[tauri::command]
+pub async fn mongo_import_collection(
+    state: State<'_, AppState>,
+    connection_id: String,
+    database: String,
+    collection: String,
+    input_path: String,
+    format: String,
+) -> Result<MongoTransferResult, AppError> {
+    let (handle, read_only) = ensure_mongo_handle(&state, &connection_id).await?;
+    let path = std::path::PathBuf::from(input_path.trim());
+    mongo::import_collection(&handle, read_only, &database, &collection, &path, &format).await
 }

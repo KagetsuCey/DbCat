@@ -545,3 +545,32 @@ pub struct MongoCommandResponse {
     pub result_json: String,
     pub duration_ms: u64,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MongoTransferResult {
+    pub row_count: u64,
+    pub bytes_processed: u64,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClickHousePartStat {
+    pub partition: String,
+    pub parts: u64,
+    pub rows: u64,
+    pub bytes_on_disk: u64,
+    pub data_uncompressed_bytes: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClickHouseTableStats {
+    pub database: String,
+    pub table: String,
+    pub engine: String,
+    pub total_parts: u64,
+    pub total_rows: u64,
+    pub total_bytes_on_disk: u64,
+    pub total_uncompressed_bytes: u64,
+    pub compression_ratio: f64,
+    pub partitions: Vec<ClickHousePartStat>,
+}

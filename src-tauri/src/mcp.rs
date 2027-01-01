@@ -1898,6 +1898,24 @@ fn mcp_tools_schema() -> Value {
                 },
                 "required": ["connection_id", "action"]
             }
+        },
+        {
+            "name": "mongo_inspect",
+            "description": "Read-only MongoDB inspection tool supporting find, count, aggregate (blocks $out/$merge), and list_indexes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "connection_id": { "type": "string" },
+                    "database": { "type": "string" },
+                    "collection": { "type": "string" },
+                    "action": { "type": "string", "enum": ["find", "count", "aggregate", "list_indexes"] },
+                    "filter_json": { "type": "string" },
+                    "sort_json": { "type": "string" },
+                    "pipeline_json": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200 }
+                },
+                "required": ["connection_id", "database", "collection", "action"]
+            }
         }
     ])
 }
@@ -2427,6 +2445,67 @@ async fn dispatch_tool(
                 ))),
             }
         }
+        "mongo_inspect" => {
+            let conn_id = req_str(args, "connection_id")?;
+            let db = req_str(args, "database")?;
+            let coll = req_str(args, "collection")?;
+            let action = req_str(args, "action")?;
+            let conn = mgr.ensure_connection(conn_id).await?;
+            let DriverBackend::Mongo(h) = &conn.backend else {
+                return Err(AppError::InvalidInput(
+                    "mongo_inspect is only supported for MongoDB connections".into(),
+                ));
+            };
+            match action {
+                "find" => {
+                    let filter_json = opt_str(args, "filter_json").unwrap_or("{}");
+                    let sort_json = opt_str(args, "sort_json").unwrap_or("");
+                    let limit = args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(50)
+                        .clamp(1, 200) as u32;
+                    let res = mongo::find_documents(h, db, coll, filter_json, sort_json, "", 0, limit).await?;
+                    let n = res.documents_json.len();
+                    Ok((
+                        serde_json::to_value(res).unwrap_or(json!({})),
+                        format!("mongo find {db}.{coll}: {n} docs"),
+                    ))
+                }
+                "count" => {
+                    let filter_json = opt_str(args, "filter_json").unwrap_or("{}");
+                    let res = mongo::find_documents(h, db, coll, filter_json, "", "", 0, 1).await?;
+                    Ok((
+                        json!({ "total_count": res.total_count }),
+                        format!("mongo count {db}.{coll}"),
+                    ))
+                }
+                "aggregate" => {
+                    let pipeline_json = req_str(args, "pipeline_json")?;
+                    let limit = args
+                        .get("limit")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(50)
+                        .clamp(1, 200) as u32;
+                    let res = mongo::aggregate(h, true, db, coll, pipeline_json, limit).await?;
+                    Ok((
+                        serde_json::to_value(res).unwrap_or(json!({})),
+                        format!("mongo aggregate {db}.{coll}"),
+                    ))
+                }
+                "list_indexes" => {
+                    let idxs = mongo::list_table_indexes(h, db, coll).await?;
+                    let n = idxs.len();
+                    Ok((
+                        serde_json::to_value(idxs).unwrap_or(json!([])),
+                        format!("mongo indexes {db}.{coll}: {n}"),
+                    ))
+                }
+                other => Err(AppError::InvalidInput(format!(
+                    "Unsupported mongo_inspect action: '{other}'"
+                ))),
+            }
+        }
         other => Err(AppError::InvalidInput(format!("Unknown MCP tool: '{other}'"))),
     }
 }
@@ -2558,7 +2637,7 @@ mod tests {
         .await;
         assert_eq!(c_list, 200);
         let list_json: Value = serde_json::from_str(&list_body).unwrap();
-        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 10);
+        assert_eq!(list_json["result"]["tools"].as_array().unwrap().len(), 11);
 
         mgr.stop().await;
         let _ = std::fs::remove_dir_all(&dir);

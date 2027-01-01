@@ -804,6 +804,10 @@ export function Sidebar() {
                           schema,
                         }),
                     },
+                  ]
+                : []),
+              ...(isOltp || dbType === "mssql"
+                ? [
                     {
                       label: t("sidebar.ctxErDiagram"),
                       icon: <GitFork className="h-3.5 w-3.5" />,
@@ -967,7 +971,7 @@ export function Sidebar() {
             defaultPrompt: `Table: ${schema ? `${schema}.` : ""}${table} `,
           }),
       },
-      ...(isOltp
+      ...(isOltp || dbType === "mssql" || dbType === "clickhouse"
         ? [
             {
               label: t("sidebar.ctxExportData"),

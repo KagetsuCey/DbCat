@@ -190,6 +190,11 @@ pub fn run() {
             commands::mongo_drop_collection,
             commands::mongo_aggregate,
             commands::mongo_run_command,
+            commands::clickhouse_table_stats,
+            commands::mongo_create_index,
+            commands::mongo_drop_index,
+            commands::mongo_export_collection,
+            commands::mongo_import_collection,
         ])
         .setup(move |app| {
             // Programmatically create the main window so WebView2 user data is strictly

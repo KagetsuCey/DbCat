@@ -16,9 +16,10 @@ use tokio_rustls::TlsConnector;
 
 use crate::driver::sql_split::{is_read_only_statement, quote_mysql_ident};
 use crate::driver::{
-    CellValue, ColumnInfo, ColumnMeta, ConnectionConfig, DatabaseObjects, ExplainPlanResponse,
-    FilterOp, IndexInfo, PingResult, ProcessInfo, QueryResultSet, RoutineInfo, SortDirection,
-    TableFilter, TableInfo, TableMaintenanceAction, TablePageResponse, TableSort, TlsMode,
+    CellValue, ClickHousePartStat, ClickHouseTableStats, ColumnInfo, ColumnMeta, ConnectionConfig,
+    DatabaseObjects, ExplainPlanResponse, FilterOp, IndexInfo, PingResult, ProcessInfo,
+    QueryResultSet, RoutineInfo, SortDirection, TableFilter, TableInfo, TableMaintenanceAction,
+    TablePageResponse, TableSort, TlsMode,
 };
 use crate::error::AppError;
 
@@ -1343,6 +1344,136 @@ pub async fn kill_session(
     Ok(())
 }
 
+pub async fn get_table_stats(
+    handle: &ClickHouseHandle,
+    database: &str,
+    table: &str,
+) -> Result<ClickHouseTableStats, AppError> {
+    let db_esc = escape_ch_string_literal(database);
+    let tbl_esc = escape_ch_string_literal(table);
+
+    let (_, eng_rows, _) = handle
+        .query_json_compact(
+            &format!(
+                "SELECT engine FROM system.tables \
+                 WHERE database = '{db_esc}' AND name = '{tbl_esc}' LIMIT 1"
+            ),
+            None,
+            None,
+            true,
+        )
+        .await?;
+    let engine = eng_rows
+        .first()
+        .and_then(|r| r.first())
+        .map(|c| cell_to_string(Some(c)))
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Unknown".into());
+
+    let (_, part_rows, _) = handle
+        .query_json_compact(
+            &format!(
+                "SELECT partition, count() AS parts, sum(rows) AS rows, \
+                        sum(bytes_on_disk) AS bytes_on_disk, \
+                        sum(data_uncompressed_bytes) AS data_uncompressed_bytes \
+                 FROM system.parts \
+                 WHERE active = 1 AND database = '{db_esc}' AND table = '{tbl_esc}' \
+                 GROUP BY partition \
+                 ORDER BY partition ASC"
+            ),
+            None,
+            None,
+            true,
+        )
+        .await
+        .unwrap_or_default();
+
+    let mut total_parts = 0u64;
+    let mut total_rows = 0u64;
+    let mut total_bytes_on_disk = 0u64;
+    let mut total_uncompressed_bytes = 0u64;
+    let mut partitions = Vec::with_capacity(part_rows.len());
+    for r in part_rows {
+        let partition = cell_to_string(r.first());
+        let parts = cell_to_string(r.get(1)).parse::<u64>().unwrap_or(0);
+        let rows = cell_to_string(r.get(2)).parse::<u64>().unwrap_or(0);
+        let bytes_on_disk = cell_to_string(r.get(3)).parse::<u64>().unwrap_or(0);
+        let data_uncompressed_bytes = cell_to_string(r.get(4)).parse::<u64>().unwrap_or(0);
+        total_parts = total_parts.saturating_add(parts);
+        total_rows = total_rows.saturating_add(rows);
+        total_bytes_on_disk = total_bytes_on_disk.saturating_add(bytes_on_disk);
+        total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(data_uncompressed_bytes);
+        partitions.push(ClickHousePartStat {
+            partition,
+            parts,
+            rows,
+            bytes_on_disk,
+            data_uncompressed_bytes,
+        });
+    }
+    let compression_ratio = if total_bytes_on_disk > 0 {
+        total_uncompressed_bytes as f64 / total_bytes_on_disk as f64
+    } else {
+        0.0
+    };
+
+    Ok(ClickHouseTableStats {
+        database: database.to_string(),
+        table: table.to_string(),
+        engine,
+        total_parts,
+        total_rows,
+        total_bytes_on_disk,
+        total_uncompressed_bytes,
+        compression_ratio,
+        partitions,
+    })
+}
+
+pub async fn fetch_export_table_rows(
+    handle: &ClickHouseHandle,
+    database: &str,
+    table: &str,
+    filters: &[TableFilter],
+    sort: Option<&TableSort>,
+) -> Result<(Vec<String>, Vec<Vec<CellValue>>), AppError> {
+    let db_q = quote_mysql_ident(database)?;
+    let tbl_q = quote_mysql_ident(table)?;
+    let where_sql = build_filter_clause(filters)?;
+    let order_sql = if let Some(s) = sort {
+        let dir = match s.direction {
+            SortDirection::Asc => "ASC",
+            SortDirection::Desc => "DESC",
+        };
+        format!(" ORDER BY {} {dir}", quote_mysql_ident(&s.column)?)
+    } else {
+        String::new()
+    };
+    let sql = format!("SELECT * FROM {db_q}.{tbl_q}{where_sql}{order_sql}");
+    let (cols, rows, _) = handle
+        .query_json_compact(&sql, Some(database), None, true)
+        .await?;
+    Ok((cols.into_iter().map(|c| c.name).collect(), rows))
+}
+
+pub async fn fetch_export_query_rows(
+    handle: &ClickHouseHandle,
+    read_only: bool,
+    database: Option<&str>,
+    sql: &str,
+) -> Result<(Vec<String>, Vec<Vec<CellValue>>), AppError> {
+    if read_only && !is_read_only_statement(sql) {
+        return Err(AppError::InvalidInput(
+            "Write or administrative SQL export is blocked on read-only ClickHouse connections"
+                .into(),
+        ));
+    }
+    let (cols, rows, _) = handle
+        .query_json_compact(sql, database, None, read_only)
+        .await?;
+    Ok((cols.into_iter().map(|c| c.name).collect(), rows))
+}
+
 pub async fn table_maintenance(
     handle: &ClickHouseHandle,
     read_only: bool,
@@ -1602,6 +1733,18 @@ mod tests {
             assert!(!plan.tabular.rows.is_empty());
             let procs = list_processlist(&handle).await?;
             assert!(!procs.is_empty());
+
+            let stats = get_table_stats(&handle, &temp_db, "events").await?;
+            assert_eq!(stats.table, "events");
+            assert!(stats.total_rows >= 2);
+            let export_path = std::env::temp_dir().join(format!(
+                "dbcat_ch_export_{}.json",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let (cols_e, rows_e) = fetch_export_table_rows(&handle, &temp_db, "events", &[], None).await?;
+            assert_eq!(cols_e.len(), 4);
+            assert_eq!(rows_e.len(), 2);
+            let _ = std::fs::remove_file(&export_path);
 
             // Maintenance: duplicate, rename, truncate, drop
             table_maintenance(

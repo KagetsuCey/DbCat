@@ -60,9 +60,12 @@ const ErDiagramTab = lazy(() =>
   import("@/components/ErDiagramTab").then((m) => ({ default: m.ErDiagramTab })),
 );
 import {
+  type ClickHouseTableStats,
   type FilterOp,
   type TableFilter,
   applyTableMutations,
+  clickhouseTableStats,
+  formatIpcError,
   previewTableMutations,
 } from "@/lib/ipc";
 import { formatShortcut } from "@/lib/platform";
@@ -1028,9 +1031,28 @@ function TableTabView({ tab }: { tab: TableTab }) {
   }, [tab.filters]);
 
   const conn = connections.find((c) => c.id === tab.connectionId);
-  const isClickHouse =
-    conn?.db_type === "clickhouse" || conn?.db_type === "mssql" || conn?.db_type === "mongodb";
+  const isCh = conn?.db_type === "clickhouse";
+  const isMssql = conn?.db_type === "mssql";
+  const isMongo = conn?.db_type === "mongodb";
+  const isOltp = !isCh && !isMssql && !isMongo;
+  const canExport = isOltp || isCh || isMssql;
+  const canEdit = isOltp || isMssql;
   const cols = tab.pageData?.result.columns ?? [];
+
+  const [chStatsModal, setChStatsModal] = useState<ClickHouseTableStats | null>(null);
+  const [chStatsLoading, setChStatsLoading] = useState(false);
+
+  const openChStats = async () => {
+    setChStatsLoading(true);
+    try {
+      const s = await clickhouseTableStats(tab.connectionId, tab.database, tab.table);
+      setChStatsModal(s);
+    } catch (err) {
+      addLogKey("error", "logs.actionFailed", { error: formatIpcError(err) });
+    } finally {
+      setChStatsLoading(false);
+    }
+  };
 
   const addFilterRow = () => {
     const firstCol = cols[0]?.name ?? "";
@@ -1101,31 +1123,55 @@ function TableTabView({ tab }: { tab: TableTab }) {
             {t("table.refresh")}
           </button>
 
-          {!isClickHouse && (
-            <>
-              <button
-                type="button"
-                onClick={() =>
-                  openExportModal({
-                    kind: "table",
-                    connectionId: tab.connectionId,
-                    database: tab.database,
-                    schema: tab.schema,
-                    table: tab.table,
-                    filters: tab.filters,
-                    sort: tab.sort,
-                  })
-                }
-                className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
-                style={{
-                  borderColor: "var(--border-subtle)",
-                  backgroundColor: "var(--bg-elevated)",
-                }}
-              >
-                <Download className="h-3.5 w-3.5" />
-                {t("table.exportBtn")}
-              </button>
+          {canExport && (
+            <button
+              type="button"
+              onClick={() =>
+                openExportModal({
+                  kind: "table",
+                  connectionId: tab.connectionId,
+                  database: tab.database,
+                  schema: tab.schema,
+                  table: tab.table,
+                  filters: tab.filters,
+                  sort: tab.sort,
+                })
+              }
+              className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
+              style={{
+                borderColor: "var(--border-subtle)",
+                backgroundColor: "var(--bg-elevated)",
+              }}
+            >
+              <Download className="h-3.5 w-3.5" />
+              {t("table.exportBtn")}
+            </button>
+          )}
 
+          {isCh && (
+            <button
+              type="button"
+              disabled={chStatsLoading}
+              onClick={() => {
+                void openChStats();
+              }}
+              className="flex cursor-pointer items-center gap-1 rounded border px-2.5 py-1 text-xs"
+              style={{
+                borderColor: "var(--border-subtle)",
+                backgroundColor: "var(--bg-elevated)",
+              }}
+            >
+              {chStatsLoading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Gauge className="h-3.5 w-3.5" />
+              )}
+              {t("ch.statsBtn")}
+            </button>
+          )}
+
+          {isOltp && (
+            <>
               <button
                 type="button"
                 onClick={() =>
@@ -1398,7 +1444,7 @@ function TableTabView({ tab }: { tab: TableTab }) {
             onSort={(col) => {
               void toggleTableSort(tab.id, col);
             }}
-            editable={!isClickHouse}
+            editable={canEdit}
             readOnlyConnection={Boolean(conn?.read_only)}
             primaryKeyColumns={tab.pageData.primary_key_columns}
             onPreviewMutations={(mutations) =>
@@ -1459,6 +1505,118 @@ function TableTabView({ tab }: { tab: TableTab }) {
           </div>
         )}
       </div>
+
+      {chStatsModal && (
+        <div className="dbcat-backdrop fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="dbcat-modal flex max-h-[82vh] w-full max-w-2xl flex-col rounded-xl border p-4">
+            <div className="mb-3 flex items-center justify-between">
+              <div>
+                <h3 className="text-sm font-semibold" style={{ color: "var(--text-primary)" }}>
+                  {t("ch.statsTitle")} — {chStatsModal.database}.{chStatsModal.table}
+                </h3>
+                <p className="text-xs" style={{ color: "var(--text-muted)" }}>
+                  {chStatsModal.engine}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setChStatsModal(null)}
+                className="dbcat-icon-btn rounded p-1"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="mb-3 grid grid-cols-2 gap-2 text-xs sm:grid-cols-4">
+              {[
+                { label: t("ch.statsRows"), value: chStatsModal.total_rows.toLocaleString() },
+                { label: t("ch.statsParts"), value: chStatsModal.total_parts.toLocaleString() },
+                {
+                  label: t("ch.statsDisk"),
+                  value: `${(chStatsModal.total_bytes_on_disk / 1024).toFixed(1)} KB`,
+                },
+                {
+                  label: t("ch.statsRatio"),
+                  value:
+                    chStatsModal.compression_ratio > 0
+                      ? `${chStatsModal.compression_ratio.toFixed(2)}x`
+                      : "-",
+                },
+              ].map((card) => (
+                <div
+                  key={card.label}
+                  className="rounded-lg border p-2.5"
+                  style={{
+                    backgroundColor: "var(--bg-surface)",
+                    borderColor: "var(--border-subtle)",
+                  }}
+                >
+                  <div className="text-[11px]" style={{ color: "var(--text-muted)" }}>
+                    {card.label}
+                  </div>
+                  <div className="mt-0.5 font-mono font-semibold" style={{ color: "var(--text-primary)" }}>
+                    {card.value}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div
+              className="min-h-0 flex-1 overflow-auto rounded-lg border"
+              style={{ borderColor: "var(--border-subtle)" }}
+            >
+              <table className="w-full border-collapse text-left font-mono text-xs">
+                <thead style={{ backgroundColor: "var(--bg-surface)" }}>
+                  <tr>
+                    <th className="border-b px-2.5 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                      {t("ch.colPartition")}
+                    </th>
+                    <th className="border-b px-2.5 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                      {t("ch.statsParts")}
+                    </th>
+                    <th className="border-b px-2.5 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                      {t("ch.statsRows")}
+                    </th>
+                    <th className="border-b px-2.5 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                      {t("ch.statsDisk")}
+                    </th>
+                    <th className="border-b px-2.5 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                      {t("ch.statsUncompressed")}
+                    </th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {chStatsModal.partitions.length === 0 ? (
+                    <tr>
+                      <td colSpan={5} className="px-3 py-6 text-center" style={{ color: "var(--text-muted)" }}>
+                        {t("ch.noPartitions")}
+                      </td>
+                    </tr>
+                  ) : (
+                    chStatsModal.partitions.map((p) => (
+                      <tr key={p.partition} className="dbcat-row-hover">
+                        <td className="border-b px-2.5 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                          {p.partition}
+                        </td>
+                        <td className="border-b px-2.5 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                          {p.parts}
+                        </td>
+                        <td className="border-b px-2.5 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                          {p.rows.toLocaleString()}
+                        </td>
+                        <td className="border-b px-2.5 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                          {(p.bytes_on_disk / 1024).toFixed(1)} KB
+                        </td>
+                        <td className="border-b px-2.5 py-1.5" style={{ borderColor: "var(--border-subtle)" }}>
+                          {(p.data_uncompressed_bytes / 1024).toFixed(1)} KB
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -28,6 +28,7 @@ const TASKS: { id: AiTaskKind; key: string }[] = [
   { id: "analyze_explain", key: "ai.taskAnalyzeExplain" },
   { id: "review_migration", key: "ai.taskReviewMigration" },
   { id: "generate_redis_cmd", key: "ai.taskRedisCmd" },
+  { id: "generate_mongo_query", key: "ai.taskMongoQuery" },
 ];
 
 export function AiAssistantModal() {
